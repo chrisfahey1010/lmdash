@@ -1,0 +1,28 @@
+import type { Page } from '@playwright/test';
+export const opts = { alias:'local-nine', context:65000, reasoning:'off', mtp:false, draft_max:3, cache_k:'q4_0', cache_v:'q4_0', gpu_layers:'all', temperature:0.7, top_k:20, top_p:0.8, min_p:0.05, repeat_penalty:1.05, projector:'', port:8222 };
+const model = (id:string,name:string,mtp:string) => ({id,name,path:`/fixtures/models/${name}.gguf`,size_bytes:6400000000,architecture:'qwen35',mtp,available:true,projectors:[] as string[]});
+export const small = model('nine','Qwen3.5-9B-HauhauCS-Q4_K_M','absent');
+export const large = {...model('large','Qwen3.8-27B-UD-Q4_K_M','present'),size_bytes:18600000000,projectors:['/fixtures/models/projection.gguf']};
+export const idle = {state:'idle',name:null as string|null,run_id:null as string|null,port:null as number|null,managed:false,detail:'No managed run.'};
+export const active = {state:'ready',name:'Existing model',run_id:'owned-42',port:8222,managed:true,detail:'Health probe passed.'};
+export async function fixture(page:Page) {
+  const f = {models:[{...large},{...small}], engine:{available:true,version:'fixture-10523',mtp:true}, run:{...idle}, services:[{id:'higgs',name:'Higgs Audio',kind:'TTS',state:'ready',label:'Ready on demand',detail:'Socket listening; worker idle.',actions:['stop']},{id:'parakeet',name:'Parakeet',kind:'STT',state:'stopped',label:'Stopped',detail:'Launcher available.',actions:['start']},{id:'kokoro',name:'Kokoro',kind:'TTS',state:'unknown',label:'Unknown',detail:'Launcher not found.',actions:[]}], lines:[] as string[], fail:'', logsFail:false, statusFail:false, posts:[] as {url:string, data:any,marker:string|undefined,content:string|undefined}[], presets:Object.fromEntries([['nine',[{id:'base',name:'Verified 9B baseline',options:{...opts}}]],['large',[{id:'std',name:'Suggested 27B · untested',options:{...opts,alias:'local-large',context:8192}}]]])};
+  await page.route('**/api/**', async route=>{
+    const req=route.request(), url=new URL(req.url()).pathname.slice(4), post=req.method()==='POST';
+    const data=post?req.postDataJSON():null;
+    if(post){f.posts.push({url,data,marker:req.headers()['x-lmdash-request'],content:req.headers()['content-type']});}
+    const send=(body:unknown,status=200)=>route.fulfill({json:body,status});
+    if(url==='/status')return f.statusFail?send({detail:'Status probe timed out.'},503):send({run:f.run,services:f.services,gpu:{name:'Test GPU',used_bytes:6442450944,total_bytes:25769803776}});
+    if(url==='/library')return send({models:f.models,root:'/fixtures/models',engine:f.engine});
+    if(url==='/library/scan')return send({});
+    if(url==='/library/add'){f.models.push({...model('added','Added GGUF','unknown'),path:data.path});return send({});}
+    if(url==='/logs')return f.logsFail?send({detail:'Journal unavailable.'},503):send({lines:f.lines});
+    if(url.startsWith('/presets/')){const id=url.split('/').pop()!; const rows=f.presets[id]??(f.presets[id]=[]);if(post)rows.push({id:'saved',name:data.name,options:data.options});return send({presets:rows});}
+    if(url==='/preview')return send({argv:['llama-server','--alias',data.options.alias,'-c',String(data.options.context)],command:`llama-server --alias '${data.options.alias}' -c ${data.options.context}`});
+    if(url==='/launch'){if(f.fail)return send({detail:f.fail},409);if(data.expected_run_id!==f.run.run_id)return send({detail:'The managed run changed.'},409); f.run={...active,state:'loading',run_id:'fresh',name:data.options.alias,port:data.options.port};return send({});}
+    if(url==='/stop'){if(data.expected_run_id!==f.run.run_id)return send({detail:'The managed run changed.'},409);f.run={...idle};return send({});}
+    if(url.startsWith('/services/')){const [, ,id,act]=url.split('/');const s=f.services.find(v=>v.id===id)!; s.label=act==='start'?'Running':'Stopped';s.actions=[act==='start'?'stop':'start'];return send({});}
+    return send({detail:'Unknown fixture endpoint'},404);
+  });
+  return f;
+}

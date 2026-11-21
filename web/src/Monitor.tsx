@@ -1,0 +1,15 @@
+import {useEffect,useRef,useState} from 'react';
+import {AudioLines,ChevronDown,Mic2,Pause,Play,Radio,Square,Terminal,Volume2} from 'lucide-react';
+import {type Run,type Service} from './api';
+import {Alert,titleCase} from './components';
+import {useFeed} from './useFeed';
+export const speechActions=new Set(['start','stop','restart']);
+function Journal({run}:{run:Run|null}){
+  const feed=useFeed<{lines:string[]}>('/logs',2500);const [follow,setFollow]=useState(true);const ref=useRef<HTMLDivElement>(null);
+  const lines=feed.data?.lines.slice(-160)??[];
+  useEffect(()=>{if(follow&&ref.current)ref.current.scrollTop=ref.current.scrollHeight;},[feed.data,follow]);
+  return <section className="panel journal" aria-label="Runtime journal"><div className="journal-head"><div><p className="kicker"><Terminal/> Output</p><h2>Runtime journal</h2></div><button className="follow" aria-label="Follow latest log output" aria-pressed={follow} onClick={()=>setFollow(v=>!v)}>{follow?<Pause/>:<ChevronDown/>}{follow?'Following':'Follow'}</button></div><div className="log-source"><i className={run?.managed?'live-dot':''}/>{run?.managed?`Managed · ${run.name||run.run_id}`:'Most recent managed run'}</div>{feed.error&&<Alert>{feed.error}</Alert>}<div className="log-view" ref={ref} tabIndex={0} aria-label="Log output">{lines.map((line,i)=><div className="log-line" key={i}><span aria-hidden="true">›</span><code>{line.length>4096?line.slice(0,4096)+'…':line}</code></div>)}{!lines.length&&!feed.error&&<div className="log-empty"><Terminal/><strong>{feed.data?'No output yet':'Reading journal…'}</strong><p>{feed.data?'Messages from managed runs appear here.':'Waiting for the local journal.'}</p></div>}</div></section>;
+}
+export default function Monitor({services,run,stale,locked,onService}:{services:Service[]|undefined;run:Run|null;stale:boolean;locked:boolean;onService:(s:Service,a:string)=>void}){
+  return <aside className="monitor" aria-label="Runtime monitor"><section className="panel services"><div className="panel-top"><p className="kicker"><AudioLines/> Integrations</p><h2>Speech services</h2></div><div className="service-list">{services?.map(s=>{const acts=s.actions.filter(a=>speechActions.has(a));return <article className="service-row" key={s.id}><span className="service-icon">{s.kind==='STT'?<Mic2/>:<Volume2/>}</span><div className="service-info"><div className="service-name"><h3>{s.name}</h3><span>{s.kind}</span></div><div className={`service-state ${['ready','running','on_demand','ready_on_demand','loaded','listening'].includes(s.state)?'up':''}`}><i/>{s.label}</div><p>{s.detail}</p></div>{acts.length>0&&<div className="service-actions">{acts.map(a=><button key={a} disabled={stale||locked} aria-label={`${titleCase(a)} ${s.name}`} title={`${titleCase(a)} ${s.name}`} onClick={()=>onService(s,a)}>{a==='start'?<Play/>:a==='stop'?<Square/>:<Radio/>}<span>{titleCase(a)}</span></button>)}</div>}</article>;})}{!services?.length&&<p className="service-empty">{services?'No speech services reported.':'Waiting for service status…'}</p>}</div></section><Journal key={run?.run_id??'last'} run={run}/></aside>;
+}

@@ -1,0 +1,319 @@
+"""Local GGUF catalog. Only inspect metadata and the tensor directory, never weights."""
+from contextlib import contextmanager
+from functools import lru_cache
+import hashlib
+from itertools import chain
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import uuid
+
+from .engine import file_signature, files_current, validate_options
+
+
+class _Header:
+    # Limit both traversal distance and work on variable-length items. Offsets from
+    # the GGUF file never determine an allocation or a seek into tensor payloads.
+    LIMIT = 64 << 20
+    WIDTHS = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1,
+              10: 8, 11: 8, 12: 8}
+
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.end = min(size, self.LIMIT)
+        self.steps = 2_000_000
+
+    def check(self, n):
+        if n > self.end - self.stream.tell():
+            raise ValueError('truncated GGUF or header exceeds inspection limit')
+
+    def take(self, n):
+        self.check(n)
+        b = self.stream.read(n)
+        if len(b) != n:
+            raise ValueError('truncated GGUF')
+        return b
+
+    def num(self, n):
+        return int.from_bytes(self.take(n), 'little')
+
+    def skip(self, n):
+        self.check(n)
+        self.stream.seek(n, 1)
+
+    def text(self):
+        n = self.num(8)
+        if n > 16384:
+            raise ValueError('oversized GGUF identifier')
+        return self.take(n).decode('utf-8')
+
+    def skip_value(self, t):
+        if t == 8:
+            self.skip(self.num(8))
+        elif t == 9:
+            element, count = self.num(4), self.num(8)
+            if element == 8:
+                self.steps -= count
+                if self.steps < 0:
+                    raise ValueError('GGUF array exceeds inspection limit')
+                for _ in range(count):
+                    self.skip(self.num(8))
+            elif element in self.WIDTHS:
+                self.skip(self.WIDTHS[element] * count)
+            else:
+                raise ValueError('unknown GGUF array type')
+        elif t in self.WIDTHS:
+            self.skip(self.WIDTHS[t])
+        else:
+            raise ValueError('unknown GGUF metadata type')
+
+    def inspect(self):
+        if self.take(4) != b'GGUF' or self.num(4) not in (2, 3):
+            raise ValueError('not a supported little-endian GGUF v2/v3 file')
+        tensors, fields = self.num(8), self.num(8)
+        if tensors > 131072 or fields > 16384:
+            raise ValueError('GGUF directory exceeds inspection limit')
+        info = {}
+        for _ in range(fields):
+            key, kind = self.text(), self.num(4)
+            if kind == 8 and key in ('general.architecture', 'general.name', 'general.type'):
+                info[key] = self.text()
+            elif kind == 4 and key.endswith('.nextn_predict_layers'):
+                info[key] = self.num(4)
+            elif kind == 2 and key in ('split.count', 'split.no'):
+                info[key] = self.num(2)
+            else:
+                self.skip_value(kind)
+        for _ in range(tensors):
+            name, dims = self.text(), self.num(4)
+            if not 1 <= dims <= 4:
+                raise ValueError('invalid tensor dimensions')
+            self.skip(dims * 8 + 12)
+            if '.nextn.' in name:
+                info['nextn_tensor'] = name
+        return info
+
+
+_VERIFIED = 'Qwen3.5-9B-HauhauCS-Q4_K_M'
+_ALIASES = {
+    _VERIFIED: ('Qwen3.5 9B Uncensored · Q4_K_M', 'Qwen3.5-9B-Uncensored'),
+    'Qwen3.8-27B-UD-Q4_K_M': ('Qwen3.8 27B · UD-Q4_K_M', 'Qwen3.8-27B-Q4_K_M'),
+    'Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q4_K_P':
+        ('Qwen3.8 27B Uncensored · Q4_K_P', 'Qwen3.8-27B-Uncensored'),
+}
+_BASELINE, _PLAIN, _MTP = 'Verified 9B baseline', 'Suggested · untested', 'Suggested MTP · untested'
+
+
+def _parts(file):
+    match = re.fullmatch(r'(.+)-(\d{5})-of-(\d{5})', file.stem)
+    if not match:
+        return file.stem, [file]
+    base, number, count = match.groups()
+    if not 1 <= int(number) <= int(count) <= 1024:
+        raise ValueError('Invalid GGUF shard number or too many shards.')
+    return base, [file.with_name(f'{base}-{i:05}-of-{count}{file.suffix}')
+                  for i in range(1, int(count) + 1)]
+
+
+@lru_cache(maxsize=512)
+def _inspect(path, device, inode, changed, size):
+    with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('not a regular file')
+        if stream.read(4) != b'GGUF':
+            raise ValueError('not a GGUF file')
+        stream.seek(0)
+        try:
+            return _Header(stream, size).inspect()
+        except ValueError as exc:
+            return {'error': str(exc)}
+
+
+def _info(path):
+    signature = file_signature(path)
+    return signature, _inspect(path, *signature)
+
+
+def _projector(path, info):
+    return ('mmproj' in path.stem.casefold() or info.get('general.architecture') == 'clip'
+            or info.get('general.type') == 'mmproj')
+
+
+def _projectors(directory, model_stem):
+    candidates, models = {}, set()
+    for p in directory.iterdir():
+        if p.suffix.casefold() == '.gguf':
+            try:
+                sig, info = _info(p)
+                if 'error' not in info:
+                    if _projector(p, info):
+                        candidates[str(p)] = sig
+                    else:
+                        models.add(_parts(p)[0])
+            except (ValueError, OSError):
+                continue
+    if len(models) <= 1:
+        return candidates
+    # In mixed folders, a bare mmproj-F16 says nothing about which model it
+    # belongs to. Only offer projectors whose own family prefix matches.
+    compatible = {}
+    for path, sig in candidates.items():
+        prefix, sep, _ = Path(path).stem.casefold().partition('mmproj')
+        prefix = prefix.rstrip('-_. ')
+        if sep and prefix and (model_stem.casefold() + '-').startswith(prefix + '-'):
+            compatible[path] = sig
+    return compatible
+
+
+def _seed(stem, model):
+    verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
+    fallback = re.sub(r'[^\w.+\-]+', '-', stem).strip('-.+')[:128] or 'local-model'
+    alias = _ALIASES.get(stem, (stem, fallback))[1]
+    options = dict(alias=alias,
+                   context=65000 if verified else 8192, cache_k='q4_0' if verified else 'q8_0',
+                   cache_v='q4_0' if verified else 'q8_0', reasoning='off', gpu_layers='all',
+                   temperature=1.0, top_k=20, top_p=0.95, min_p=0, repeat_penalty=1.0,
+                   mtp=False, draft_max=2, projector='', port=8080)
+    seeds = {_BASELINE if verified else _PLAIN: options}
+    if model['mtp'] == 'present':
+        seeds[_MTP] = dict(options, mtp=True)
+    return seeds
+
+
+class Library:
+    def __init__(self, db_path: Path, root: Path):
+        self.db_path, self.root = Path(db_path), Path(root).expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS presets(id TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL REFERENCES models(id), name TEXT NOT NULL COLLATE NOCASE,
+                    options TEXT NOT NULL, UNIQUE(model_id, name));
+            ''')
+
+    @contextmanager
+    def _db(self):
+        db = sqlite3.connect(self.db_path, timeout=12)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys=ON')
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def add(self, path: str) -> dict:
+        try:
+            # Preserve the filename in GGUF snapshots symlinked to hash-only blobs:
+            # llama-server and the projector matcher both need the logical directory.
+            p = Path(path).expanduser()
+            file = p.parent.resolve() / p.name
+            if file.suffix.casefold() != '.gguf' or not file.is_file():
+                raise ValueError('Choose an existing regular .gguf file.')
+            _, selected = _info(file)
+            if _projector(file, selected):
+                raise ValueError('A projector is an attachment, not a launchable model.')
+            name, parts = _parts(file)
+            info, signatures, size, problems = {}, {}, 0, []
+            for index, part in enumerate(parts):
+                try:
+                    sig, header = _info(part)
+                    signatures[str(part)] = sig
+                    size += sig[-1]
+                    if 'error' in header:
+                        problems.append(f'{part.name}: {header["error"]}')
+                    if header.get('split.count', len(parts)) != len(parts) or header.get('split.no', index) != index:
+                        problems.append(f'{part.name}: shard numbering disagrees with its GGUF metadata.')
+                    if ('general.architecture' in header and 'general.architecture' in info and
+                            header['general.architecture'] != info['general.architecture']):
+                        problems.append(f'{part.name}: shard architectures do not match.')
+                    info.update(header)
+                except (OSError, ValueError) as exc:
+                    problems.append(f'{part.name}: {exc}')
+            candidates = _projectors(file.parent, name)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f'Unable to inspect GGUF: {exc}') from exc
+        file = parts[0]
+        arch = info.get('general.architecture', 'unknown')
+        layer_key = f'{arch}.nextn_predict_layers'
+        layers = info.get(layer_key, 0)
+        tensor = info.get('nextn_tensor')
+        if problems or arch == 'unknown':
+            mtp, evidence = 'unknown', '; '.join(problems) or 'No architecture metadata.'
+        elif layers and tensor:
+            mtp, evidence = 'present', f'{layer_key}={layers}; tensor {tensor}'
+        elif layers or tensor:
+            mtp, evidence = 'unknown', f'Incomplete evidence: {layer_key}={layers}; nextn tensor: {tensor or "not found"}.'
+        else:
+            mtp, evidence = 'absent', 'No positive nextn_predict_layers or .nextn. tensor found in the GGUF directory.'
+        model_id = hashlib.sha256(str(file).encode()).hexdigest()
+        display = _ALIASES.get(name, (name,))[0]
+        model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
+                     architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
+                     file_signatures=signatures, shards=list(map(str, parts)),
+                     projectors=sorted(candidates), projector_signatures=candidates)
+        if problems:
+            model['error'] = '; '.join(problems)
+        seeds = _seed(name, model)
+        with self._db() as db:
+            db.execute('INSERT INTO models VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
+                       (model_id, json.dumps(model)))
+            for label, options in seeds.items():
+                db.execute('''INSERT INTO presets VALUES (?, ?, ?, ?)
+                           ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options''',
+                           (str(uuid.uuid4()), model_id, label, json.dumps(options)))
+            for stale in {_BASELINE, _PLAIN, _MTP} - seeds.keys():
+                db.execute('DELETE FROM presets WHERE model_id=? AND name=?', (model_id, stale))
+        return model
+
+    def scan(self):
+        seen, errors = set(), []
+        external = (Path(p) for m in self.models() if not Path(m['path']).is_relative_to(self.root)
+                    for p in m['shards'] if Path(p).is_file())
+        for p in chain(self.root.rglob('*.[Gg][Gg][Uu][Ff]'), external):
+            try:
+                first = _parts(p)[1][0]
+                if first in seen or _projector(p, _info(p)[1]):
+                    continue
+                self.add(str(p))
+                seen.add(first)
+            except (ValueError, OSError) as exc:
+                errors.append(f'{p}: {exc}')
+        return {'scanned': len(seen), 'errors': errors}
+
+    def models(self) -> list[dict]:
+        with self._db() as db:
+            models = [json.loads(r[0]) for r in db.execute('SELECT data FROM models')]
+        for model in models:
+            if not files_current(model['file_signatures']):
+                reason = 'File missing or changed since inspection. Rescan the library.'
+                model.update(available=False, mtp='unknown', mtp_evidence=reason, error=reason)
+            model['projectors'] = [p for p in model['projectors']
+                                   if files_current({p: model['projector_signatures'][p]})]
+        return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))
+
+    def presets(self, model_id: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute('SELECT * FROM presets WHERE model_id=? ORDER BY rowid', (model_id,))
+            return [dict(dict(r), options=json.loads(r['options'])) for r in rows]
+
+    def save_preset(self, model_id: str, name: str, options: dict) -> dict:
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or not name.isprintable():
+            raise ValueError('Preset name must contain 1–100 printable characters.')
+        name = name.strip()
+        if name.casefold() in {s.casefold() for s in (_BASELINE, _PLAIN, _MTP)}:
+            raise ValueError('Choose a different name; built-in presets are read-only.')
+        options = validate_options(options)
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM models WHERE id=?', (model_id,)).fetchone():
+                raise ValueError('Unknown model ID.')
+            row = db.execute('''INSERT INTO presets VALUES (?, ?, ?, ?)
+                ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options
+                RETURNING id, model_id, name''', (str(uuid.uuid4()), model_id, name, json.dumps(options))).fetchone()
+            return dict(row, options=options)

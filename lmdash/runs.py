@@ -1,0 +1,473 @@
+"""Supervise one local server in a transient systemd user service."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import tempfile
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def _command(argv, timeout: float = 5):
+    try:
+        return subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"{argv[0]}: {exc}") from exc
+
+
+def _show(unit):
+    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient"
+    p = _command(["systemctl", "--user", "show", "--no-pager", "-p", keys, unit])
+    props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
+    if props.get("Id") != unit or (
+        p.returncode and props.get("LoadState") != "not-found"
+    ):
+        raise RuntimeError(p.stderr.strip() or f"Cannot inspect {unit}")
+    return props
+
+
+def _json_get(port, path):
+    """Only loopback; no proxy, curlrc, redirects or unbounded waits/bodies."""
+    p = _command(
+        [
+            "curl",
+            "-q",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "0.65",
+            "--max-filesize",
+            "65536",
+            "--write-out",
+            "\n%{http_code}",
+            f"http://127.0.0.1:{port}{path}",
+        ],
+        timeout=1.5,
+    )
+    body, _, status = p.stdout.rpartition("\n")
+    if p.returncode == 0 and status == "200" and len(body) <= 65536:
+        try:
+            value = json.loads(body)
+            if isinstance(value, dict):
+                return value
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def _ids(port):
+    data = _json_get(port, "/v1/models").get("data")
+    return (
+        [
+            x["id"]
+            for x in data
+            if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]
+        ]
+        if isinstance(data, list)
+        else []
+    )
+
+
+def _listeners(port):
+    """Inodes of listeners that may receive our IPv4 localhost connection."""
+    inodes = set()
+    for table in ("tcp", "tcp6"):
+        try:
+            rows = Path("/proc/net", table).read_text().splitlines()[1:]
+        except FileNotFoundError:
+            if table == "tcp6":
+                continue
+            raise RuntimeError("Cannot inspect local TCP listeners")
+        except OSError as exc:
+            raise RuntimeError(f"Cannot inspect local TCP listeners: {exc}") from exc
+        for row in rows:
+            fields = row.split()
+            address, hex_port = fields[1].split(":")
+            if (
+                fields[3] == "0A"
+                and int(hex_port, 16) == port
+                and address
+                in {
+                    "00000000",
+                    "0100007F",
+                    "0" * 32,
+                    "0000000000000000FFFF00000100007F",
+                }
+            ):
+                inodes.add(fields[9])
+    return inodes
+
+
+def _owns_listeners(pid, inodes):
+    if not inodes or pid <= 0:
+        return False
+    try:
+        remaining = {f"socket:[{i}]" for i in inodes}
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                remaining.discard(os.readlink(fd))
+            except FileNotFoundError:
+                continue
+        return not remaining
+    except OSError:
+        return False
+
+
+def _bindable(port):
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _unmanaged(port):
+    view = {
+        "state": "idle",
+        "name": None,
+        "managed": False,
+        "run_id": None,
+        "port": port,
+        "detail": "No managed run.",
+    }
+    if not _listeners(port) and _bindable(port):
+        return view
+    names = _ids(port) if _json_get(port, "/health").get("status") == "ok" else []
+    if names:
+        view.update(
+            state="external",
+            name=names[0],
+            detail="External model endpoint; observe only.",
+        )
+    else:
+        view.update(
+            state="conflict",
+            detail=f"Local port {port} is occupied; identity unverified.",
+        )
+    return view
+
+
+def _validate(argv, name, port):
+    if (
+        type(port) is not int
+        or not 1 <= port <= 65535
+        or not isinstance(name, str)
+        or not name.strip()
+    ):
+        raise ValueError("Expected a model name and a valid TCP port")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or any(not isinstance(a, str) or "\x00" in a for a in argv)
+    ):
+        raise ValueError("Invalid server arguments")
+    exe = Path(argv[0])
+    if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise ValueError(f"Server executable not found or not executable: {exe}")
+    for index, flag in enumerate(argv[1:], 2):
+        if flag not in ("-m", "--model", "--mmproj", "--port", "--host", "--alias"):
+            continue
+        if index >= len(argv):
+            raise ValueError(f"Missing argument for {flag}")
+        value = argv[index]
+        if flag in ("-m", "--model", "--mmproj") and (
+            not Path(value).is_absolute()
+            or not Path(value).is_file()
+            or not os.access(value, os.R_OK)
+        ):
+            raise ValueError(f"{flag}: file missing or unreadable: {value}")
+        if (flag == "--port" and value != str(port)) or (
+            flag == "--host" and value != "127.0.0.1"
+        ):
+            raise ValueError(f"{flag} does not match the local endpoint")
+
+
+class Runs:
+    def __init__(self, state_dir: Path, default_port: int = 8080):
+        self.state_dir = Path(state_dir).resolve()
+        if type(default_port) is not int or not 1 <= default_port <= 65535:
+            raise ValueError("Invalid default port")
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.default_port = default_port
+        # Distinct namespaces for independent dashboards and temporary test fixtures.
+        self._prefix = (
+            "lmdash-"
+            + hashlib.sha256(os.fsencode(self.state_dir)).hexdigest()[:12]
+            + "-"
+        )
+        self._file = self.state_dir / "run.json"
+
+    @contextmanager
+    def _lock(self):
+        with (self.state_dir / "run.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def _read(self):
+        try:
+            record = json.loads(self._file.read_text())
+            if not isinstance(record, dict) or not all(
+                re.fullmatch("[a-f0-9]{32}", record.get(k, "")) for k in ("id", "owner")
+            ):
+                raise ValueError("invalid run ownership identifiers")
+            # Do not re-check executable or model availability here: an already
+            # running process remains ours even if files were moved afterwards.
+            if (
+                type(record.get("port")) is not int
+                or not 1 <= record["port"] <= 65535
+                or not isinstance(record.get("name"), str)
+                or not isinstance(record.get("argv"), list)
+                or not record["argv"]
+                or not all(isinstance(a, str) for a in record["argv"])
+                or record["argv"][-1] == "--alias"
+            ):
+                raise ValueError("invalid run metadata")
+            return record
+        except FileNotFoundError:
+            return None
+        except (OSError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Cannot read run ownership: {exc}") from exc
+
+    def _write(self, record):
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=self.state_dir, delete=False
+        ) as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, self._file)
+        fd = os.open(self.state_dir, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _unit(self, r):
+        return self._prefix + r["id"] + ".service"
+
+    def _describe(self, r):
+        props = _show(self._unit(r))
+        if props["LoadState"] != "not-found" and (
+            props.get("Transient") != "yes"
+            or props.get("Description") != "LMDash " + r["owner"]
+        ):
+            raise RuntimeError("Unit ownership mismatch; refusing control")
+        return props
+
+    def _status(self, r):
+        if not r:
+            return _unmanaged(self.default_port)
+        props = self._describe(r)
+        if props["ActiveState"] == "inactive" and not r.get("failure"):
+            last = _unmanaged(r["port"])
+            if last["state"] == "idle" and r["port"] != self.default_port:
+                return _unmanaged(self.default_port)
+            return last
+        view: dict = {
+            "name": r["name"],
+            "managed": True,
+            "run_id": r["id"],
+            "port": r["port"],
+            "previous": r.get("previous"),
+        }
+        if props["ActiveState"] == "failed":
+            detail = f"{props['Result']} (status {props['ExecMainStatus']})"
+            if not r.get("failure"):
+                r["failure"] = detail
+                self._write(r)
+            view.update(state="failed", detail=r["failure"])
+        elif props["ActiveState"] == "inactive":
+            view.update(state="failed", detail=r["failure"])
+        else:
+            view.update(
+                state="loading", detail="Waiting for model health and identity."
+            )
+            inodes = _listeners(r["port"])
+            pid = int(props.get("MainPID", "0"))
+            if inodes and not _owns_listeners(pid, inodes):
+                view.update(
+                    state="conflict",
+                    detail="Listener is not owned by the managed server.",
+                )
+            elif inodes and _json_get(r["port"], "/health").get("status") == "ok":
+                names = _ids(r["port"])
+                alias = (
+                    r["argv"][r["argv"].index("--alias") + 1]
+                    if "--alias" in r["argv"]
+                    else None
+                )
+                if names and (alias is None or alias in names):
+                    if inodes == _listeners(r["port"]) and _owns_listeners(pid, inodes):
+                        view.update(state="ready", detail="Model ready.")
+                elif names:
+                    view.update(
+                        state="conflict",
+                        detail="Server reports a different model alias.",
+                    )
+        return view
+
+    def status(self) -> dict:
+        with self._lock():
+            try:
+                return self._status(self._read())
+            except RuntimeError as exc:
+                return {
+                    "state": "unknown",
+                    "managed": False,
+                    "name": None,
+                    "run_id": None,
+                    "port": self.default_port,
+                    "detail": str(exc),
+                }
+
+    def launch(
+        self, argv: list[str], name: str, port: int, expected_run_id: str | None = None
+    ) -> dict:
+        with self._lock():
+            _validate(argv, name, port)
+            old = self._read()
+            current = self._status(old)
+            if expected_run_id is not None and current["run_id"] != expected_run_id:
+                raise RuntimeError("Confirmed run changed; refresh before switching.")
+            if (
+                current["managed"]
+                and current["state"] != "failed"
+                and not expected_run_id
+            ):
+                raise RuntimeError(
+                    f"Confirm switching away from {current['name']} first."
+                )
+            r: dict = {
+                "id": uuid.uuid4().hex,
+                "owner": uuid.uuid4().hex,
+                "name": name,
+                "port": port,
+                "argv": argv,
+            }
+            if self._describe(r)["LoadState"] != "not-found":
+                raise RuntimeError("Generated unit already exists; refusing launch")
+            if (
+                "--expand-environment="
+                not in _command(["systemd-run", "--help"]).stdout
+            ):
+                raise RuntimeError(
+                    "systemd-run cannot guarantee literal argv (--expand-environment=no required)"
+                )
+            inodes = _listeners(port)
+            if (inodes or not _bindable(port)) and not (
+                old
+                and current["managed"]
+                and old["port"] == port
+                and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
+            ):
+                raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
+            if old and current["managed"]:
+                r["previous"] = (
+                    old.get("previous")
+                    if current["state"] == "failed"
+                    else {key: old[key] for key in ("argv", "name", "port")}
+                )
+                self._stop_owned(old)
+            self._write(
+                r
+            )  # Write ownership before submission, not after process startup.
+            if _listeners(port) or not _bindable(port):
+                r["failure"] = f"Local port {port} became occupied; refusing launch."
+                self._write(r)
+                raise RuntimeError(r["failure"])
+            cmd = [
+                "systemd-run",
+                "--user",
+                "--quiet",
+                "--unit=" + self._unit(r),
+                "--description=LMDash " + r["owner"],
+                "--service-type=exec",
+                "--expand-environment=no",
+                "--property=TimeoutStopSec=8s",
+                "--",
+                *argv,
+            ]
+            try:
+                p = _command(cmd, timeout=15)
+                if p.returncode:
+                    raise RuntimeError(
+                        p.stderr.strip() or "Transient unit submission failed"
+                    )
+            except RuntimeError as exc:
+                r["failure"] = str(exc)[:2000]
+                self._write(r)
+                raise
+            return self._status(r)
+
+    def _stop_owned(self, r):
+        props = self._describe(r)
+        if props["ActiveState"] != "inactive":
+            verb = "reset-failed" if props["ActiveState"] == "failed" else "stop"
+            p = _command(["systemctl", "--user", verb, self._unit(r)], timeout=15)
+            if p.returncode:
+                raise RuntimeError(p.stderr.strip() or "Stop failed")
+            if self._describe(r)["ActiveState"] != "inactive":
+                raise RuntimeError("Unit has not stopped; refusing to replace it")
+        r.pop("failure", None)
+        self._write(r)
+
+    def stop(self, expected_run_id: str) -> dict:
+        with self._lock():
+            r = self._read()
+            if not r or expected_run_id != r["id"] or not self._status(r)["managed"]:
+                raise RuntimeError("Run changed or is not owned")
+            self._stop_owned(r)
+            return self._status(r)
+
+    def logs(self) -> list[str]:
+        with self._lock():
+            r = self._read()
+            if not r:
+                return []
+            p = _command(
+                [
+                    "journalctl",
+                    "--user",
+                    "--no-pager",
+                    "-n",
+                    "100",
+                    "-u",
+                    self._unit(r),
+                    "-o",
+                    "json",
+                    "--output-fields=MESSAGE",
+                ]
+            )
+            lines = []
+            for line in p.stdout.splitlines():
+                try:
+                    msg = json.loads(line)["MESSAGE"]
+                    lines.append(
+                        msg[:4096]
+                        if isinstance(msg, str)
+                        else "[binary or oversized log entry]"
+                    )
+                except (ValueError, KeyError):
+                    continue
+            if r.get("failure"):
+                lines.append(r["failure"])
+            return lines[-100:]
