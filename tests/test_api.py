@@ -20,7 +20,8 @@ class DemoLibrary:
     def presets(self, model_id):
         return self.saved
 
-    def save_preset(self, model_id, name, options):
+    def save_preset(self, model_id, name, options, *, create_only):
+        assert create_only
         row = {"id": "p1", "name": name, "options": options}
         self.saved.append(row)
         return row
@@ -107,6 +108,39 @@ def test_end_to_end_api_contract():
 
 
 from fastapi.testclient import TestClient
+
+
+def test_save_overwrites_selected_preset_by_id_and_save_as_never_overwrites(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.engine import build_argv
+    from lmdash.library import Library
+    from test_engine import fake_build
+    from test_library import gguf
+
+    root = tmp_path / 'models'
+    library = Library(tmp_path / 'db', root)
+    model_id = library.add(str(gguf(root / 'model.gguf')))['id']
+    other_id = library.add(str(gguf(root / 'other.gguf')))['id']
+    [seed] = library.presets(model_id)
+    [other] = library.presets(other_id)
+    options = dict(seed['options'], context=2048)
+    backend = SimpleNamespace(library=library, binary=fake_build(tmp_path / 'llama-server'), build_argv=build_argv)
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        path = f'/api/presets/{model_id}'
+        updated = c.post(f"{path}/{seed['id']}", json={'options': options})
+        assert updated.is_success, updated.text
+        changed = {**seed, 'options': options}
+        assert updated.json()['preset'] == changed
+        assert c.post(f"{path}/{other['id']}", json={'options': options}).status_code == 404
+        assert c.post(f"{path}/{seed['id']}", json={'options': dict(options, context=0)}).status_code == 422
+        copy = c.post(path, json={'name': 'Daily copy', 'options': options})
+        assert copy.is_success, copy.text
+        assert copy.json()['preset']['id'] != seed['id']
+        duplicate = c.post(path, json={'name': 'daily COPY', 'options': dict(options, context=4096)})
+        assert duplicate.status_code == 409
+        assert c.post('/api/library/scan', json={}).is_success
+        assert c.get(path).json()['presets'] == [changed, copy.json()['preset']]
 
 
 def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_library(tmp_path):

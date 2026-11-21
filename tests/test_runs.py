@@ -204,10 +204,12 @@ def test_restore_requires_current_failed_run_and_revalidates_saved_options(
             return client.post("/api/restore", json={"expected_run_id": run_id, **extra})
 
         try:
-            first = launch(options=options)
+            first = launch(options=options, preset_id="working-preset")
             assert first.is_success, first.text
             first_id = first.json()["run_id"]
             until(lambda: status()["state"] == "ready")
+            configuration = {"model_id": "working", "options": options, "preset_id": "working-preset"}
+            assert status()["configuration"] == configuration
             failed = launch(
                 options={**options, "alias": "broken-replacement"},
                 expected_run_id=first_id,
@@ -245,6 +247,7 @@ def test_restore_requires_current_failed_run_and_revalidates_saved_options(
             assert restored_id not in (first_id, failed_id)
             until(lambda: status()["state"] == "ready")
             assert status()["name"] == "working preset"
+            assert status()["configuration"] == configuration
             assert not status().get("previous")
             assert any('"-c", "12345"' in line for line in backend.runs.logs())
             assert restore(failed_id).status_code == 409

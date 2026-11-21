@@ -228,6 +228,9 @@ class Library:
                     model_id TEXT NOT NULL REFERENCES models(id), name TEXT NOT NULL COLLATE NOCASE,
                     options TEXT NOT NULL, UNIQUE(model_id, name));
             ''')
+            db.execute('BEGIN IMMEDIATE')
+            if not any(r['name'] == 'customized' for r in db.execute('PRAGMA table_info(presets)')):
+                db.execute('ALTER TABLE presets ADD COLUMN customized INTEGER NOT NULL DEFAULT 0')
 
     @contextmanager
     def _db(self):
@@ -298,11 +301,12 @@ class Library:
             db.execute('INSERT INTO models VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
                        (model_id, json.dumps(model)))
             for label, options in seeds.items():
-                db.execute('''INSERT INTO presets VALUES (?, ?, ?, ?)
-                           ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options''',
+                db.execute('''INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)
+                           ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options
+                           WHERE presets.customized=0''',
                            (str(uuid.uuid4()), model_id, label, json.dumps(options)))
             for stale in {_BASELINE, _PLAIN, _MTP} - seeds.keys():
-                db.execute('DELETE FROM presets WHERE model_id=? AND name=?', (model_id, stale))
+                db.execute('DELETE FROM presets WHERE model_id=? AND name=? AND customized=0', (model_id, stale))
         return model
 
     def scan(self):
@@ -340,21 +344,32 @@ class Library:
 
     def presets(self, model_id: str) -> list[dict]:
         with self._db() as db:
-            rows = db.execute('SELECT * FROM presets WHERE model_id=? ORDER BY rowid', (model_id,))
+            rows = db.execute('SELECT id, model_id, name, options FROM presets WHERE model_id=? ORDER BY rowid', (model_id,))
             return [dict(dict(r), options=json.loads(r['options'])) for r in rows]
 
-    def save_preset(self, model_id: str, name: str, options: dict) -> dict:
+    def save_preset(self, model_id: str, name: str, options: dict, *, create_only=False) -> dict:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or not name.isprintable():
             raise ValueError('Preset name must contain 1–100 printable characters.')
         name = name.strip()
         if name.casefold() in {s.casefold() for s in (_BASELINE, _PLAIN, _MTP)}:
-            raise ValueError('Choose a different name; built-in presets are read-only.')
+            raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
         options = validate_options(options)
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
             if not db.execute('SELECT 1 FROM models WHERE id=?', (model_id,)).fetchone():
                 raise ValueError('Unknown model ID.')
-            row = db.execute('''INSERT INTO presets VALUES (?, ?, ?, ?)
-                ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options
+            conflict = 'NOTHING' if create_only else 'UPDATE SET options=excluded.options'
+            row = db.execute(f'''INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)
+                ON CONFLICT(model_id, name) DO {conflict}
                 RETURNING id, model_id, name''', (str(uuid.uuid4()), model_id, name, json.dumps(options))).fetchone()
+            if row is None:
+                raise RuntimeError('A preset already has that name. Choose another name or use Save to update the selected preset.')
             return dict(row, options=options)
+
+    def update_preset(self, model_id: str, preset_id: str, options: dict) -> dict | None:
+        options = validate_options(options)
+        with self._db() as db:
+            row = db.execute('''UPDATE presets SET options=?, customized=1
+                WHERE model_id=? AND id=? RETURNING id, model_id, name''',
+                (json.dumps(options), model_id, preset_id)).fetchone()
+            return dict(row, options=options) if row is not None else None

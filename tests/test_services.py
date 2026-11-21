@@ -51,6 +51,70 @@ def test_higgs_on_demand_without_activating_worker(monkeypatch):
     assert speech._higgs()["label"] == "Worker active"
 
 
+def test_comfyui_controls_only_its_user_unit_and_links_when_serving(monkeypatch):
+    from lmdash import services as integrations
+
+    unit = "comfyui.service"
+    props = {"LoadState": "not-found", "ActiveState": "inactive", "MainPID": "0"}
+    listeners = set()
+    commands = []
+
+    def show(name):
+        assert name == unit
+        return props
+
+    def systemctl(argv, timeout):
+        verb = argv[2]
+        assert argv == ["systemctl", "--user", verb, unit]
+        commands.append(verb)
+        props.update(ActiveState="active" if verb == "start" else "inactive",
+                     MainPID="123" if verb == "start" else "0")
+        if verb == "stop":
+            listeners.clear()
+        return CompletedProcess(argv, 0, "", "")
+
+    def health(port, path):
+        assert (port, path) == (8188, "/system_stats")
+        return {"system": {}, "devices": []}
+
+    monkeypatch.setattr(integrations, "_show", show)
+    monkeypatch.setattr(integrations, "_command", systemctl)
+    monkeypatch.setattr(integrations, "_listeners", lambda port: listeners.copy())
+    monkeypatch.setattr(integrations, "_bindable", lambda port: not listeners)
+    monkeypatch.setattr(integrations, "_owns_listeners", lambda pid, sockets: pid == 123 and sockets == {"ours"})
+    monkeypatch.setattr(integrations, "_json_get", health)
+    monkeypatch.setattr(integrations, "_higgs", lambda: {"id": "higgs"})
+    monkeypatch.setattr(integrations, "_speech", lambda spec: {"id": spec.id})
+
+    def row():
+        rows = integrations.services()
+        assert [r["id"] for r in rows] == ["higgs", "parakeet", "kokoro", "comfyui"]
+        return rows[-1]
+
+    assert row()["actions"] == []
+    props.update(LoadState="loaded")
+    listeners.add("other")
+    assert row()["state"] == "conflict"
+    with pytest.raises(RuntimeError, match="8188"):
+        integrations.control("comfyui", "start")
+    assert not commands
+    listeners.clear()
+    assert row()["actions"] == ["start"]
+    starting = integrations.control("comfyui", "start")
+    assert starting["state"] == "loading" and "url" not in starting
+    listeners.add("other")
+    assert "url" not in row()
+    listeners.clear()
+    listeners.add("ours")
+    running = row()
+    assert running["state"] == "running"
+    assert running["url"] == "http://127.0.0.1:8188/"
+    assert running["actions"] == ["stop"]
+    assert integrations.control("comfyui", "stop")["state"] == "stopped"
+    assert "url" not in row()
+    assert commands == ["start", "stop"]
+
+
 @pytest.mark.parametrize("service_id", ["kokoro", "parakeet"])
 def test_explicit_wrapper_start_and_pidfd_stop_never_follow_stale_pid(
     tmp_path, monkeypatch, service_id
@@ -129,8 +193,8 @@ def test_missing_integrations_do_not_advertise_start_or_stop(tmp_path, monkeypat
         lambda i: speech.Spec(i, tmp_path / i, 12345, tmp_path / "missing"),
     )
     rows = speech.services()
-    assert [r["id"] for r in rows] == ["higgs", "parakeet", "kokoro"]
-    assert [r["kind"] for r in rows] == ["TTS", "STT", "TTS"]
+    assert [r["id"] for r in rows] == ["higgs", "parakeet", "kokoro", "comfyui"]
+    assert [r["kind"] for r in rows] == ["TTS", "STT", "TTS", "Image"]
     assert all(r["state"] == "unknown" and not r["actions"] for r in rows)
     for service_id, verb in [
         ("bogus", "start"),

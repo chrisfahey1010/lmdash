@@ -1,6 +1,6 @@
 import {useEffect,useId,useState} from 'react';
 import {Box,CircuitBoard,FileBox,Layers3,Play,Save,SlidersHorizontal,SquareStack,Unplug} from 'lucide-react';
-import {api,defaults,errorText,gib,preferred,presetPath,type Engine,type Model,type Options,type Preset,type Run} from './api';
+import {api,defaults,errorText,gib,preferred,presetPath,sameOptions,type Engine,type LaunchConfiguration,type Model,type Options,type Preset,type Run} from './api';
 import {Alert,Modal,titleCase} from './components';
 import AdvancedSettings,{optionIssue} from './AdvancedSettings';
 export function runtimeIssue(run:Run|null,port:Options['port']){
@@ -12,32 +12,69 @@ export function runtimeIssue(run:Run|null,port:Options['port']){
   if(run.managed&&!run.run_id||(!run.managed&&['ready','loading'].includes(run.state)))return 'Run ownership is unverified. Launch is locked.';
   return '';
 }
-export type LaunchRequest={model_id:string;name:string;options:Options};
+export type LaunchRequest={model_id:string;name:string;options:Options;preset_id:string|null};
+function launchPreset(config:LaunchConfiguration, model:Model, presets:Preset[]){
+  if(config.preset_id!==undefined)return presets.find(p=>p.id===config.preset_id);
+  // Older runs have options but no preset ID. Match by values when possible.
+  const initial={...defaults(model),...config.options};
+  return preferred(presets.filter(p=>sameOptions({...defaults(model),...p.options},initial)))??preferred(presets);
+}
 type Props={model:Model;engine:Engine;run:Run|null;locked:boolean;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void};
 export default function Editor({model,engine,run,locked,libraryError,refreshModel,onLaunch}:Props){
-  const modeHelp=useId(),effortHelp=useId();
-  const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[save,setSave]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
-  useEffect(()=>{const ctrl=new AbortController();setProblem('');api<{presets:Preset[]}>(presetPath(model.id),undefined,ctrl.signal).then(r=>{if(ctrl.signal.aborted)return;const p=preferred(r.presets);setPresets(r.presets);setPresetId(p?.id??'');setOptions(p?{...defaults(model),...p.options}:defaults(model));}).catch(e=>{if(!ctrl.signal.aborted)setProblem(errorText(e));});return()=>ctrl.abort();},[model.id,retry]);
-  const base=presets.find(p=>p.id===presetId),dirty=options&&!!base&&JSON.stringify({...defaults(model),...base.options})!==JSON.stringify(options);
+  const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId();
+  const [initialLaunch]=useState(()=>run?.configuration?.model_id===model.id?run.configuration:undefined);
+  const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[saveAs,setSaveAs]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
+  useEffect(()=>{const ctrl=new AbortController();setProblem('');api<{presets:Preset[]}>(presetPath(model.id),undefined,ctrl.signal).then(r=>{if(ctrl.signal.aborted)return;const p=initialLaunch?launchPreset(initialLaunch,model,r.presets):preferred(r.presets);setPresets(r.presets);setPresetId(p?.id??'');setOptions({...defaults(model),...(initialLaunch?.options??p?.options)});}).catch(e=>{if(!ctrl.signal.aborted)setProblem(errorText(e));});return()=>ctrl.abort();},[model.id,retry,initialLaunch]);
+  const base=presets.find(p=>p.id===presetId),dirty=!!options&&!!base&&!sameOptions({...defaults(model),...base.options},options);
+  const configuration=run?.configuration;
+  const unchanged=!!options&&run?.managed&&run.state!=='failed'&&configuration?.model_id===model.id
+    &&presetId===(launchPreset(configuration,model,presets)?.id??'')
+    &&sameOptions(options,{...defaults(model),...configuration.options});
   const edit=(delta:Partial<Options>)=>setOptions(o=>o?{...o,...delta}:o);
   const issue=options?optionIssue(options,model,engine):'';
   const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file and scan again.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'');
+  const saveBlock=issue||(!model.available?'This model file is unavailable.':!engine.available?'llama-server is unavailable.':'');
   const mtpSupport=model.mtp==='present'&&engine.mtp;
   const effort=model.reasoning_effort;
   const levels=engine.reasoning_effort?effort?.levels??[]:[];
   const savedEffort=options?.reasoning_effort;
-  async function savePreset(){if(!options||saving||!name.trim())return;setSaving(true);setSaveError('');try{const r=await api<{preset?:Preset}>(presetPath(model.id),{name:name.trim(),options});const {presets:items}=await api<{presets:Preset[]}>(presetPath(model.id));const p=items.find(v=>v.id===r?.preset?.id)??items.filter(v=>v.name===name.trim()).at(-1);if(!p)throw new Error('Saved preset was not found when the library was refreshed.');setPresets(items);setPresetId(p.id);setSave(false);}catch(e){setSaveError(errorText(e));}finally{setSaving(false);}}
+  function closeSaveAs(){if(!saving){setSaveAs(false);setSaveError('');}}
+  async function savePreset(copy:boolean){
+    const label=name.trim();
+    if(!options||saving||locked||saveBlock||(copy?!label:!dirty||!base))return;
+    setSaving(true);setSaveError('');
+    try{
+      const {preset:saved}=await api<{preset:Preset}>(presetPath(model.id,copy?undefined:base?.id),copy?{name:label,options}:{options});
+      const {presets:items}=await api<{presets:Preset[]}>(presetPath(model.id));
+      const p=items.find(v=>v.id===saved.id&&v.name===(copy?label:base?.name)&&sameOptions(v.options,options));
+      if(!p||(!copy&&p.id!==base?.id))throw new Error('Could not verify the saved preset.');
+      setPresets(items);setPresetId(p.id);setSaveAs(false);
+    }catch(e){setSaveError(errorText(e));}finally{setSaving(false);}
+  }
   return <section className="panel editor" aria-label="Launch configuration"><div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">llama.cpp</span></div><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{model.name}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
-    {problem&&<><Alert>{problem}</Alert><button onClick={()=>setRetry(v=>v+1)}>Retry presets</button></>}{!options&&!problem&&<p className="muted">Loading presets…</p>}{options&&<><div className="form-group"><div className="group-heading"><h3>Launch preset</h3>{dirty&&<span className="modified">Modified</span>}</div><div className="preset-row"><label className="preset-select"><SquareStack/><select aria-label="Saved preset" value={presetId} onChange={e=>{const p=presets.find(v=>v.id===e.target.value);setPresetId(p?.id??'');setOptions({...defaults(model),...p?.options});}}>{!presets.length&&<option value="">Unsaved configuration</option>}{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label><button title="Save current options as a new preset" onClick={()=>{setName('');setSaveError('');setSave(true);}} disabled={!!issue||!model.available||!engine.available}><Save/> Save preset</button></div></div>
+    {problem&&<><Alert>{problem}</Alert><button onClick={()=>setRetry(v=>v+1)}>Retry presets</button></>}{!options&&!problem&&<p className="muted">Loading presets…</p>}{options&&<>
+    <div className="form-group"><div className="group-heading"><h3>Launch preset</h3>{dirty&&<span className="modified">Modified</span>}</div>
+      <div className="preset-row">
+        <label className="preset-select"><SquareStack/><select aria-label="Saved preset" value={presetId} disabled={locked||saving} onChange={e=>{const p=presets.find(v=>v.id===e.target.value);setPresetId(p?.id??'');setOptions({...defaults(model),...p?.options});setSaveError('');}}>{!presetId&&<option value="">Unsaved configuration</option>}{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <div className="preset-actions">
+          <button className="preset-save" title={base?`Save changes to ${base.name}`:'Select a saved preset to overwrite'} onClick={()=>void savePreset(false)} disabled={!dirty||!!saveBlock||locked||saving}><Save/> Save</button>
+          <button className="preset-save" title="Save current options as a new preset" onClick={()=>{setName('');setSaveError('');setSaveAs(true);}} disabled={locked||saving}>Save As</button>
+        </div>
+      </div>
+      {!saveAs&&saveError&&<Alert>{saveError}</Alert>}
+    </div>
     <div className="form-group common"><div className="group-heading"><h3>Common overrides</h3></div><div className="field-grid common-fields">
       <label className="field">Context length<div className="unit-input"><input aria-label="Context length" type="number" min="1" step="1" value={options.context} onChange={e=>edit({context:e.target.value===''?'':Number(e.target.value)})}/><span>tokens</span></div></label>
       <label className="field">Thinking mode<select aria-describedby={modeHelp} value={options.reasoning} onChange={e=>{const reasoning=e.target.value as Options['reasoning'];edit(reasoning==='off'?{reasoning,reasoning_effort:undefined}:{reasoning});}}><option value="auto">Auto · follow template</option><option value="on">On · enable thinking</option><option value="off">Off · disable thinking</option></select></label>
       <label className="field">Default reasoning effort<select aria-describedby={effortHelp} value={savedEffort??''} disabled={options.reasoning==='off'||(!levels.length&&!savedEffort)} onChange={e=>edit({reasoning_effort:e.target.value||undefined})}><option value="">Model default{effort?` (${effort.default})`:''}</option>{savedEffort&&!levels.includes(savedEffort)&&<option value={savedEffort}>Unavailable: {savedEffort}</option>}{levels.map(level=><option key={level} value={level}>{level==='xhigh'?'XHigh':titleCase(level)}</option>)}</select></label>
+      <div className="mtp-field">
+        <label className="field">MTP<span className="mtp-switch"><input className="switch" type="checkbox" role="switch" aria-describedby={mtpHelp} checked={options.mtp} disabled={!mtpSupport&&!options.mtp} onChange={e=>edit({mtp:e.target.checked})}/></span></label>
+        <p id={mtpHelp} className="field-help">{model.mtp==='absent'?'No MTP tensors in this file.':model.mtp==='unknown'?'File capability is unverified.':!engine.mtp?'Engine support is unconfirmed.':'MTP support detected.'}</p>
+      </div>
     </div><p id={modeHelp} className="field-help">Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
-    <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':!engine.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p>
-    <label className="mtp-row"><span><strong>Multi-token prediction <small>MTP</small></strong><span>{model.mtp==='absent'?'No MTP tensors in this file.':model.mtp==='unknown'?'File capability is unverified.':!engine.mtp?'Engine support is unconfirmed.':'Model tensors and engine support detected.'}</span></span><input className="switch" type="checkbox" role="switch" aria-label="Multi-token prediction" checked={options.mtp} disabled={!mtpSupport&&!options.mtp} onChange={e=>edit({mtp:e.target.checked})}/></label></div>
+    <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':!engine.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p></div>
     <AdvancedSettings options={options} model={model} edit={edit} issue={issue} locked={locked} refresh={refreshModel}/></>}
-    </div><div className="launch-bar">{block&&<div className="block-reason"><Unplug/>{block}</div>}<div className="launch-bottom"><div><span className="kicker">Launch target</span><code>127.0.0.1:{options?.port||'—'}</code></div><button className="primary launch" disabled={!options||!!block||locked} onClick={()=>options&&onLaunch({model_id:model.id,name:model.name,options:{...options}})}><Play/>{run?.managed?'Switch model':'Launch model'}</button></div></div>
-    {save&&<Modal title="Save a new preset" overline="Launch configuration" onClose={()=>{if(!saving)setSave(false);}}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset();}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{saveError&&<Alert>{saveError}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={()=>setSave(false)}>Cancel</button><button className="primary" disabled={saving||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}</section>;
+    </div><div className="launch-bar">{block&&<div className="block-reason"><Unplug/>{block}</div>}<div className="launch-bottom"><div><span className="kicker">Launch target</span><code>127.0.0.1:{options?.port||'—'}</code></div><button className="primary launch" disabled={!options||!!block||locked||unchanged} title={unchanged?'No changes since the current launch':undefined} onClick={()=>options&&onLaunch({model_id:model.id,name:model.name,options:{...options},preset_id:presetId||null})}><Play/>{run?.managed?(run.state==='failed'?'Retry launch':'Switch model'):'Launch model'}</button></div></div>
+    {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||saveBlock)&&<Alert>{saveError||saveBlock}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saving||!name.trim()||!!saveBlock}><Save/> Save as new preset</button></div></form></Modal>}</section>;
 }
 export function NoModel({loaded}:{loaded:boolean}){return <section className="panel editor no-model"><Box/><h2>{loaded?'No model selected':'Waiting for the library'}</h2><p>Add a local GGUF or scan the library to configure a launch.</p></section>;}

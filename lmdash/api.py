@@ -20,7 +20,11 @@ class ModelInput(Input):
     options: dict[str, Any]
 
 
-class Launch(ModelInput):
+class LaunchConfiguration(ModelInput):
+    preset_id: str | None = Field(None, min_length=1, max_length=128)
+
+
+class Launch(LaunchConfiguration):
     expected_run_id: str | None = Field(None, min_length=1, max_length=128)
 
 
@@ -28,9 +32,12 @@ class Confirmation(Input):
     expected_run_id: str = Field(min_length=1, max_length=128)
 
 
-class SavePreset(Input):
-    name: str = Field(min_length=1, max_length=80)
+class PresetOptions(Input):
     options: dict[str, Any]
+
+
+class SavePreset(PresetOptions):
+    name: str = Field(min_length=1, max_length=80)
 
 
 class Add(Input):
@@ -153,9 +160,17 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             raise ValueError("Give the preset a name.")
         return {
             "preset": backend.library.save_preset(
-                model_id, data.name.strip(), data.options
+                model_id, data.name.strip(), data.options, create_only=True
             )
         }
+
+    @app.post("/api/presets/{model_id}/{preset_id}")
+    def update_preset(model_id: str, preset_id: str, data: PresetOptions):
+        command(model_id, data.options)
+        preset = backend.library.update_preset(model_id, preset_id, data.options)
+        if preset is None:
+            raise HTTPException(404, "The selected preset is no longer available.")
+        return {"preset": preset}
 
     @app.post("/api/preview")
     def preview(data: ModelInput):
@@ -168,14 +183,16 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         return backend.runs.launch(
             *launch_args(data),
             data.expected_run_id,
-            configuration=data.model_dump(include={"model_id", "options"}),
+            configuration=data.model_dump(
+                include={"model_id", "options", "preset_id"}, exclude_unset=True
+            ),
         )
 
     @app.post("/api/restore")
     def restore(data: Confirmation):
         return backend.runs.restore(
             data.expected_run_id,
-            lambda saved: launch_args(ModelInput.model_validate(saved)),
+            lambda saved: launch_args(LaunchConfiguration.model_validate(saved)),
         )
 
     @app.post("/api/stop")

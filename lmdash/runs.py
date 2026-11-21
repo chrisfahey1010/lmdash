@@ -301,6 +301,8 @@ class Runs:
             "run_id": r["id"],
             "port": r["port"],
         }
+        if isinstance(configuration := r.get("configuration"), dict):
+            view["configuration"] = configuration
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
             if not r.get("failure"):

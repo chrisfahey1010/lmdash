@@ -20,9 +20,12 @@ _NAMES = {
     "higgs": ("Higgs TTS 3", "TTS"),
     "parakeet": ("Parakeet", "STT"),
     "kokoro": ("Kokoro", "TTS"),
+    "comfyui": ("ComfyUI", "Image"),
 }
 _SOCKET = "higgs-tts3.socket"
 _WORKER = "higgs-tts3.service"
+_COMFY_UNIT = "comfyui.service"
+_COMFY_PORT = 8188
 
 
 def _row(service_id, state, label, detail, actions=()):
@@ -261,9 +264,42 @@ def _speech(spec):
         return row("unknown", "Unknown", str(exc))
 
 
+def _comfyui():
+    def row(*args):
+        return _row("comfyui", *args)
+
+    try:
+        unit = _show(_COMFY_UNIT)
+        if unit["LoadState"] != "loaded":
+            return row("unknown", "Unavailable", "ComfyUI user service is not installed or not loadable.")
+        state = unit["ActiveState"]
+        if state in ("inactive", "failed"):
+            if _listeners(_COMFY_PORT) or not _bindable(_COMFY_PORT):
+                return row("conflict", "Port unavailable", f"Local port {_COMFY_PORT} is occupied.")
+            if state == "failed":
+                return row("failed", "Failed", "Check the comfyui.service journal for details.", ["start"])
+            return row("stopped", "Stopped", "ComfyUI user service is inactive.", ["start"])
+        if state in ("active", "activating"):
+            listeners = _listeners(_COMFY_PORT)
+            pid = int(unit.get("MainPID", "0"))
+            if listeners:
+                if not _owns_listeners(pid, listeners):
+                    return row("conflict", "Unverified listener", f"Port {_COMFY_PORT} is not owned by the ComfyUI service.", ["stop"])
+                stats = _json_get(_COMFY_PORT, "/system_stats")
+                if isinstance(stats.get("system"), dict) and isinstance(stats.get("devices"), list):
+                    return dict(row("running", "Running", "ComfyUI is serving on localhost.", ["stop"]),
+                                url=f"http://127.0.0.1:{_COMFY_PORT}/")
+            return row("loading", "Starting", f"Waiting for ComfyUI on port {_COMFY_PORT}.", ["stop"])
+        return row("unknown", "Transitioning", f"ComfyUI user service: {state}.")
+    except (RuntimeError, OSError, ValueError) as exc:
+        return row("unknown", "Unknown", str(exc))
+
+
 def _inspect(service_id):
     if service_id == "higgs":
         return _higgs()
+    if service_id == "comfyui":
+        return _comfyui()
     try:
         return _speech(_spec(service_id))
     except (ValueError, OSError) as exc:
@@ -279,6 +315,17 @@ def control(service_id: str, action: str) -> dict:
         raise ValueError("Unknown service or action")
     if service_id == "higgs":
         return _higgs_control(action)
+    if service_id == "comfyui":
+        row = _comfyui()
+        if action not in row["actions"]:
+            raise RuntimeError(row["detail"])
+        p = _command(["systemctl", "--user", action, _COMFY_UNIT], timeout=100)
+        if p.returncode:
+            raise RuntimeError(p.stderr.strip() or "ComfyUI control failed")
+        row = _comfyui()
+        if row["state"] not in (("loading", "running") if action == "start" else ("stopped",)):
+            raise RuntimeError(f"{action} could not be verified: {row['detail']}")
+        return row
     spec = _spec(service_id)
     # A wrapper may take minutes to load weights: serialize dashboard mutations,
     # not status probes. Never start a second worker while the first is loading.

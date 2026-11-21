@@ -22,12 +22,12 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   await page.getByRole('button',{name:new RegExp(small.name)}).click();await page.getByLabel('Context length').fill('12345');
   await page.getByLabel('Served alias').fill('Daily model');
   await page.getByRole('button',{name:'Copy command'}).click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe("llama-server --alias 'Daily model' -c 12345");
-  await page.getByRole('button',{name:'Save preset'}).click();await page.getByLabel('Preset name').fill('Daily work');await page.getByRole('button',{name:'Save as new preset'}).click();
+  await page.getByRole('button',{name:'Save As',exact:true}).click();await page.getByLabel('Preset name').fill('Daily work');await page.getByRole('button',{name:'Save as new preset'}).click();
   await expect(page.getByLabel('Saved preset')).toHaveValue('saved');
   await page.getByRole('button',{name:'Launch model'}).click();await expect(page.getByText('Loading',{exact:true})).toBeVisible();
   f.run.state='ready';f.lines=['Listening on loopback','Runtime initialized'];await expect(page.getByText('Runtime initialized',{exact:true})).toBeVisible();await expect(page.getByText('Ready',{exact:true})).toBeVisible();
   await page.reload();await expect(page.getByText('Daily model',{exact:true})).toBeVisible();await page.getByRole('button',{name:'Stop model'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm stop'}).click();await expect(page.getByText('Idle',{exact:true})).toBeVisible();
-  expect(f.posts.filter(p=>p.url==='/launch').map(p=>p.data)).toEqual([{model_id:'nine',options:{...opts,alias:'Daily model',context:12345},expected_run_id:null}]);
+  expect(f.posts.filter(p=>p.url==='/launch').map(p=>p.data)).toEqual([{model_id:'nine',options:{...opts,alias:'Daily model',context:12345},preset_id:'saved',expected_run_id:null}]);
   expect(f.posts.find(p=>p.url==='/stop')?.data).toEqual({expected_run_id:'fresh'});expect(f.posts.some(p=>p.url==='/library/scan')).toBeTruthy();
   expect(f.posts.every(p=>p.marker==='1'&&p.content==='application/json')).toBeTruthy();
 });
@@ -61,7 +61,7 @@ test('sets and saves a model-supported reasoning default separately from thinkin
   const command=page.getByRole('region',{name:'Advanced settings'}).locator('pre');
   await expect(command).toContainText('--reasoning-effort medium');
   await expect(command).toContainText('--reasoning-budget 4096');
-  await page.getByRole('button',{name:'Save preset'}).click();await page.getByLabel('Preset name').fill('Medium fallback');
+  await page.getByRole('button',{name:'Save As',exact:true}).click();await page.getByLabel('Preset name').fill('Medium fallback');
   await page.getByRole('button',{name:'Save as new preset'}).click();await expect(page.getByLabel('Saved preset')).toHaveValue('saved');
   await page.reload();await page.getByLabel('Saved preset').selectOption('saved');await expect(effort).toHaveValue('medium');
   await mode.selectOption('off');await expect(effort).toBeDisabled();
@@ -88,6 +88,26 @@ test('shows only advertised speech actions, rechecks them, and bounds the journa
   const f=await fixture(page);f.run={...active};f.lines=Array.from({length:600},(_,i)=>`Journal entry ${i}`);await page.goto('/');await expect(page.getByText('Ready on demand',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 599',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 0',{exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Start Kokoro'})).toHaveCount(0);await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();expect(f.posts.filter(p=>p.url!=='/preview')).toHaveLength(0);
   await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.filter(p=>p.url!=='/preview').map(p=>p.url)).toEqual(['/services/parakeet/start']);
+});
+
+test('puts ComfyUI under speech services and links only while serving',async({page})=>{
+  const f=await fixture(page);
+  const comfy={id:'comfyui',name:'ComfyUI',kind:'Image',state:'stopped',label:'Stopped',detail:'User service inactive.',actions:['start'],url:undefined as string|undefined};
+  f.services.unshift(comfy);
+  await page.goto('/');
+  const panel=page.getByRole('region',{name:'Integrations'});
+  await expect(panel.getByRole('heading',{level:3})).toHaveText(['Higgs Audio','Parakeet','Kokoro','ComfyUI']);
+  const link=panel.getByRole('link',{name:'Open ComfyUI'});
+  await expect(link).toHaveCount(0);
+  await panel.getByRole('button',{name:'Start ComfyUI'}).click();
+  Object.assign(comfy,{state:'running',url:'http://127.0.0.1:8188/'});
+  await page.getByRole('button',{name:'Confirm start'}).click();
+  await expect(link).toHaveAttribute('href',comfy.url!);
+  await panel.getByRole('button',{name:'Stop ComfyUI'}).click();
+  comfy.state='stopped';
+  await page.getByRole('button',{name:'Confirm stop'}).click();
+  await expect(link).toHaveCount(0);
+  expect(f.posts.filter(p=>p.url.startsWith('/services')).map(p=>p.url)).toEqual(['/services/comfyui/start','/services/comfyui/stop']);
 });
 
 test('offers explicit recovery after replacement failure and rejects stale confirmation',async({page})=>{
