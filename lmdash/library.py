@@ -11,7 +11,34 @@ import sqlite3
 import stat
 import uuid
 
-from .engine import file_signature, files_current, validate_options
+from .engine import REASONING_LEVELS, file_signature, files_current, validate_options
+
+
+def _reasoning_effort(template):
+    # Recognize an explicit template whitelist, not a name, architecture or
+    # mention of reasoning_effort. Never execute templates during a scan.
+    assignment = re.search(
+        r'''\{%-?\s*set\s+(\w+)\s*=\s*reasoning_effort\s*\|\s*default\(\s*(['"])(\w+)\2\s*\)\s*-?%\}''',
+        template,
+    )
+    if not assignment:
+        return None
+    variable, _, default = assignment.groups()
+    allowed = re.search(
+        rf'\{{%-?\s*if\s+{variable}\s+not\s+in\s*[(\[]([^\])]+)[)\]]\s*-?%\}}\s*\{{\{{-?\s*raise_exception\(',
+        template,
+    )
+    if not allowed:
+        return None
+    declared = set()
+    for item in allowed[1].split(','):
+        value = re.fullmatch(r'''\s*(['"])(\w+)\1\s*''', item)
+        if not value:
+            return None
+        declared.add(value[2])
+    if default not in declared or not declared.issubset(REASONING_LEVELS):
+        return None
+    return {'levels': [level for level in REASONING_LEVELS if level in declared], 'default': default}
 
 
 class _Header:
@@ -81,6 +108,12 @@ class _Header:
             key, kind = self.text(), self.num(4)
             if kind == 8 and key in ('general.architecture', 'general.name', 'general.type'):
                 info[key] = self.text()
+            elif kind == 8 and key == 'tokenizer.chat_template':
+                size = self.num(8)
+                if size <= 256 << 10:
+                    info['reasoning_effort'] = _reasoning_effort(self.take(size).decode('utf-8', errors='replace'))
+                else:
+                    self.skip(size)
             elif kind == 4 and key.endswith('.nextn_predict_layers'):
                 info[key] = self.num(4)
             elif kind == 2 and key in ('split.count', 'split.no'):
@@ -256,6 +289,7 @@ class Library:
         model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
                      architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
                      file_signatures=signatures, shards=list(map(str, parts)),
+                     reasoning_effort=info.get('reasoning_effort'),
                      projectors=sorted(candidates), projector_signatures=candidates)
         if problems:
             model['error'] = '; '.join(problems)
@@ -292,7 +326,14 @@ class Library:
         for model in models:
             if not files_current(model['file_signatures']):
                 reason = 'File missing or changed since inspection. Rescan the library.'
-                model.update(available=False, mtp='unknown', mtp_evidence=reason, error=reason)
+                model.update(available=False, mtp='unknown', mtp_evidence=reason, error=reason, reasoning_effort=None)
+            elif 'reasoning_effort' not in model:  # Catalogs indexed before effort support.
+                model['reasoning_effort'] = None
+                if model['available']:
+                    try:
+                        model['reasoning_effort'] = _info(model['path'])[1].get('reasoning_effort')
+                    except (ValueError, OSError):
+                        pass
             model['projectors'] = [p for p in model['projectors']
                                    if files_current({p: model['projector_signatures'][p]})]
         return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))

@@ -40,9 +40,10 @@ def capabilities(binary: Path) -> dict:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError('Not an executable file.')
         version, flags, mtp = _probe(str(path), (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size))
-        return dict(available=True, version=version, mtp=mtp, flags=list(flags))
+        return dict(available=True, version=version, mtp=mtp, flags=list(flags),
+                    reasoning_effort='--reasoning-effort' in flags)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        return dict(available=False, version='', mtp=False, flags=[],
+        return dict(available=False, version='', mtp=False, flags=[], reasoning_effort=False,
                     error=f'Cannot probe llama-server at {binary}: {exc}')
 
 
@@ -51,6 +52,7 @@ _INTEGER = {'context': (1, 2_097_152), 'draft_max': (1, 64), 'port': (1, 65535),
 _REAL = {'temperature': (0, 10), 'top_p': (0, 1), 'min_p': (0, 1), 'repeat_penalty': (0, 10)}
 _CACHES = 'f32 f16 bf16 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1'.split()
 _CHOICE = {'cache_k': _CACHES, 'cache_v': _CACHES, 'reasoning': ('off', 'on', 'auto')}
+REASONING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _REQUIRED = (_INTEGER.keys() | _REAL.keys() | _CHOICE.keys() | {'alias', 'gpu_layers', 'mtp', 'projector'}) - {'port'}
 
 
@@ -58,7 +60,7 @@ def validate_options(options: dict) -> dict:
     """Strict JSON types and bounded values, shared with preset storage."""
     if not isinstance(options, dict):
         raise ValueError('Options must be an object.')
-    extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget'})
+    extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort'})
     missing = _REQUIRED - options.keys()
     if extra or missing:
         raise ValueError(('Unknown options: ' + ', '.join(sorted(map(str, extra)))) if extra else
@@ -81,6 +83,11 @@ def validate_options(options: dict) -> dict:
     budget = o.get('reasoning_budget')
     if budget is not None and (type(budget) is not int or not 0 <= budget <= o['context']):
         raise ValueError('reasoning_budget must be null or an integer between 0 and context.')
+    effort = o.get('reasoning_effort')
+    if effort is not None and effort not in REASONING_LEVELS:
+        raise ValueError('reasoning_effort must be null or a supported template level.')
+    if effort is not None and o['reasoning'] == 'off':
+        raise ValueError('Reasoning effort cannot be set when reasoning is off.')
     if not isinstance(o['projector'], str) or '\x00' in o['projector']:
         raise ValueError('projector must be a file path or an empty string.')
     return o
@@ -139,6 +146,10 @@ def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
         argv.extend(['--mmproj', o['projector']])
     if o.get('reasoning_budget') is not None:
         argv.extend(['--reasoning-budget', str(o['reasoning_budget'])])
+    if (effort := o.get('reasoning_effort')) is not None:
+        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
+            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
+        argv.extend(['--reasoning-effort', effort])
     missing = [s for s in argv if s.startswith('-') and s not in caps['flags']]
     if missing:
         raise ValueError('llama-server does not advertise: ' + ', '.join(missing))

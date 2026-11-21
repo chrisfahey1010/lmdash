@@ -137,6 +137,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
     def add(data: Add):
         return {"model": backend.library.add(data.path)}
 
+    @app.post("/api/library/{model_id}/refresh")
+    def refresh_model(model_id: str):
+        return {"model": backend.library.add(model(model_id)["path"])}
+
     @app.get("/api/presets/{model_id}")
     def presets(model_id: str):
         model(model_id)

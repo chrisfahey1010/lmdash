@@ -10,7 +10,7 @@ test('opens the 9B preset without changing the active model; remembers selection
   await expect(page.getByRole('heading',{name:large.name})).toBeVisible();
   await expect(page.getByLabel('Context length')).toHaveValue('8192');
   await page.reload();await expect(page.getByRole('heading',{name:large.name})).toBeVisible();
-  expect(f.posts).toEqual([]);
+  expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
 });
 
 test('add, scan, filter, edit a preset, copy its command, launch and stop',async({page,context})=>{
@@ -20,8 +20,8 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   await page.getByRole('button',{name:'Add to library'}).click();await expect(page.getByRole('button',{name:/Added GGUF.*GiB/})).toBeVisible();
   await page.getByRole('button',{name:'Scan folder'}).click();await page.getByLabel('Search models').fill('qwen3.');await expect(page.getByRole('button',{name:/Added GGUF.*GiB/})).toHaveCount(0);
   await page.getByRole('button',{name:new RegExp(small.name)}).click();await page.getByLabel('Context length').fill('12345');
-  await page.getByRole('button',{name:'Advanced settings'}).click();await page.getByLabel('Served alias').fill('Daily model');
-  await page.getByRole('button',{name:'Copy command'}).click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe("llama-server --alias 'Daily model' -c 12345");await page.keyboard.press('Escape');
+  await page.getByLabel('Served alias').fill('Daily model');
+  await page.getByRole('button',{name:'Copy command'}).click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe("llama-server --alias 'Daily model' -c 12345");
   await page.getByRole('button',{name:'Save preset'}).click();await page.getByLabel('Preset name').fill('Daily work');await page.getByRole('button',{name:'Save as new preset'}).click();
   await expect(page.getByLabel('Saved preset')).toHaveValue('saved');
   await page.getByRole('button',{name:'Launch model'}).click();await expect(page.getByText('Loading',{exact:true})).toBeVisible();
@@ -30,6 +30,43 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   expect(f.posts.filter(p=>p.url==='/launch').map(p=>p.data)).toEqual([{model_id:'nine',options:{...opts,alias:'Daily model',context:12345},expected_run_id:null}]);
   expect(f.posts.find(p=>p.url==='/stop')?.data).toEqual({expected_run_id:'fresh'});expect(f.posts.some(p=>p.url==='/library/scan')).toBeTruthy();
   expect(f.posts.every(p=>p.marker==='1'&&p.content==='application/json')).toBeTruthy();
+});
+
+test('refreshes projectors inline without discarding edits or selecting a file automatically',async({page})=>{
+  const f=await fixture(page);await page.goto('/');
+  await page.getByRole('button',{name:new RegExp(large.name)}).click();
+  await page.getByLabel('Context length').fill('12288');
+  const advanced=page.getByRole('region',{name:'Advanced settings'});
+  const projector=advanced.getByLabel('Vision projector');
+  await expect(advanced.getByText(/no projector found/i)).toBeVisible();
+  await expect(page.getByRole('button',{name:'Scan folder'})).toBeEnabled();
+  await advanced.getByRole('button',{name:'Refresh projectors'}).click();
+  await expect(projector.locator('option')).toHaveText(['None (text only)','mmproj-F16.gguf']);
+  await expect(projector).toHaveValue('');
+  await expect(page.getByLabel('Context length')).toHaveValue('12288');
+  await projector.selectOption('/fixtures/models/mmproj-F16.gguf');
+  await expect(advanced.locator('pre')).toContainText("--mmproj '/fixtures/models/mmproj-F16.gguf'");
+  expect(f.posts.filter(p=>p.url!=='/preview').map(p=>p.url)).toEqual(['/library/large/refresh']);
+});
+
+test('sets and saves a model-supported reasoning default separately from thinking mode and budget',async({page})=>{
+  const f=await fixture(page);await page.goto('/');
+  const mode=page.getByLabel('Thinking mode'),effort=page.getByLabel('Default reasoning effort');
+  await expect(effort).toBeDisabled();
+  await page.getByRole('button',{name:new RegExp(large.name)}).click();
+  await expect(mode).toHaveValue('off');
+  await mode.selectOption('auto');
+  await expect(effort.locator('option')).toHaveText(['Model default (xhigh)','Low','Medium','XHigh']);
+  await effort.selectOption('medium');await page.getByLabel('Reasoning budget (optional)').fill('4096');
+  const command=page.getByRole('region',{name:'Advanced settings'}).locator('pre');
+  await expect(command).toContainText('--reasoning-effort medium');
+  await expect(command).toContainText('--reasoning-budget 4096');
+  await page.getByRole('button',{name:'Save preset'}).click();await page.getByLabel('Preset name').fill('Medium fallback');
+  await page.getByRole('button',{name:'Save as new preset'}).click();await expect(page.getByLabel('Saved preset')).toHaveValue('saved');
+  await page.reload();await page.getByLabel('Saved preset').selectOption('saved');await expect(effort).toHaveValue('medium');
+  await mode.selectOption('off');await expect(effort).toBeDisabled();
+  await expect(command).toHaveText(/^(?!.*--reasoning-effort)llama-server/);
+  expect(f.posts.find(p=>p.url==='/presets/large')?.data.options).toMatchObject({reasoning:'auto',reasoning_effort:'medium',reasoning_budget:4096});
 });
 
 test('requires actual run identity and refuses a stale switch confirmation',async({page})=>{
@@ -49,8 +86,8 @@ test('conflicts and stale status fail closed; launch errors remain actionable',a
 
 test('shows only advertised speech actions, rechecks them, and bounds the journal',async({page})=>{
   const f=await fixture(page);f.run={...active};f.lines=Array.from({length:600},(_,i)=>`Journal entry ${i}`);await page.goto('/');await expect(page.getByText('Ready on demand',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 599',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 0',{exact:true})).toHaveCount(0);
-  await expect(page.getByRole('button',{name:'Start Kokoro'})).toHaveCount(0);await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();expect(f.posts).toHaveLength(0);
-  await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.map(p=>p.url)).toEqual(['/services/parakeet/start']);
+  await expect(page.getByRole('button',{name:'Start Kokoro'})).toHaveCount(0);await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();expect(f.posts.filter(p=>p.url!=='/preview')).toHaveLength(0);
+  await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.filter(p=>p.url!=='/preview').map(p=>p.url)).toEqual(['/services/parakeet/start']);
 });
 
 test('offers explicit recovery after replacement failure and rejects stale confirmation',async({page})=>{

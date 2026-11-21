@@ -10,7 +10,7 @@ BASELINE = dict(alias="Qwen3.5-9B-Uncensored", context=65000, cache_k="q4_0",
                 draft_max=2, projector="", port=8080)
 FLAGS = ("-m --alias -c -ctk -ctv --jinja --reasoning --reasoning-preserve -ngl -np "
          "--temp --top-k --top-p --min-p --repeat-penalty -fa --metrics --cors-origins "
-         "--host --port --mmproj --reasoning-budget --spec-type --spec-draft-n-max").split()
+         "--host --port --mmproj --reasoning-budget --reasoning-effort --spec-type --spec-draft-n-max").split()
 
 
 def fake_build(path, flags=FLAGS, types="none,draft-mtp"):
@@ -54,6 +54,28 @@ def test_probe_uses_help_and_detects_replaced_build(inputs):
     assert not capabilities(binary)['mtp']
     with pytest.raises(ValueError, match='--reasoning'):
         build_argv(binary, model, BASELINE)
+
+
+def test_reasoning_effort_is_an_optional_template_default(inputs):
+    from lmdash.engine import build_argv, capabilities
+    binary, model = inputs
+    model['reasoning_effort'] = {'levels': ['low', 'medium', 'xhigh'], 'default': 'xhigh'}
+    assert capabilities(binary)['reasoning_effort']
+    for level in model['reasoning_effort']['levels']:
+        argv = build_argv(binary, model, dict(BASELINE, reasoning='auto', reasoning_effort=level))
+        assert argv[argv.index('--reasoning') + 1] == 'auto'
+        assert argv[argv.index('--reasoning-effort') + 1] == level
+    assert '--reasoning-effort' not in build_argv(binary, model, dict(BASELINE, reasoning='on', reasoning_effort=None))
+    with pytest.raises(ValueError, match='template'):
+        build_argv(binary, model, dict(BASELINE, reasoning='on', reasoning_effort='high'))
+    with pytest.raises(ValueError, match='template'):
+        build_argv(binary, dict(model, reasoning_effort=None), dict(BASELINE, reasoning='on', reasoning_effort='low'))
+    with pytest.raises(ValueError, match='off'):
+        build_argv(binary, model, dict(BASELINE, reasoning_effort='low'))
+    fake_build(binary, [flag for flag in FLAGS if flag != '--reasoning-effort'])
+    assert not capabilities(binary)['reasoning_effort']
+    with pytest.raises(ValueError, match='--reasoning-effort'):
+        build_argv(binary, model, dict(BASELINE, reasoning='on', reasoning_effort='low'))
 
 
 def test_missing_binary_has_actionable_error(inputs):

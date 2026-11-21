@@ -129,6 +129,30 @@ def test_27b_suggestions_not_passed_off_as_verified(tmp_path, stem, alias):
     assert plain['options']['context'] <= 8192 and plain['options']['projector'] == ''
 
 
+def test_catalog_reports_explicit_template_effort_not_a_filename_guess(tmp_path):
+    import json
+    from lmdash.library import Library
+
+    lib = Library(tmp_path / 'db', tmp_path)
+    template = (
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}\n"
+        "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+        "{{ raise_exception('unsupported effort') }}{% endif %}"
+    )
+    supported = gguf(tmp_path / 'renamed.gguf', extra=[('tokenizer.chat_template', 8, string(template))])
+    name_only = gguf(tmp_path / 'Qwen3.8-27B-UD-Q4_K_M.gguf')
+    lib.scan()
+    model = next(m for m in lib.models() if m['path'] == str(supported))
+    effort = {'levels': ['low', 'medium', 'xhigh'], 'default': 'xhigh'}
+    assert model['reasoning_effort'] == effort
+    assert next(m for m in lib.models() if m['path'] == str(name_only))['reasoning_effort'] is None
+    # A pre-upgrade catalog also exposes metadata without requiring a full rescan.
+    del model['reasoning_effort']
+    with lib._db() as db:
+        db.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model['id']))
+    assert next(m for m in lib.models() if m['id'] == model['id'])['reasoning_effort'] == effort
+
+
 def test_external_file_removal_and_replacement_invalidate_cached_evidence(tmp_path):
     from lmdash.library import Library
     root, db = tmp_path / 'scan', tmp_path / 'db'

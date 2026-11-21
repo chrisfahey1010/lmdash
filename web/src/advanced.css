@@ -1,0 +1,14 @@
+.field-help{font-size:.74rem;line-height:1.4;color:var(--muted);margin-top:.38rem;overflow-wrap:anywhere}
+.advanced-settings{display:grid;gap:.9rem;min-width:0;border-top:1px solid var(--line);padding-top:.85rem}
+.advanced-settings>.group-heading{margin:0}
+.advanced-settings fieldset{border:0;padding:0;min-width:0}
+.advanced-settings legend{font-size:.85rem;font-weight:640;padding:0 0 .45rem}
+.advanced-settings .field-grid{gap:.6rem .75rem}
+.vision-settings{background:#f3f6ef;border:1px solid #d2dccf;border-radius:.4rem;padding:.7rem;min-width:0}
+.projector-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:.55rem}
+.projector-row button{white-space:nowrap}
+.command-head{flex-wrap:wrap}
+.command pre{max-height:10rem;overflow:auto}
+@media(min-width:1451px){.common-fields{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:700px){.advanced-settings .field-grid.three{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:420px){.projector-row{grid-template-columns:1fr}.projector-row button{justify-self:start}}

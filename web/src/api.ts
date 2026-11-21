@@ -1,11 +1,11 @@
-export type Model = { id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[] };
-export type Engine = {available:boolean; version:string|null; mtp:boolean; detail?:string; error?:string};
+export type Model = { id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
+export type Engine = {available:boolean; version:string|null; mtp:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
 export type Library = {models:Model[];root:string;engine:Engine};
 export type PreviousRun = {name:string;port:number};
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; previous?:PreviousRun};
 export type Service = {id:string;name:string;kind:'TTS'|'STT';state:string;label:string;detail:string;actions:string[]};
 export type Status = {run:Run;services:Service[];gpu:{name:string;used_bytes:number;total_bytes:number}|null};
-export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto';mtp:boolean;draft_max:number|'';cache_k:string;cache_v:string;gpu_layers:string;temperature:number|'';top_k:number|'';top_p:number|'';min_p:number|'';repeat_penalty:number|'';projector:string;port:number|'';reasoning_budget?:number|''|null; [key:string]:unknown};
+export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto';reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string;cache_v:string;gpu_layers:string;temperature:number|'';top_k:number|'';top_p:number|'';min_p:number|'';repeat_penalty:number|'';projector:string;port:number|'';reasoning_budget?:number|''|null; [key:string]:unknown};
 export type Preset = {id:string; name:string; options:Options};
 export type Preview = {argv:string[];command:string};
 export const presetPath=(id:string)=>'/presets/'+encodeURIComponent(id);

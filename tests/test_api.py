@@ -109,6 +109,37 @@ def test_end_to_end_api_contract():
 from fastapi.testclient import TestClient
 
 
+def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_library(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.engine import build_argv
+    from lmdash.library import Library
+    from test_engine import fake_build
+    from test_library import gguf
+
+    root = tmp_path / 'models'
+    library = Library(tmp_path / 'db', root)
+    model = library.add(str(gguf(root / 'release' / 'model.gguf')))
+    model_id = model['id']
+    options = library.presets(model_id)[0]['options']
+    library.save_preset(model_id, 'Custom', dict(options, context=2048))
+    original = library.presets(model_id)
+    projector = gguf(root / 'release' / 'mmproj-F16.gguf', arch='clip')
+    gguf(root / 'unrelated' / 'new.gguf')
+    backend = SimpleNamespace(library=library, binary=fake_build(tmp_path / 'llama-server'), build_argv=build_argv)
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        assert c.post('/api/library/unknown/refresh', json={}).status_code == 404
+        refreshed = c.post(f'/api/library/{model_id}/refresh', json={})
+        assert refreshed.is_success, refreshed.text
+        assert refreshed.json()['model']['projectors'] == [str(projector)]
+        assert len(library.models()) == 1
+        assert library.presets(model_id) == original
+        preview = c.post('/api/preview', json={'model_id': model_id, 'options': dict(options, projector=str(projector))})
+        assert preview.is_success, preview.text
+        argv = preview.json()['argv']
+        assert argv[argv.index('--mmproj') + 1] == str(projector)
+
+
 def test_local_only_and_no_cross_origin_actions():
     from lmdash.api import create_app
 
