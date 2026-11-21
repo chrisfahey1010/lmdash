@@ -52,3 +52,35 @@ test('shows only advertised speech actions, rechecks them, and bounds the journa
   await expect(page.getByRole('button',{name:'Start Kokoro'})).toHaveCount(0);await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();expect(f.posts).toHaveLength(0);
   await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.map(p=>p.url)).toEqual(['/services/parakeet/start']);
 });
+
+test('offers explicit recovery after replacement failure and rejects stale confirmation',async({page})=>{
+  const f=await fixture(page);f.run={...active};await page.goto('/');
+  const offer=page.getByRole('button',{name:'Restore previous configuration'});
+  await expect(offer).toHaveCount(0);
+  await page.getByRole('button',{name:'Switch model'}).click();
+  await page.getByRole('button',{name:'Confirm switch'}).click();
+  await expect(page.getByText('Loading',{exact:true})).toBeVisible();
+  f.run={...f.run,state:'failed',detail:'Allocation failed.',previous:{name:active.name,port:active.port}};
+  await expect(offer).toBeEnabled();
+  expect(f.posts.filter(p=>p.url==='/restore')).toHaveLength(0);
+
+  await offer.focus();await page.keyboard.press('Enter');
+  const dialog=page.getByRole('dialog',{name:'Restore previous configuration?'});
+  await expect(dialog.getByText(active.name,{exact:true})).toBeVisible();
+  await expect(dialog.getByText(opts.alias,{exact:true})).toBeVisible();
+  await expect(dialog.getByText('127.0.0.1:8222',{exact:true})).toBeVisible();
+  await page.keyboard.press('Escape');await expect(offer).toBeFocused();
+  expect(f.posts.filter(p=>p.url==='/restore')).toHaveLength(0);
+
+  await offer.click();f.run.run_id='another-failure';
+  await dialog.getByRole('button',{name:'Confirm restore'}).click();
+  await expect(page.getByRole('alert').filter({hasText:/run changed/i})).toBeVisible();
+  expect(f.posts.filter(p=>p.url==='/restore')).toHaveLength(0);
+
+  await offer.click();await dialog.getByRole('button',{name:'Confirm restore'}).click();
+  const runtime=page.getByRole('region',{name:'Active runtime'});
+  await expect(runtime.getByRole('heading',{name:active.name})).toBeVisible();
+  await expect(runtime.getByText('Loading',{exact:true})).toBeVisible();
+  await expect(offer).toHaveCount(0);
+  expect(f.posts.filter(p=>p.url==='/restore')).toEqual([{url:'/restore',data:{expected_run_id:'another-failure'},marker:'1',content:'application/json'}]);
+});

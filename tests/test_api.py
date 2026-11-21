@@ -45,8 +45,8 @@ def test_end_to_end_api_contract():
             str(opts["port"]),
         ]
 
-    def launch(*args):
-        launches.append(args)
+    def launch(*args, configuration):
+        launches.append((args, configuration))
         return {"state": "loading"}
 
     b = SimpleNamespace(
@@ -89,7 +89,7 @@ def test_end_to_end_api_contract():
         ).is_success
         assert c.get("/api/presets/m1").json()["presets"][0]["name"] == "Coding"
         assert c.post("/api/launch", json={**body, "expected_run_id": "abc"}).is_success
-        assert launches == [(r.json()["argv"], "test model", 8080, "abc")]
+        assert launches == [((r.json()["argv"], "test model", 8080, "abc"), body)]
         assert c.post(
             "/api/launch", json={**body, "options": {"port": 7878}}
         ).is_client_error

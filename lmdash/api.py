@@ -24,7 +24,7 @@ class Launch(ModelInput):
     expected_run_id: str | None = Field(None, min_length=1, max_length=128)
 
 
-class Stop(Input):
+class Confirmation(Input):
     expected_run_id: str = Field(min_length=1, max_length=128)
 
 
@@ -117,6 +117,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             raise ValueError("Inference port cannot be the dashboard port.")
         return argv
 
+    def launch_args(data: ModelInput):
+        argv = command(data.model_id, data.options)
+        return argv, argv[argv.index("--alias") + 1], int(data.options.get("port", 8080))
+
     @app.get("/api/library")
     def library():
         return {
@@ -156,15 +160,22 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/launch")
     def launch(data: Launch):
-        argv = command(data.model_id, data.options)
         # Preview and execution share the same argv, including generated defaults.
-        alias = argv[argv.index("--alias") + 1]
         return backend.runs.launch(
-            argv, alias, int(data.options.get("port", 8080)), data.expected_run_id
+            *launch_args(data),
+            data.expected_run_id,
+            configuration=data.model_dump(include={"model_id", "options"}),
+        )
+
+    @app.post("/api/restore")
+    def restore(data: Confirmation):
+        return backend.runs.restore(
+            data.expected_run_id,
+            lambda saved: launch_args(ModelInput.model_validate(saved)),
         )
 
     @app.post("/api/stop")
-    def stop(data: Stop):
+    def stop(data: Confirmation):
         return backend.runs.stop(data.expected_run_id)
 
     @app.get("/api/logs")

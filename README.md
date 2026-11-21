@@ -42,7 +42,7 @@ Restart the dashboard after changing configuration. The library and presets are 
 ## Troubleshooting
 
 - **No models:** confirm the configured root contains local `.gguf` files, then scan. Use Add for models stored elsewhere.
-- **Launch failed:** inspect the run log. A model can fit on disk but not fit in VRAM alongside its context cache, a projector, or a speech model. Try a shorter context or select a smaller GGUF. No service is automatically evicted.
+- **Launch failed:** inspect the run log. If a switch failed, **Restore previous configuration** offers to relaunch the prior run with its exact options after you confirm. LMDash rechecks the model, engine and port before starting it; saved presets stay unchanged. A model can fit on disk but not fit in VRAM alongside its context cache, a projector, or a speech model. Try a shorter context or select a smaller GGUF. No service is automatically evicted.
 - **Port occupied:** a known model server is shown separately from an unidentified listener. Stop it in its original launcher or choose another inference port; never kill an arbitrary PID to clear a port.
 - **Dashboard itself won’t open:** run `systemctl --user status lmdash.service` and `journalctl --user -u lmdash.service -n 80 --no-pager`. Run `.venv/bin/python -m lmdash url` for the configured URL.
 

@@ -201,6 +201,19 @@ def _validate(argv, name, port):
             raise ValueError(f"{flag} does not match the local endpoint")
 
 
+def _previous(record):
+    """Legacy records with only argv are not recoverable."""
+    previous = record.get("previous")
+    if (
+        isinstance(previous, dict)
+        and isinstance(previous.get("configuration"), dict)
+        and isinstance(previous.get("name"), str)
+        and type(previous.get("port")) is int
+    ):
+        return previous
+    return None
+
+
 class Runs:
     def __init__(self, state_dir: Path, default_port: int = 8080):
         self.state_dir = Path(state_dir).resolve()
@@ -287,7 +300,6 @@ class Runs:
             "managed": True,
             "run_id": r["id"],
             "port": r["port"],
-            "previous": r.get("previous"),
         }
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
@@ -323,6 +335,8 @@ class Runs:
                         state="conflict",
                         detail="Server reports a different model alias.",
                     )
+        if view["state"] == "failed" and (previous := _previous(r)):
+            view["previous"] = {key: previous[key] for key in ("name", "port")}
         return view
 
     def status(self) -> dict:
@@ -340,10 +354,15 @@ class Runs:
                 }
 
     def launch(
-        self, argv: list[str], name: str, port: int, expected_run_id: str | None = None
+        self,
+        argv: list[str],
+        name: str,
+        port: int,
+        expected_run_id: str | None = None,
+        *,
+        configuration: dict | None = None,
     ) -> dict:
         with self._lock():
-            _validate(argv, name, port)
             old = self._read()
             current = self._status(old)
             if expected_run_id is not None and current["run_id"] != expected_run_id:
@@ -356,67 +375,91 @@ class Runs:
                 raise RuntimeError(
                     f"Confirm switching away from {current['name']} first."
                 )
-            r: dict = {
-                "id": uuid.uuid4().hex,
-                "owner": uuid.uuid4().hex,
-                "name": name,
-                "port": port,
-                "argv": argv,
-            }
-            if self._describe(r)["LoadState"] != "not-found":
-                raise RuntimeError("Generated unit already exists; refusing launch")
+            return self._launch_locked(argv, name, port, old, current, configuration)
+
+    def restore(self, expected_run_id: str, build) -> dict:
+        """Rebuild validated argv from the saved model and options, under the run lock."""
+        with self._lock():
+            old = self._read()
+            current = self._status(old)
             if (
-                "--expand-environment="
-                not in _command(["systemd-run", "--help"]).stdout
+                not old
+                or not current["managed"]
+                or current["state"] != "failed"
+                or current["run_id"] != expected_run_id
             ):
                 raise RuntimeError(
-                    "systemd-run cannot guarantee literal argv (--expand-environment=no required)"
+                    "The failed run changed; review the runtime before restoring."
                 )
-            inodes = _listeners(port)
-            if (inodes or not _bindable(port)) and not (
-                old
-                and current["managed"]
-                and old["port"] == port
-                and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
-            ):
-                raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
-            if old and current["managed"]:
-                r["previous"] = (
-                    old.get("previous")
-                    if current["state"] == "failed"
-                    else {key: old[key] for key in ("argv", "name", "port")}
-                )
-                self._stop_owned(old)
-            self._write(
-                r
-            )  # Write ownership before submission, not after process startup.
-            if _listeners(port) or not _bindable(port):
-                r["failure"] = f"Local port {port} became occupied; refusing launch."
-                self._write(r)
-                raise RuntimeError(r["failure"])
-            cmd = [
-                "systemd-run",
-                "--user",
-                "--quiet",
-                "--unit=" + self._unit(r),
-                "--description=LMDash " + r["owner"],
-                "--service-type=exec",
-                "--expand-environment=no",
-                "--property=TimeoutStopSec=8s",
-                "--",
-                *argv,
-            ]
-            try:
-                p = _command(cmd, timeout=15)
-                if p.returncode:
-                    raise RuntimeError(
-                        p.stderr.strip() or "Transient unit submission failed"
-                    )
-            except RuntimeError as exc:
-                r["failure"] = str(exc)[:2000]
-                self._write(r)
-                raise
-            return self._status(r)
+            previous = _previous(old)
+            if not previous:
+                raise RuntimeError("No previous launch configuration is available.")
+            configuration = previous["configuration"]
+            argv, name, port = build(configuration)
+            if (name, port) != (previous["name"], previous["port"]):
+                raise RuntimeError("Previous launch metadata does not match its configuration.")
+            return self._launch_locked(argv, name, port, old, current, configuration)
+
+    def _launch_locked(self, argv, name, port, old, current, configuration):
+        _validate(argv, name, port)
+        r: dict = {
+            "id": uuid.uuid4().hex,
+            "owner": uuid.uuid4().hex,
+            "name": name,
+            "port": port,
+            "argv": argv,
+        }
+        if configuration is not None:
+            r["configuration"] = configuration
+        if self._describe(r)["LoadState"] != "not-found":
+            raise RuntimeError("Generated unit already exists; refusing launch")
+        if "--expand-environment=" not in _command(["systemd-run", "--help"]).stdout:
+            raise RuntimeError(
+                "systemd-run cannot guarantee literal argv (--expand-environment=no required)"
+            )
+        inodes = _listeners(port)
+        if (inodes or not _bindable(port)) and not (
+            old
+            and current["managed"]
+            and old["port"] == port
+            and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
+        ):
+            raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
+        if old and current["managed"]:
+            if current["state"] == "failed":
+                if previous := _previous(old):
+                    r["previous"] = previous
+            elif isinstance(old.get("configuration"), dict):
+                r["previous"] = {
+                    key: old[key] for key in ("configuration", "name", "port")
+                }
+            self._stop_owned(old)
+        self._write(r)  # Write ownership before submission, not after process startup.
+        if _listeners(port) or not _bindable(port):
+            r["failure"] = f"Local port {port} became occupied; refusing launch."
+            self._write(r)
+            raise RuntimeError(r["failure"])
+        cmd = [
+            "systemd-run",
+            "--user",
+            "--quiet",
+            "--unit=" + self._unit(r),
+            "--description=LMDash " + r["owner"],
+            "--service-type=exec",
+            "--expand-environment=no",
+            "--property=TimeoutStopSec=8s",
+            "--",
+            *argv,
+        ]
+        try:
+            p = _command(cmd, timeout=15)
+            if p.returncode:
+                raise RuntimeError(p.stderr.strip() or "Transient unit submission failed")
+        except RuntimeError as exc:
+            r["failure"] = str(exc)[:2000]
+            self._write(r)
+            raise
+        return self._status(r)
 
     def _stop_owned(self, r):
         props = self._describe(r)

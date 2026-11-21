@@ -116,9 +116,7 @@ def port_listens(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def test_switch_preflight_then_failure_preserves_previous_preset_and_logs(
-    supervisor, server, port
-):
+def test_switch_preflight_and_failed_replacement_logs(supervisor, server, port):
     argv = server(port)
     first = supervisor.launch(argv, "working preset", port)
     try:
@@ -147,19 +145,115 @@ def test_switch_preflight_then_failure_preserves_previous_preset_and_logs(
         until(
             lambda: any("fixture failure details" in line for line in supervisor.logs())
         )
-        previous = supervisor.status()["previous"]
-        assert previous == {"name": "working preset", "argv": argv, "port": port}
         with pytest.raises(RuntimeError):
             supervisor.stop(first["run_id"])
-        retried = supervisor.launch(**previous, expected_run_id=failed["run_id"])
-        until(lambda: supervisor.status()["state"] == "ready")
-        supervisor.stop(retried["run_id"])
+        assert supervisor.stop(failed["run_id"])["state"] == "idle"
         with pytest.raises(RuntimeError):
-            supervisor.launch(argv, "stale", port, retried["run_id"])
+            supervisor.launch(argv, "stale", port, failed["run_id"])
     finally:
         view = supervisor.status()
         if view["managed"]:
             supervisor.stop(view["run_id"])
+
+
+def test_restore_requires_current_failed_run_and_revalidates_saved_options(
+    supervisor, server, port, tmp_path
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+    from test_engine import BASELINE, FLAGS, fake_build
+
+    from lmdash.api import create_app
+    from lmdash.engine import build_argv
+    from lmdash.runs import Runs
+
+    binary = fake_build(tmp_path / "llama-server")
+    probe = binary.read_text().removesuffix("else: sys.exit(1)\n")
+    serving = Path(server(port)[1]).read_text()
+    program = (
+        probe + "if sys.argv[1:] in (['--version'], ['--help']): sys.exit(0)\n"
+        "if 'broken-replacement' in sys.argv: sys.exit(12)\n" + serving
+    )
+    binary.write_text(program)
+    model_path = tmp_path / "working model.gguf"
+    model_path.touch()
+    model = dict(id="working", path=str(model_path), available=True, mtp="absent", projectors=[])
+    backend = SimpleNamespace(
+        library=SimpleNamespace(models=lambda: [model]),
+        binary=binary,
+        build_argv=build_argv,
+        runs=supervisor,
+        services=lambda: [],
+        gpu=lambda: None,
+    )
+    options = dict(BASELINE, alias="working preset", context=12345, port=port)
+    with TestClient(
+        create_app(backend=backend, port=7878),
+        base_url="http://localhost:7878",
+        headers={"X-LMDash-Request": "1"},
+    ) as client:
+        def status():
+            return client.get("/api/status").json()["run"]
+
+        def launch(**body):
+            return client.post("/api/launch", json={"model_id": "working", **body})
+
+        def restore(run_id, **extra):
+            return client.post("/api/restore", json={"expected_run_id": run_id, **extra})
+
+        try:
+            first = launch(options=options)
+            assert first.is_success, first.text
+            first_id = first.json()["run_id"]
+            until(lambda: status()["state"] == "ready")
+            failed = launch(
+                options={**options, "alias": "broken-replacement"},
+                expected_run_id=first_id,
+            )
+            assert failed.is_success, failed.text
+            failed_id = failed.json()["run_id"]
+            # Reopen the supervisor before recovering: only persisted launch state counts.
+            backend.runs = Runs(supervisor.state_dir, port)
+            until(lambda: status()["state"] == "failed")
+            assert not port_listens(port)
+            assert status()["previous"] == {"name": "working preset", "port": port}
+
+            assert restore(first_id).status_code == 409
+            assert restore(failed_id, argv=["not accepted"]).status_code == 422
+
+            fake_build(binary, [flag for flag in FLAGS if flag != "--reasoning"])
+            missing_flag = restore(failed_id)
+            assert missing_flag.status_code == 422 and "--reasoning" in missing_flag.text
+            binary.write_text(program)
+            model_path.unlink()
+            missing_model = restore(failed_id)
+            assert missing_model.status_code == 422 and "Model unavailable" in missing_model.text
+            model_path.touch()
+            with socket.socket() as occupied:
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                occupied.bind(("127.0.0.1", port))
+                occupied.listen()
+                blocked = restore(failed_id)
+                assert blocked.status_code == 409 and "occupied" in blocked.text
+            assert status()["run_id"] == failed_id
+
+            restored = restore(failed_id)
+            assert restored.is_success, restored.text
+            restored_id = restored.json()["run_id"]
+            assert restored_id not in (first_id, failed_id)
+            until(lambda: status()["state"] == "ready")
+            assert status()["name"] == "working preset"
+            assert not status().get("previous")
+            assert any('"-c", "12345"' in line for line in backend.runs.logs())
+            assert restore(failed_id).status_code == 409
+            assert restore(restored_id).status_code == 409
+            assert status()["run_id"] == restored_id
+        finally:
+            view = backend.runs.status()
+            if view["managed"]:
+                backend.runs.stop(view["run_id"])
 
 
 def test_concurrent_confirmations_are_single_use(supervisor, server, port):
