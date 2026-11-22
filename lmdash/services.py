@@ -10,6 +10,7 @@ import shutil
 import signal
 import stat
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -142,7 +143,7 @@ def _verbs(launcher, stamp, implementation_stamp):
     return set().union(*(set(g.split(",")) for g in groups))
 
 
-def _pid(spec):
+def _pid_record(spec):
     try:
         fd = os.open(spec.pidfile, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as f:
@@ -158,14 +159,18 @@ def _pid(spec):
         return None
     if len(value) > 16 or not value.isdigit() or int(value) <= 1:
         raise ValueError("Invalid launcher PID file; no controls available.")
-    pid = int(value)
+    return int(value), st.st_mtime_ns
+
+
+def _process_stat(pid):
     try:
-        # Zombies no longer serve requests or own sockets.
-        if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
-            return None
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
     except FileNotFoundError:
         return None
-    return pid
+    if len(fields) < 20:
+        raise ValueError("Cannot verify launcher process state.")
+    # Zombies no longer serve requests or own sockets.
+    return None if fields[0] == b"Z" else fields
 
 
 def _worker_matches(spec, pid):
@@ -180,6 +185,28 @@ def _worker_matches(spec, pid):
         )
     except OSError:
         return False
+
+
+def _pid_state(spec, record):
+    pid, written_ns = record
+    fields = _process_stat(pid)
+    if fields is None:
+        return "dead"
+    if _worker_matches(spec, pid):
+        return "worker"
+    # The wrappers write the file after spawning. A mismatched task born later
+    # than that record is a recycled PID, not a worker with unverified argv.
+    # btime is rounded down to seconds, so compare against the earliest start.
+    with Path("/proc/stat").open() as proc:
+        for line in proc:
+            if line.startswith("btime "):
+                boot_seconds = int(line.split()[1])
+                start_ticks = int(fields[19])  # /proc/PID/stat field 22
+                start_ns = boot_seconds * 10**9 + start_ticks * 10**9 // os.sysconf("SC_CLK_TCK")
+                if written_ns < start_ns:
+                    return "reused"
+                break
+    return "unverified"
 
 
 def _speech(spec):
@@ -201,9 +228,11 @@ def _speech(spec):
             return row(
                 "unknown", "Unknown", "Launcher status support could not be verified."
             )
-        pid = _pid(spec)
+        record = _pid_record(spec)
+        pid_state = _pid_state(spec, record) if record else None
+        pid = record[0] if record and pid_state == "worker" else None
         inodes = _listeners(spec.port)
-        if pid and not _worker_matches(spec, pid):
+        if pid_state == "unverified":
             return row(
                 "conflict",
                 "PID mismatch",
@@ -221,7 +250,9 @@ def _speech(spec):
             return row(
                 "stopped",
                 "Stopped",
-                "No launcher worker or listener.",
+                "Stale launcher PID; Start will replace it."
+                if pid_state == "reused"
+                else "No launcher worker or listener.",
                 ["start"] if "start" in verbs else [],
             )
         if not pid or not _owns_listeners(pid, inodes):
@@ -344,6 +375,7 @@ def control(service_id: str, action: str) -> dict:
         if action not in row["actions"]:
             raise RuntimeError(row["detail"])
         if action == "start":
+            _discard_stale_pidfile(spec)
             cmd = [str(spec.launcher), "start"]
             if service_id == "parakeet":
                 cmd += [
@@ -367,41 +399,60 @@ def control(service_id: str, action: str) -> dict:
         return row
 
 
+@contextmanager
+def _take_pidfile(spec):
+    # Inspect the exact file removed from circulation. On failure restore it
+    # only if no external launcher has since claimed the name.
+    with tempfile.TemporaryDirectory(
+        dir=spec.pidfile.parent, prefix=".lmdash-pid-"
+    ) as temp:
+        captured = replace(spec, pidfile=Path(temp) / "pid")
+        spec.pidfile.rename(captured.pidfile)
+        try:
+            yield captured
+        except BaseException:
+            try:
+                os.link(captured.pidfile, spec.pidfile, follow_symlinks=False)
+            except FileExistsError:
+                pass
+            raise
+
+
+def _discard_stale_pidfile(spec):
+    if _pid_record(spec) is None:
+        return
+    with _take_pidfile(spec) as captured:
+        record = _pid_record(captured)
+        if (
+            record is None
+            or _pid_state(captured, record) not in ("dead", "reused")
+            or _pid_record(spec) is not None
+            or _listeners(spec.port)
+            or not _bindable(spec.port)
+        ):
+            raise RuntimeError("Launcher PID file or port changed; refusing start.")
+
+
 def _safe_stop(spec):
     # Both installed stop verbs signal the unchecked integer in a PID file;
     # Parakeet can even send SIGKILL after a delay. Never call either verb.
-    pid = _pid(spec)
-    if not pid:
+    record = _pid_record(spec)
+    if record is None:
         raise RuntimeError("Launcher PID changed.")
+    pid = record[0]
     try:
         fd = os.pidfd_open(pid)
         try:
-            # Take the PID file out of circulation while the original PID is
-            # pinned. Never unlink a replacement PID file written by a racing
-            # external launcher, and never leave its unsafe stop verb a stale PID.
-            with tempfile.TemporaryDirectory(
-                dir=spec.pidfile.parent, prefix=".lmdash-stop-"
-            ) as temp:
-                captured = replace(spec, pidfile=Path(temp) / "pid")
-                spec.pidfile.rename(captured.pidfile)
-                try:
-                    if (
-                        _pid(captured) != pid
-                        or "stop" not in _speech(captured)["actions"]
-                    ):
-                        raise RuntimeError("Worker identity changed; refusing stop.")
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
-                    if not select.select([fd], [], [], 10)[0]:
-                        raise RuntimeError(
-                            "Worker did not exit after SIGTERM; not escalating."
-                        )
-                except BaseException:
-                    # Restore only if no newer launcher has claimed the name.
-                    try:
-                        os.link(captured.pidfile, spec.pidfile, follow_symlinks=False)
-                    except FileExistsError:
-                        pass
-                    raise
+            # Pin the worker before capturing and verifying the PID record.
+            with _take_pidfile(spec) as captured:
+                if (
+                    _pid_record(captured) != record
+                    or "stop" not in _speech(captured)["actions"]
+                ):
+                    raise RuntimeError("Worker identity changed; refusing stop.")
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                if not select.select([fd], [], [], 10)[0]:
+                    raise RuntimeError("Worker did not exit after SIGTERM; not escalating.")
         finally:
             os.close(fd)
     except OSError as exc:

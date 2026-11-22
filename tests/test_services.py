@@ -150,6 +150,7 @@ import sys, subprocess, pathlib, time, socket
 if sys.argv[1:] == ['--help']:
     print('usage: fixture {{start,stop,status}}')
 elif sys.argv[1] == 'start':
+    assert not pathlib.Path({str(pidfile)!r}).exists(), 'stale PID must be retired before invoking start'
     p = subprocess.Popen({argv!r}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
     for i in range(150):
@@ -163,13 +164,46 @@ else:
     spec = speech.Spec(service_id, launcher, port, pidfile)
     monkeypatch.setattr(speech, "_spec", lambda _: spec)
     assert speech._speech(spec)["actions"] == ["start"]
-    pidfile.write_text(str(os.getpid()))  # unrelated live process at a stale pidfile
+    pidfile.write_text(str(os.getpid()))  # mismatch alone is not proof of PID reuse
     assert speech._speech(spec)["actions"] == []
     with pytest.raises(RuntimeError):
         speech.control(service_id, "stop")
-    pidfile.unlink()
+    with pytest.raises(RuntimeError):
+        speech.control(service_id, "start")
+
+    # The same PID in a record predating this process represents a recycled PID.
+    os.utime(pidfile, (0, 0))
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+        s.listen()
+        assert speech._speech(spec)["actions"] == []
+        with pytest.raises(RuntimeError):
+            speech.control(service_id, "start")
+    assert speech._speech(spec)["actions"] == ["start"]
+    assert pidfile.read_text() == str(os.getpid())  # polling does not clean up
+    with pytest.raises(RuntimeError):
+        speech.control(service_id, "stop")
+
+    # An external launcher claiming the path during recovery must win.
+    rename = type(pidfile).rename
+
+    def replace_on_capture(path, target):
+        result = rename(path, target)
+        if path == pidfile:
+            pidfile.write_text(f"{os.getpid()}\n")
+        return result
+
+    with monkeypatch.context() as race:
+        race.setattr(type(pidfile), "rename", replace_on_capture)
+        with pytest.raises(RuntimeError, match="refusing start"):
+            speech.control(service_id, "start")
+    assert pidfile.read_text() == f"{os.getpid()}\n"
+    os.utime(pidfile, (0, 0))
+
     row = speech.control(service_id, "start")
     assert row["actions"] == ["stop"] and row["state"] == "ready"
+    assert int(pidfile.read_text()) != os.getpid()
     assert speech.control(service_id, "stop")["state"] == "stopped"
     assert not pidfile.exists()  # The real wrapper must not later act on a stale PID.
     with socket.socket() as s:
