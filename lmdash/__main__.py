@@ -18,11 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 def serve(settings):
     import uvicorn
 
+    from .adapters import EngineCatalog, LlamaCpp
     from .api import create_app
-    from .engine import build_argv, capabilities
     from .library import Library
+    from .maya import Maya, STANDALONE_PORT as MAYA_PORT
     from .runs import Runs
     from .services import control, services
+    from .strata import Strata
 
     dist = ROOT / "web/dist"
     if not (dist / "index.html").is_file():
@@ -36,11 +38,13 @@ def serve(settings):
         lib.scan()
     backend = SimpleNamespace(
         root=settings.root,
-        binary=settings.binary,
         library=lib,
-        runs=Runs(settings.state),
-        build_argv=build_argv,
-        capabilities=capabilities,
+        engines=EngineCatalog(
+            LlamaCpp(lib, settings.binary),
+            Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"),
+            Maya(settings.maya_root, config_dir=settings.state / "maya-configs"),
+        ),
+        runs=Runs(settings.state, observed_ports=(8090, MAYA_PORT)),
         services=services,
         control=control,
         gpu=gpu_info,

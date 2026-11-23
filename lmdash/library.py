@@ -12,6 +12,8 @@ import stat
 import uuid
 
 from .engine import REASONING_LEVELS, file_signature, files_current, validate_options
+from .strata import validate_overrides
+from .maya import validate_overrides as validate_maya_overrides
 
 
 def _reasoning_effort(template):
@@ -227,6 +229,14 @@ class Library:
                 CREATE TABLE IF NOT EXISTS presets(id TEXT PRIMARY KEY,
                     model_id TEXT NOT NULL REFERENCES models(id), name TEXT NOT NULL COLLATE NOCASE,
                     options TEXT NOT NULL, UNIQUE(model_id, name));
+                CREATE TABLE IF NOT EXISTS strata_presets(id TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+                    options TEXT NOT NULL, customized INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(model_id, name));
+                CREATE TABLE IF NOT EXISTS maya_presets(id TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL, name TEXT NOT NULL COLLATE NOCASE,
+                    options TEXT NOT NULL, customized INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(model_id, name));
             ''')
             db.execute('BEGIN IMMEDIATE')
             if not any(r['name'] == 'customized' for r in db.execute('PRAGMA table_info(presets)')):
@@ -342,9 +352,18 @@ class Library:
                                    if files_current({p: model['projector_signatures'][p]})]
         return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))
 
+    @staticmethod
+    def _preset_store(model_id):
+        if model_id.startswith('strata:'):
+            return 'strata_presets', validate_overrides
+        if model_id.startswith('maya:'):
+            return 'maya_presets', validate_maya_overrides
+        return 'presets', validate_options
+
     def presets(self, model_id: str) -> list[dict]:
+        table, _ = self._preset_store(model_id)
         with self._db() as db:
-            rows = db.execute('SELECT id, model_id, name, options FROM presets WHERE model_id=? ORDER BY rowid', (model_id,))
+            rows = db.execute(f'SELECT id, model_id, name, options FROM {table} WHERE model_id=? ORDER BY rowid', (model_id,))
             return [dict(dict(r), options=json.loads(r['options'])) for r in rows]
 
     def save_preset(self, model_id: str, name: str, options: dict, *, create_only=False) -> dict:
@@ -353,13 +372,14 @@ class Library:
         name = name.strip()
         if name.casefold() in {s.casefold() for s in (_BASELINE, _PLAIN, _MTP)}:
             raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
-        options = validate_options(options)
+        table, validate = self._preset_store(model_id)
+        options = validate(options)
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
-            if not db.execute('SELECT 1 FROM models WHERE id=?', (model_id,)).fetchone():
+            if table == 'presets' and not db.execute('SELECT 1 FROM models WHERE id=?', (model_id,)).fetchone():
                 raise ValueError('Unknown model ID.')
             conflict = 'NOTHING' if create_only else 'UPDATE SET options=excluded.options'
-            row = db.execute(f'''INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)
+            row = db.execute(f'''INSERT INTO {table}(id, model_id, name, options) VALUES (?, ?, ?, ?)
                 ON CONFLICT(model_id, name) DO {conflict}
                 RETURNING id, model_id, name''', (str(uuid.uuid4()), model_id, name, json.dumps(options))).fetchone()
             if row is None:
@@ -367,9 +387,10 @@ class Library:
             return dict(row, options=options)
 
     def update_preset(self, model_id: str, preset_id: str, options: dict) -> dict | None:
-        options = validate_options(options)
+        table, validate = self._preset_store(model_id)
+        options = validate(options)
         with self._db() as db:
-            row = db.execute('''UPDATE presets SET options=?, customized=1
+            row = db.execute(f'''UPDATE {table} SET options=?, customized=1
                 WHERE model_id=? AND id=? RETURNING id, model_id, name''',
                 (json.dumps(options), model_id, preset_id)).fetchone()
             return dict(row, options=options) if row is not None else None

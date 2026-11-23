@@ -165,8 +165,8 @@ def test_restore_requires_current_failed_run_and_revalidates_saved_options(
     from fastapi.testclient import TestClient
     from test_engine import BASELINE, FLAGS, fake_build
 
+    from lmdash.adapters import EngineCatalog, LlamaCpp
     from lmdash.api import create_app
-    from lmdash.engine import build_argv
     from lmdash.runs import Runs
 
     binary = fake_build(tmp_path / "llama-server")
@@ -180,10 +180,10 @@ def test_restore_requires_current_failed_run_and_revalidates_saved_options(
     model_path = tmp_path / "working model.gguf"
     model_path.touch()
     model = dict(id="working", path=str(model_path), available=True, mtp="absent", projectors=[])
+    library = SimpleNamespace(models=lambda: [model])
     backend = SimpleNamespace(
-        library=SimpleNamespace(models=lambda: [model]),
-        binary=binary,
-        build_argv=build_argv,
+        library=library,
+        engines=EngineCatalog(LlamaCpp(library, binary)),
         runs=supervisor,
         services=lambda: [],
         gpu=lambda: None,
@@ -220,7 +220,7 @@ def test_restore_requires_current_failed_run_and_revalidates_saved_options(
             backend.runs = Runs(supervisor.state_dir, port)
             until(lambda: status()["state"] == "failed")
             assert not port_listens(port)
-            assert status()["previous"] == {"name": "working preset", "port": port}
+            assert status()["previous"] == {"name": "working preset", "port": port, "engine": "llama.cpp"}
 
             assert restore(first_id).status_code == 409
             assert restore(failed_id, argv=["not accepted"]).status_code == 422

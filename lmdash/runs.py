@@ -12,7 +12,52 @@ import subprocess
 import tempfile
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+
+from .adapters import LLAMA_CPP
+from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
+from .strata import STRATA
+
+
+@dataclass(frozen=True)
+class RuntimePolicy:
+    stop_seconds: int
+    properties: tuple[str, ...] = ()
+    health_service: str | None = None
+
+    def ready(self, health):
+        if self.health_service == MAYA:
+            return _maya_health(health)
+        return health.get("status") == "ok" and (
+            self.health_service is None or (
+                health.get("service") == self.health_service and health.get("loaded") is True
+            )
+        )
+
+
+_POLICIES = {
+    LLAMA_CPP: RuntimePolicy(8),
+    STRATA: RuntimePolicy(45, ("MemoryMax=80%", "MemorySwapMax=0", "KillMode=mixed", "UMask=0077"), "strata"),
+    MAYA: RuntimePolicy(20, ("MemoryMax=12G", "MemorySwapMax=0", "OOMPolicy=stop",
+                             "NoNewPrivileges=yes", "UMask=0077"), MAYA),
+}
+
+
+def _maya_health(health):
+    # Maya has no `service` field in /health. Its HTTP frontend can stay up with the model idle-unloaded.
+    return (health.get("status") == "ok" and health.get("model") == MAYA_MODEL
+            and "version" in health and (health["version"] is None or isinstance(health["version"], str))
+            and type(health.get("max_context")) is int
+            and health["max_context"] > 0 and type(health.get("images")) is bool
+            and type(health.get("unloaded")) is bool)
+
+
+def _identity(record):
+    if "identity" in record:
+        return record["identity"]
+    argv = record["argv"]
+    return argv[argv.index("--alias") + 1] if "--alias" in argv else None
 
 
 def _command(argv, timeout: float = 5):
@@ -151,7 +196,16 @@ def _unmanaged(port):
     }
     if not _listeners(port) and _bindable(port):
         return view
-    names = _ids(port) if _json_get(port, "/health").get("status") == "ok" else []
+    health = _json_get(port, "/health")
+    if health.get("status") == "ok" and health.get("service") == STRATA:
+        name = health.get("model")
+        return {**view, "state": "external", "engine": STRATA,
+                "name": name if isinstance(name, str) else None,
+                "detail": "External Strata endpoint; observe only."}
+    names = _ids(port) if health.get("status") == "ok" else []
+    if _maya_health(health) and MAYA_MODEL in names:
+        return {**view, "state": "external", "engine": MAYA, "name": MAYA_MODEL,
+                "detail": "External Maya endpoint; observe only."}
     if names:
         view.update(
             state="external",
@@ -166,7 +220,7 @@ def _unmanaged(port):
     return view
 
 
-def _validate(argv, name, port):
+def _validate(argv, name, port, engine):
     if (
         type(port) is not int
         or not 1 <= port <= 65535
@@ -183,13 +237,14 @@ def _validate(argv, name, port):
     exe = Path(argv[0])
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
         raise ValueError(f"Server executable not found or not executable: {exe}")
+    model_flags = ("-m", "--model", "--mmproj") if engine == LLAMA_CPP else ()
     for index, flag in enumerate(argv[1:], 2):
-        if flag not in ("-m", "--model", "--mmproj", "--port", "--host", "--alias"):
+        if flag not in (*model_flags, "--port", "--host", "--alias"):
             continue
         if index >= len(argv):
             raise ValueError(f"Missing argument for {flag}")
         value = argv[index]
-        if flag in ("-m", "--model", "--mmproj") and (
+        if flag in model_flags and (
             not Path(value).is_absolute()
             or not Path(value).is_file()
             or not os.access(value, os.R_OK)
@@ -215,12 +270,13 @@ def _previous(record):
 
 
 class Runs:
-    def __init__(self, state_dir: Path, default_port: int = 8080):
+    def __init__(self, state_dir: Path, default_port: int = 8080, *, observed_ports=()):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
             raise ValueError("Invalid default port")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.default_port = default_port
+        self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         # Distinct namespaces for independent dashboards and temporary test fixtures.
         self._prefix = (
             "lmdash-"
@@ -252,6 +308,8 @@ class Runs:
                 or not record["argv"]
                 or not all(isinstance(a, str) for a in record["argv"])
                 or record["argv"][-1] == "--alias"
+                or record.get("engine", LLAMA_CPP) not in _POLICIES
+                or (record.get("identity") is not None and not isinstance(record["identity"], str))
             ):
                 raise ValueError("invalid run metadata")
             return record
@@ -286,20 +344,31 @@ class Runs:
             raise RuntimeError("Unit ownership mismatch; refusing control")
         return props
 
+    def _observe(self, last_port=None):
+        ports = dict.fromkeys((last_port, *self.observed_ports)) if last_port else self.observed_ports
+        idle = None
+        for port in ports:
+            view = _unmanaged(port)
+            if view["state"] != "idle":
+                return view
+            if port == self.default_port:
+                idle = view
+        assert idle is not None  # observed_ports always contains default_port
+        return idle
+
     def _status(self, r):
         if not r:
-            return _unmanaged(self.default_port)
+            return self._observe()
         props = self._describe(r)
         if props["ActiveState"] == "inactive" and not r.get("failure"):
-            last = _unmanaged(r["port"])
-            if last["state"] == "idle" and r["port"] != self.default_port:
-                return _unmanaged(self.default_port)
-            return last
+            return self._observe(r["port"])
+        engine = r.get("engine", LLAMA_CPP)
         view: dict = {
             "name": r["name"],
             "managed": True,
             "run_id": r["id"],
             "port": r["port"],
+            "engine": engine,
         }
         if isinstance(configuration := r.get("configuration"), dict):
             view["configuration"] = configuration
@@ -322,23 +391,22 @@ class Runs:
                     state="conflict",
                     detail="Listener is not owned by the managed server.",
                 )
-            elif inodes and _json_get(r["port"], "/health").get("status") == "ok":
+            elif inodes and _POLICIES[engine].ready(health := _json_get(r["port"], "/health")):
                 names = _ids(r["port"])
-                alias = (
-                    r["argv"][r["argv"].index("--alias") + 1]
-                    if "--alias" in r["argv"]
-                    else None
-                )
-                if names and (alias is None or alias in names):
+                identity = _identity(r)
+                if names and (identity is None or identity in names):
                     if inodes == _listeners(r["port"]) and _owns_listeners(pid, inodes):
-                        view.update(state="ready", detail="Model ready.")
+                        detail = ("API ready; Maya reloads the idle model on request."
+                                  if engine == MAYA and health["unloaded"] else "Model ready.")
+                        view.update(state="ready", detail=detail)
                 elif names:
                     view.update(
                         state="conflict",
-                        detail="Server reports a different model alias.",
+                        detail="Server reports a different model ID.",
                     )
         if view["state"] == "failed" and (previous := _previous(r)):
-            view["previous"] = {key: previous[key] for key in ("name", "port")}
+            view["previous"] = {"name": previous["name"], "port": previous["port"],
+                                "engine": previous.get("engine", LLAMA_CPP)}
         return view
 
     def status(self) -> dict:
@@ -363,6 +431,9 @@ class Runs:
         expected_run_id: str | None = None,
         *,
         configuration: dict | None = None,
+        engine: str = LLAMA_CPP,
+        identity: str | None = None,
+        cwd: Path | None = None,
     ) -> dict:
         with self._lock():
             old = self._read()
@@ -377,7 +448,7 @@ class Runs:
                 raise RuntimeError(
                     f"Confirm switching away from {current['name']} first."
                 )
-            return self._launch_locked(argv, name, port, old, current, configuration)
+            return self._launch_locked(argv, name, port, old, current, configuration, engine, identity, cwd)
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
@@ -397,20 +468,29 @@ class Runs:
             if not previous:
                 raise RuntimeError("No previous launch configuration is available.")
             configuration = previous["configuration"]
-            argv, name, port = build(configuration)
-            if (name, port) != (previous["name"], previous["port"]):
+            spec = build(configuration, previous["port"])
+            if (spec.model_name, spec.port, spec.engine) != (previous["name"], previous["port"], previous.get("engine", LLAMA_CPP)):
                 raise RuntimeError("Previous launch metadata does not match its configuration.")
-            return self._launch_locked(argv, name, port, old, current, configuration)
+            return self._launch_locked(spec.argv, spec.model_name, spec.port, old, current,
+                                       configuration, spec.engine, spec.model_name, spec.cwd)
 
-    def _launch_locked(self, argv, name, port, old, current, configuration):
-        _validate(argv, name, port)
+    def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd):
+        _validate(argv, name, port, engine)
+        if engine not in _POLICIES or (engine != LLAMA_CPP and not identity):
+            raise ValueError("Invalid inference engine or missing expected model ID.")
+        if (engine == MAYA and cwd is None) or (cwd is not None and (not cwd.is_absolute() or not cwd.is_dir())):
+            raise ValueError("Missing valid engine working directory.")
+        policy = _POLICIES[engine]
         r: dict = {
             "id": uuid.uuid4().hex,
             "owner": uuid.uuid4().hex,
             "name": name,
             "port": port,
             "argv": argv,
+            "engine": engine,
         }
+        if identity is not None:
+            r["identity"] = identity
         if configuration is not None:
             r["configuration"] = configuration
         if self._describe(r)["LoadState"] != "not-found":
@@ -427,14 +507,19 @@ class Runs:
             and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
         ):
             raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
+        if engine == MAYA and (
+            (not current["managed"] and current.get("engine") == MAYA)
+            or any(_show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS)
+            or ((not current["managed"] or old["port"] != MAYA_PORT) and _unmanaged(MAYA_PORT).get("engine") == MAYA)
+        ):
+            raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
                     r["previous"] = previous
             elif isinstance(old.get("configuration"), dict):
-                r["previous"] = {
-                    key: old[key] for key in ("configuration", "name", "port")
-                }
+                r["previous"] = {**{key: old[key] for key in ("configuration", "name", "port")},
+                                 "engine": old.get("engine", LLAMA_CPP)}
             self._stop_owned(old)
         self._write(r)  # Write ownership before submission, not after process startup.
         if _listeners(port) or not _bindable(port):
@@ -449,7 +534,9 @@ class Runs:
             "--description=LMDash " + r["owner"],
             "--service-type=exec",
             "--expand-environment=no",
-            "--property=TimeoutStopSec=8s",
+            f"--property=TimeoutStopSec={policy.stop_seconds}s",
+            *(f"--property={prop}" for prop in policy.properties),
+            *([f"--working-directory={cwd}"] if cwd is not None else []),
             "--",
             *argv,
         ]
@@ -467,7 +554,8 @@ class Runs:
         props = self._describe(r)
         if props["ActiveState"] != "inactive":
             verb = "reset-failed" if props["ActiveState"] == "failed" else "stop"
-            p = _command(["systemctl", "--user", verb, self._unit(r)], timeout=15)
+            policy = _POLICIES[r.get("engine", LLAMA_CPP)]
+            p = _command(["systemctl", "--user", verb, self._unit(r)], timeout=policy.stop_seconds + 7)
             if p.returncode:
                 raise RuntimeError(p.stderr.strip() or "Stop failed")
             if self._describe(r)["ActiveState"] != "inactive":

@@ -10,6 +10,11 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
+from .adapters import LLAMA_CPP
+from .maya import MAYA
+from .strata import STRATA
+from .telemetry import ram_info
+
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -112,28 +117,35 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
     async def machine_error(_, exc):
         return JSONResponse({"detail": f"Local operation failed: {exc}"}, 503)
 
-    def model(model_id):
-        for item in backend.library.models():
-            if item["id"] == model_id:
-                return item
+    def source(model_id):
+        adapter = backend.engines.engine_for(model_id)
+        if adapter is not None:
+            for item in adapter.models():
+                if item["id"] == model_id:
+                    return adapter, item
         raise HTTPException(404, "Model is not in the library.")
 
-    def command(model_id, options):
-        argv = backend.build_argv(backend.binary, model(model_id), options)
-        if int(options.get("port", 8080)) == port:
-            raise ValueError("Inference port cannot be the dashboard port.")
-        return argv
+    def gguf_source(model_id):
+        adapter, item = source(model_id)
+        if adapter.id != LLAMA_CPP:
+            raise ValueError("Native engine profiles cannot be refreshed as GGUF library entries.")
+        return adapter, item
 
-    def launch_args(data: ModelInput):
-        argv = command(data.model_id, data.options)
-        return argv, argv[argv.index("--alias") + 1], int(data.options.get("port", 8080))
+    def command(model_id, options):
+        adapter, item = source(model_id)
+        spec = adapter.spec(item, options)
+        if spec.port == port:
+            raise ValueError("Inference port cannot be the dashboard port.")
+        return spec
 
     @app.get("/api/library")
     def library():
+        models, engines = backend.engines.library()
         return {
-            "models": backend.library.models(),
+            "models": models,
             "root": str(backend.root),
-            "engine": backend.capabilities(backend.binary),
+            "engine": engines[LLAMA_CPP],
+            "engines": engines,
         }
 
     @app.post("/api/library/scan")
@@ -146,53 +158,77 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
-        return {"model": backend.library.add(model(model_id)["path"])}
+        _, item = gguf_source(model_id)
+        return {"model": backend.library.add(item["path"])}
 
     @app.get("/api/presets/{model_id}")
     def presets(model_id: str):
-        model(model_id)
+        source(model_id)
         return {"presets": backend.library.presets(model_id)}
+
+    def save_options(model_id, options):
+        spec = command(model_id, options)
+        if spec.engine in (STRATA, MAYA):
+            return {key: value for key, value in options.items() if key != 'revision'}
+        return options
 
     @app.post("/api/presets/{model_id}")
     def save(model_id: str, data: SavePreset):
-        command(model_id, data.options)
+        options = save_options(model_id, data.options)
         if not data.name.strip():
             raise ValueError("Give the preset a name.")
         return {
             "preset": backend.library.save_preset(
-                model_id, data.name.strip(), data.options, create_only=True
+                model_id, data.name.strip(), options, create_only=True
             )
         }
 
     @app.post("/api/presets/{model_id}/{preset_id}")
     def update_preset(model_id: str, preset_id: str, data: PresetOptions):
-        command(model_id, data.options)
-        preset = backend.library.update_preset(model_id, preset_id, data.options)
+        options = save_options(model_id, data.options)
+        preset = backend.library.update_preset(model_id, preset_id, options)
         if preset is None:
             raise HTTPException(404, "The selected preset is no longer available.")
         return {"preset": preset}
 
     @app.post("/api/preview")
     def preview(data: ModelInput):
-        argv = command(data.model_id, data.options)
-        return {"argv": argv, "command": shlex.join(argv)}
+        spec = command(data.model_id, data.options)
+        exact = shlex.join(spec.argv)
+        if spec.cwd is not None:
+            exact = f"cd {shlex.quote(str(spec.cwd))} && {exact}"
+        result = {"argv": spec.argv, "command": exact, "engine": spec.engine,
+                  "port": spec.port, "model_name": spec.model_name, "settings": spec.settings}
+        if spec.cwd is not None:
+            result["working_directory"] = str(spec.cwd)
+        return result
 
     @app.post("/api/launch")
     def launch(data: Launch):
         # Preview and execution share the same argv, including generated defaults.
+        spec = command(data.model_id, data.options)
         return backend.runs.launch(
-            *launch_args(data),
+            spec.argv, spec.model_name, spec.port,
             data.expected_run_id,
+            engine=spec.engine,
+            identity=spec.model_name,
             configuration=data.model_dump(
                 include={"model_id", "options", "preset_id"}, exclude_unset=True
             ),
+            **({"cwd": spec.cwd} if spec.cwd is not None else {}),
         )
 
     @app.post("/api/restore")
     def restore(data: Confirmation):
+        def build(saved, previous_port):
+            saved = LaunchConfiguration.model_validate(saved)
+            if saved.model_id.startswith(f'{STRATA}:') and 'port' not in saved.options:
+                # Older Strata runs did not persist their inherited port in options.
+                saved.options['port'] = previous_port
+            return command(saved.model_id, saved.options)
         return backend.runs.restore(
             data.expected_run_id,
-            lambda saved: launch_args(LaunchConfiguration.model_validate(saved)),
+            build,
         )
 
     @app.post("/api/stop")
@@ -209,6 +245,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             "run": backend.runs.status(),
             "services": backend.services(),
             "gpu": backend.gpu(),
+            "ram": ram_info(),
         }
 
     @app.post("/api/services/{service_id}/{action}")

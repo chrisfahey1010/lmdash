@@ -1,16 +1,36 @@
-export type Model = { id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
-export type Engine = {available:boolean; version:string|null; mtp:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
-export type Library = {models:Model[];root:string;engine:Engine};
-export type PreviousRun = {name:string;port:number};
-export type LaunchConfiguration = {model_id:string;options:Partial<Options>;preset_id?:string|null};
-export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; previous?:PreviousRun; configuration?:LaunchConfiguration};
+export type EngineId = 'llama.cpp'|'strata'|'maya';
+export const engineLabel:Record<EngineId,string>={'llama.cpp':'llama.cpp',strata:'Strata',maya:'Maya'};
+export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
+export type StrataModel = { engine:'strata'; id:string; name:string; profile:string; revision:string|null; available:boolean; error?:string };
+export type MayaModel = {engine:'maya';id:string;name:string;revision:string|null;available:boolean;error?:string;profiles:Partial<Record<MayaProfile,MayaSettings>>};
+export type Model = LlamaModel|StrataModel|MayaModel;
+export function isLlamaModel(model:Model|undefined):model is LlamaModel{
+  return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
+}
+export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
+export type Library = {models:Model[];root:string;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
+export type PreviousRun = {name:string;port:number;engine?:EngineId};
+export type LaunchConfiguration = {model_id:string;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
+export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string};
-export type Status = {run:Run;services:Service[];gpu:{name:string;used_bytes:number;total_bytes:number}|null};
+export type Status = {run:Run;services:Service[];gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto';reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string;cache_v:string;gpu_layers:string;temperature:number|'';top_k:number|'';top_p:number|'';min_p:number|'';repeat_penalty:number|'';projector:string;port:number|'';reasoning_budget?:number|''|null; [key:string]:unknown};
+export type StrataOverrides = {context?:number;kv?:'fp16'|'int8'|'q4_0'|'k8v4';parallel?:number;drafting?:'off'|'auto'|'dflash2'|'mtp';port?:number;vram_reserve_mib?:number;conversation_cache_mib?:number};
+export type StrataOptions = StrataOverrides & {revision:string};
+export type StrataPreset = {id:string;name:string;options:StrataOverrides};
+export type MayaProfile = 'plain'|'dspark';
+export type MayaSettings = {context:number;kv:'fp8'|'fp8-global'|'f16';reasoning_effort:'none'|'minimal'|'low'|'medium'|'high'|'xhigh'|'max';max_output_tokens:number;vision:boolean;idle_unload_s:number;port:number;profile:MayaProfile};
+export type MayaOverrides = Partial<MayaSettings>;
+export type MayaOptions = MayaOverrides & {revision:string};
+export type MayaPreset = {id:string;name:string;options:MayaOverrides};
+const mayaOptionKeys=['profile','context','kv','reasoning_effort','max_output_tokens','vision','idle_unload_s','port'] as const;
+export function sameMayaOverrides(a:MayaOverrides,b:MayaOverrides){return mayaOptionKeys.every(key=>a[key]===b[key]);}
 export type Preset = {id:string; name:string; options:Options};
 export type Preview = {argv:string[];command:string};
+export type StrataPreview = Preview & {engine:'strata';port:number;model_name:string;settings:{context:number|null;kv:string|null;parallel:number|null;drafting:string|null;vram_reserve_mib:number|null;conversation_cache_mib:number|null}};
+export type MayaPreview = Preview & {engine:'maya';port:number;model_name:string;settings:MayaSettings;working_directory:string};
 export const presetPath=(id:string,preset?:string)=>'/presets/'+encodeURIComponent(id)+(preset?'/'+encodeURIComponent(preset):'');
-export const defaults=(m:Model):Options=>({alias:m.name.replace(/\.gguf$/i,''),context:4096,reasoning:'auto',mtp:false,draft_max:3,cache_k:'f16',cache_v:'f16',gpu_layers:'all',temperature:0.7,top_k:40,top_p:0.95,min_p:0.05,repeat_penalty:1,projector:'',port:8080});
+export const defaults=(m:LlamaModel):Options=>({alias:m.name.replace(/\.gguf$/i,''),context:4096,reasoning:'auto',mtp:false,draft_max:3,cache_k:'f16',cache_v:'f16',gpu_layers:'all',temperature:0.7,top_k:40,top_p:0.95,min_p:0.05,repeat_penalty:1,projector:'',port:8080});
 export function sameOptions(a:Options,b:Options){
   // Launch fields are scalars; absent and null optional values use the engine default.
   return [...new Set([...Object.keys(a),...Object.keys(b)])].every(k=>(a[k]??null)===(b[k]??null));
@@ -25,6 +45,13 @@ export async function api<T=unknown>(path:string, body?:unknown, signal?:AbortSi
 }
 export function remembered(){try{return localStorage.getItem('lmdash.selected-model');}catch{return null;}}
 export function remember(id:string){try{localStorage.setItem('lmdash.selected-model',id);}catch{/* storage can be disabled */}}
-export function choose(models:Model[],prev:string|null){return models.find(m=>m.id===prev)?.id??models.find(m=>m.available&&/Qwen3\.5-9B-HauhauCS-Q4_K_M/i.test(m.name+' '+m.path))?.id??models.find(m=>m.available&&/\b9B\b/i.test(m.name))?.id??models.find(m=>m.available)?.id??models[0]?.id??null;}
+export function choose(models:Model[],prev:string|null){
+  const ggufs=models.filter(isLlamaModel);
+  const available=ggufs.filter(m=>m.available);
+  return models.find(m=>m.id===prev)?.id
+    ??available.find(m=>/Qwen3\.5-9B-HauhauCS-Q4_K_M/i.test(m.name+' '+m.path))?.id
+    ??available.find(m=>/\b9B\b/i.test(m.name))?.id
+    ??available[0]?.id??models.find(m=>m.available)?.id??ggufs[0]?.id??models[0]?.id??null;
+}
 export function preferred(presets:Preset[]){return presets.find(p=>/\b(verified|imported|baseline)\b/i.test(p.name)&&!/untested|unverified/i.test(p.name))??presets[0];}
 export const gib=(bytes:number)=>Number.isFinite(bytes)?`${(bytes/(1024**3)).toLocaleString(undefined,{maximumFractionDigits:1})} GiB`:'Unavailable';

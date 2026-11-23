@@ -1,0 +1,16 @@
+.runtime.runtime-with-ram{
+  grid-template-columns:minmax(0,1.55fr) minmax(0,.86fr) repeat(2,minmax(0,.94fr));
+}
+.runtime-with-ram .memory-instrument{
+  align-self:start;
+}
+.runtime-with-ram .memory-instrument>small{
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  white-space:nowrap;
+}
+@media(max-width:700px){
+  .runtime.runtime-with-ram{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .runtime-with-ram .endpoint{grid-column:1/-1}
+}

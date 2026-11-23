@@ -10,12 +10,13 @@ def test_xdg_paths_and_config(tmp_path, monkeypatch):
     cfg = tmp_path / "cfg/lmdash/config.toml"
     cfg.parent.mkdir(parents=True)
     cfg.write_text(
-        'model_root="~/My Models"\nport=7922\nllama_binary="/opt/bin/llama-server"\n'
+        'model_root="~/My Models"\nport=7922\nllama_binary="/opt/bin/llama-server"\nmaya_root="~/Custom Maya"\n'
     )
     s = Settings.load()
     assert s.root == Path.home() / "My Models" and s.port == 7922
     assert s.data == tmp_path / "data/lmdash" and s.state == tmp_path / "state/lmdash"
     assert s.binary == Path("/opt/bin/llama-server")
+    assert s.maya_root == Path.home() / "Custom Maya"
 
 
 def test_gpu_uses_live_counters(tmp_path):

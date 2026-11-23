@@ -2,6 +2,8 @@ import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
+from lmdash.adapters import EngineCatalog, LlamaCpp
+
 
 class DemoLibrary:
     def __init__(self):
@@ -46,16 +48,16 @@ def test_end_to_end_api_contract():
             str(opts["port"]),
         ]
 
-    def launch(*args, configuration):
+    def launch(*args, configuration, engine, identity):
+        assert (engine, identity) == ('llama.cpp', 'test model')
         launches.append((args, configuration))
         return {"state": "loading"}
 
     b = SimpleNamespace(
         library=lib,
         root=Path("/models"),
-        binary=Path("/bin/llama-server"),
-        capabilities=lambda _: {"available": True},
-        build_argv=build,
+        engines=EngineCatalog(LlamaCpp(lib, Path("/bin/llama-server"), build=build,
+                                       probe=lambda _: {"available": True})),
         gpu=lambda: None,
         services=lambda: [],
         control=lambda i, a: {"id": i},
@@ -71,7 +73,8 @@ def test_end_to_end_api_contract():
         app, base_url="http://localhost:7878", headers={"X-LMDash-Request": "1"}
     ) as c:
         assert c.get("/api/library").json()["models"] == lib.items
-        assert c.get("/api/status").json() == {
+        status = c.get("/api/status").json()
+        assert {key: value for key, value in status.items() if key != "ram"} == {
             "run": {"state": "idle"},
             "services": [],
             "gpu": None,
@@ -112,7 +115,6 @@ from fastapi.testclient import TestClient
 
 def test_save_overwrites_selected_preset_by_id_and_save_as_never_overwrites(tmp_path):
     from lmdash.api import create_app
-    from lmdash.engine import build_argv
     from lmdash.library import Library
     from test_engine import fake_build
     from test_library import gguf
@@ -124,7 +126,7 @@ def test_save_overwrites_selected_preset_by_id_and_save_as_never_overwrites(tmp_
     [seed] = library.presets(model_id)
     [other] = library.presets(other_id)
     options = dict(seed['options'], context=2048)
-    backend = SimpleNamespace(library=library, binary=fake_build(tmp_path / 'llama-server'), build_argv=build_argv)
+    backend = SimpleNamespace(library=library, engines=EngineCatalog(LlamaCpp(library, fake_build(tmp_path / 'llama-server'))))
     with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
                     headers={'X-LMDash-Request': '1'}) as c:
         path = f'/api/presets/{model_id}'
@@ -145,7 +147,6 @@ def test_save_overwrites_selected_preset_by_id_and_save_as_never_overwrites(tmp_
 
 def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_library(tmp_path):
     from lmdash.api import create_app
-    from lmdash.engine import build_argv
     from lmdash.library import Library
     from test_engine import fake_build
     from test_library import gguf
@@ -159,7 +160,7 @@ def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_libra
     original = library.presets(model_id)
     projector = gguf(root / 'release' / 'mmproj-F16.gguf', arch='clip')
     gguf(root / 'unrelated' / 'new.gguf')
-    backend = SimpleNamespace(library=library, binary=fake_build(tmp_path / 'llama-server'), build_argv=build_argv)
+    backend = SimpleNamespace(library=library, engines=EngineCatalog(LlamaCpp(library, fake_build(tmp_path / 'llama-server'))))
     with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
                     headers={'X-LMDash-Request': '1'}) as c:
         assert c.post('/api/library/unknown/refresh', json={}).status_code == 404

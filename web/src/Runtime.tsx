@@ -1,10 +1,29 @@
-import {Activity,Cpu,Network,Square} from 'lucide-react';
-import {gib,type Status} from './api';
+import {Activity,Cpu,MemoryStick,Network,Square} from 'lucide-react';
+import {engineLabel,gib,type Status} from './api';
 import {Badge,titleCase} from './components';
+import './runtime-memory.css';
+
+function MemoryInstrument({label,kind,Icon,memory,suffix,detail}:{
+  label:string;kind:string;Icon:typeof Cpu;memory:Status['ram'];suffix:'free'|'available';detail?:string;
+}){
+  const percent=memory&&memory.total_bytes>0?Math.max(0,Math.min(100,memory.used_bytes/memory.total_bytes*100)):null;
+  return <div className="instrument memory-instrument">
+    <p className="kicker"><Icon/> {label}</p>
+    {memory&&percent!==null?<>
+      <div className="memory-value"><strong>{gib(memory.available_bytes)} <span>{suffix}</span></strong><small>of {gib(memory.total_bytes)}</small></div>
+      <div className="memory-meter" role="meter" aria-label={`${label} used`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}><i style={{width:`${percent}%`}}/></div>
+      <small title={detail}>{detail}</small>
+    </>:<><strong>Unavailable</strong><small>No {kind} telemetry reported</small></>}
+  </div>;
+}
+
 export default function Runtime({status,stale,busy,onStop}:{status:Status|null;stale:boolean;busy:boolean;onStop:()=>void}){
-  const r=status?.run,g=status?.gpu,percent=g&&g.total_bytes>0?Math.max(0,Math.min(100,g.used_bytes/g.total_bytes*100)):null;
+  const r=status?.run,g=status?.gpu;
   const state=stale?'unknown':r?.state;const active=state&&['ready','external','loading'].includes(state);
-  return <section className="runtime" aria-label="Active runtime"><div className="runtime-active"><div className="runtime-symbol"><Activity/></div><div className="runtime-info"><p className="kicker">Active runtime {state&&<Badge label={titleCase(state)} tone={state==='ready'?'ok':['unknown','conflict','external','loading'].includes(state)?'warn':state==='failed'?'danger':'plain'}/>}</p><h2 title={r?.name||''}>{r?.name||(state==='idle'?'No model running':state==='conflict'?'Endpoint occupied':state==='unknown'?'Runtime unverified':state==='failed'?'Run failed':'Checking runtime…')}</h2><p className="runtime-detail">{stale?'Status unavailable · showing last observation':r?.detail||'Waiting for a status response.'}</p></div>{r?.managed&&r.run_id&&!stale&&!['external','unknown'].includes(r.state)&&<button className="destructive stop" aria-label="Stop model" onClick={onStop} disabled={busy}><Square/> Stop</button>}</div>
-    <div className="instrument"><p className="kicker"><Network/> Inference endpoint</p><strong className="mono">{r?.port?`127.0.0.1:${r.port}`:'—'}</strong><small>{stale?'Last observation':active&&r?.managed?'Managed by LMDash':active||state==='conflict'?'Observe only':state==='idle'?'Not serving':'No verified endpoint'}</small></div>
-    <div className="instrument gpu"><p className="kicker"><Cpu/> GPU memory</p>{g&&percent!==null?<><div className="gpu-value"><strong>{gib(Math.max(0,g.total_bytes-g.used_bytes))} <span>free</span></strong><small>of {gib(g.total_bytes)}</small></div><div className="memory-meter" role="meter" aria-label="GPU memory used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}><i style={{width:`${percent}%`}}/></div><small title={g.name}>{g.name}</small></>:<><strong>Unavailable</strong><small>No GPU telemetry reported</small></>}</div></section>;
+  const engine=r?.engine??(r?.managed?'llama.cpp':undefined);
+  return <section className="runtime runtime-with-ram" aria-label="Active runtime"><div className="runtime-active"><div className="runtime-symbol"><Activity/></div><div className="runtime-info"><p className="kicker">Active runtime {state&&<Badge label={titleCase(state)} tone={state==='ready'?'ok':['unknown','conflict','external','loading'].includes(state)?'warn':state==='failed'?'danger':'plain'}/>} {engine&&<span className="engine-tag runtime-engine">{engineLabel[engine]}</span>}</p><h2 title={r?.name||''}>{r?.name||(state==='idle'?'No model running':state==='conflict'?'Endpoint occupied':state==='unknown'?'Runtime unverified':state==='failed'?'Run failed':'Checking runtime…')}</h2><p className="runtime-detail">{stale?'Status unavailable · showing last observation':r?.detail||'Waiting for a status response.'}</p></div>{r?.managed&&r.run_id&&!stale&&!['external','unknown'].includes(r.state)&&<button className="destructive stop" aria-label="Stop model" onClick={onStop} disabled={busy}><Square/> Stop</button>}</div>
+    <div className="instrument endpoint"><p className="kicker"><Network/> Inference endpoint</p><strong className="mono">{r?.port?`127.0.0.1:${r.port}`:'—'}</strong><small>{stale?'Last observation':active&&r?.managed?'Managed by LMDash':active||state==='conflict'?'Observe only':state==='idle'?'Not serving':'No verified endpoint'}</small></div>
+    <MemoryInstrument label="GPU memory" kind="GPU" Icon={Cpu} memory={g&&{...g,available_bytes:Math.max(0,g.total_bytes-g.used_bytes)}} suffix="free" detail={g?.name}/>
+    <MemoryInstrument label="System RAM" kind="RAM" Icon={MemoryStick} memory={status?.ram} suffix="available" detail="Excludes swap"/>
+  </section>;
 }

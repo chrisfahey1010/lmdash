@@ -1,14 +1,18 @@
 import {useEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,choose,errorText,remember,remembered,type Library as Catalog,type PreviousRun,type Run,type Service,type Status} from './api';
+import {api,choose,engineLabel,errorText,isLlamaModel,remember,remembered,type Library as Catalog,type PreviousRun,type Run,type Service,type Status} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
-import Editor,{NoModel,runtimeIssue,type LaunchRequest} from './Editor';
+import Editor,{NoModel} from './Editor';
+import StrataEditor,{type StrataDraft} from './StrataEditor';
+import MayaEditor,{type MayaDraft} from './MayaEditor';
 import Monitor,{serviceActions} from './Monitor';
 import Runtime from './Runtime';
+import {prepareLaunch,runtimeIssue,type LaunchRequest,type LaunchTarget} from './launch';
+import './engines.css';
 
-type Action={kind:'switch';run:Run;target:LaunchRequest}|{kind:'stop';run:Run}|{kind:'service';service:Service;verb:string}|{kind:'restore';run:Run;previous:PreviousRun};
+type Action={kind:'switch';run:Run;target:LaunchTarget}|{kind:'stop';run:Run}|{kind:'service';service:Service;verb:string}|{kind:'restore';run:Run;previous:PreviousRun};
 const RUN_CHANGED='The active run changed. Review the runtime before trying again.';
 const LAUNCH_NOTICE='Launch request submitted.';
 const tabs=[{id:'library',name:'Library',Icon:Folder},{id:'configure',name:'Configure',Icon:SlidersHorizontal},{id:'monitor',name:'Monitor',Icon:Activity}];
@@ -17,6 +21,12 @@ function recoverable(run:Run|null){return run?.managed&&run.run_id&&run.state===
 export default function Dashboard(){
   const lib=useFeed<Catalog>('/library'),status=useFeed<Status>('/status',2500);
   const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState('configure');const selected=choose(lib.data?.models??[],last),model=lib.data?.models.find(m=>m.id===selected);
+  const [parkedLlama,setParkedLlama]=useState<string|null>(null);
+  const strataDrafts=useRef(new Map<string,StrataDraft>());
+  const mayaDrafts=useRef(new Map<string,MayaDraft>());
+  const llama=isLlamaModel(model)?model:lib.data?.models.find(m=>m.id===parkedLlama&&isLlamaModel(m));
+  const engineId=model?.engine??'llama.cpp';
+  const engine=lib.data?.engines?.[engineId]??(engineId==='llama.cpp'?lib.data?.engine:undefined);
   const [action,setAction]=useState<Action|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[notice,setNotice]=useState('');const guard=useRef(false);
   useEffect(()=>{
     if(notice!==LAUNCH_NOTICE)return;
@@ -25,21 +35,44 @@ export default function Dashboard(){
   },[notice]);
   const run=status.data?.run??null;
   async function act(fn:()=>Promise<void>){if(guard.current)return;guard.current=true;setBusy(true);setMessage('');setNotice('');try{await fn();}catch(e){setMessage(errorText(e));setAction(null);try{await status.refresh();}catch{/* error in status strip */}}finally{guard.current=false;setBusy(false);}}
-  const chooseModel=(id:string)=>{if(guard.current||action)return;setLast(id);remember(id);setTab('configure');setMessage('');setNotice('');};
-  async function launch({model_id,options,preset_id}:LaunchRequest,old:Run){const current=(await status.refresh()).run;if(!sameRun(old,current))throw new Error(RUN_CHANGED);const block=runtimeIssue(current,options.port);if(block)throw new Error(block);await api('/launch',{model_id,options,preset_id,expected_run_id:current.managed?current.run_id:null});setAction(null);await status.refresh();setNotice(LAUNCH_NOTICE);}
-  function beginLaunch(target:LaunchRequest){if(!run||status.error)return;void act(async()=>{await api('/preview',{model_id:target.model_id,options:target.options});const current=(await status.refresh()).run;if(!sameRun(run,current))throw new Error(RUN_CHANGED);const block=runtimeIssue(current,target.options.port);if(block)throw new Error(block);if(current.managed)setAction({kind:'switch',run:current,target});else await launch(target,current);});}
+  const chooseModel=(id:string)=>{if(guard.current||action)return;if(isLlamaModel(model))setParkedLlama(model.id);setLast(id);remember(id);setTab('configure');setMessage('');setNotice('');};
+  async function checkedRun(old:Run,target:LaunchTarget){
+    const current=(await status.refresh()).run;
+    if(!sameRun(old,current))throw new Error(RUN_CHANGED);
+    const block=runtimeIssue(current,target.port,target.request.engine);
+    if(block)throw new Error(block);
+    return current;
+  }
+  async function launch(target:LaunchTarget,old:Run){
+    const current=await checkedRun(old,target);
+    const {model_id,options,preset_id}=target.request;
+    await api('/launch',{model_id,options,preset_id,expected_run_id:current.managed?current.run_id:null});
+    setAction(null);await status.refresh();setNotice(LAUNCH_NOTICE);
+  }
+  function beginLaunch(request:LaunchRequest){
+    if(!run||status.error)return;
+    void act(async()=>{
+      const target=await prepareLaunch(request);
+      const current=await checkedRun(run,target);
+      if(current.managed)setAction({kind:'switch',run:current,target});
+      else await launch(target,current);
+    });
+  }
   const connected=!!status.data&&!status.error;const locked=busy||!!action;
   const previous=connected?recoverable(run):undefined;
   function confirm(){
     if(!action)return;
     const a=action;
     void act(async()=>{
-      if(a.kind==='switch'){await launch(a.target,a.run);return;}
+      if(a.kind==='switch'){
+        const target=a.target.request.engine!=='llama.cpp'?await prepareLaunch(a.target.request):a.target;
+        await launch(target,a.run);return;
+      }
       const s=await status.refresh();
       let notice:string;
       if(a.kind==='restore'){
         const saved=recoverable(s.run);
-        if(!sameRun(a.run,s.run)||!saved||saved.name!==a.previous.name||saved.port!==a.previous.port)throw new Error(RUN_CHANGED);
+        if(!sameRun(a.run,s.run)||!saved||saved.name!==a.previous.name||saved.port!==a.previous.port||saved.engine!==a.previous.engine)throw new Error(RUN_CHANGED);
         await api('/restore',{expected_run_id:a.run.run_id});
         notice='Restore request submitted.';
       }else if(a.kind==='stop'){
@@ -57,11 +90,18 @@ export default function Dashboard(){
   return <div className="app"><a className="skip" href="#workspace">Skip to workspace</a><header className="masthead"><div className="brand"><img src="/mark.svg" alt=""/><h1>LMDash</h1><span className="brand-divider"/><span className="brand-descriptor">Inference console</span></div><span className={'connection '+(connected?'connected':'')}><i/>{connected?'Connected':status.error?'Disconnected':'Connecting'}</span></header><main><Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run)setAction({kind:'stop',run});}}/>
     {(message||notice||status.error||previous)&&<div className="notifications">{status.error&&<Alert>Runtime status: {status.error}</Alert>}{message&&<Alert>{message}<button className="inline-close" aria-label="Dismiss error" onClick={()=>setMessage('')}><X/></button></Alert>}{notice&&<div role="status" className="notice"><Check/>{notice}<button className="inline-close" aria-label="Dismiss notification" onClick={()=>setNotice('')}><X/></button></div>}{run&&previous&&<div className="notice recovery"><span>Previous configuration: <strong>{previous.name}</strong></span><button disabled={locked} onClick={()=>setAction({kind:'restore',run,previous})}><RotateCcw/> Restore previous configuration</button></div>}</div>}
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon/>{name}</button>)}</nav>
-    <div className="workspace" id="workspace" tabIndex={-1} data-panel={tab}><Library data={lib.data} error={lib.error} refresh={lib.refresh} selected={selected} onSelect={chooseModel} locked={locked}/>{model&&lib.data&&(status.data||status.error)?<Editor key={model.id} model={model} engine={lib.data.engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked}/>:<NoModel loaded={!!lib.data&&!model}/>}<Monitor services={status.data?.services} run={run} stale={!connected} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})}/></div></main>
-    <footer className="app-foot"><span><Terminal/> llama.cpp <em>/</em> {lib.data?.engine.available?lib.data.engine.version||'Version unreported':'Engine unavailable'}</span><span><MonitorDot/> Local workspace</span></footer>
+    <div className="workspace" id="workspace" tabIndex={-1} data-panel={tab}>
+      <Library data={lib.data} error={lib.error} refresh={lib.refresh} selected={selected} onSelect={chooseModel} locked={locked}/>
+      {isLlamaModel(llama)&&lib.data&&(status.data||status.error)&&<Editor key={llama.id} model={llama} engine={lib.data.engines?.['llama.cpp']??lib.data.engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(llama.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} hidden={!isLlamaModel(model)}/>}
+      {model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
+      {model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
+      {(!model||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!model} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
+      <Monitor services={status.data?.services} run={run} stale={!connected} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})}/>
+    </div></main>
+    <footer className="app-foot"><span><Terminal/> {engineLabel[engineId]} <em>/</em> {engine?.available?engine.version||'Version unreported':'Engine unavailable'}</span><span><MonitorDot/> Local workspace</span></footer>
     {action&&<Modal overline={action.kind==='service'?'Integration':'Managed runtime'} title={action.kind==='switch'?'Switch running model?':action.kind==='stop'?'Stop managed model?':action.kind==='restore'?'Restore previous configuration?':`${titleCase(action.verb)} ${action.service.name}?`} onClose={()=>{if(!busy)setAction(null);}}><div className="dialog-body">
-      {action.kind==='switch'?<><p>The current managed run will stop before the selected configuration launches.</p><div className="transition"><div><span className="kicker">Running now</span><strong>{action.run.name||action.run.run_id}</strong></div><ArrowDown/><div><span className="kicker">Replacement</span><strong>{action.target.name}</strong><small>Served as {action.target.options.alias}</small></div></div></>
-      :action.kind==='restore'?<><p>Launch the last configuration in place of the failed run. This does not change any saved presets.</p><div className="transition"><div><span className="kicker">Failed run</span><strong>{action.run.name||action.run.run_id}</strong></div><ArrowDown/><div><span className="kicker">Restore</span><strong>{action.previous.name}</strong><small>127.0.0.1:{action.previous.port}</small></div></div></>
+      {action.kind==='switch'?<><p>The current managed run will stop before the selected configuration launches.</p><div className="transition"><div><span className="kicker">Running now</span><strong>{action.run.name||action.run.run_id}</strong>{action.run.engine&&<small>{engineLabel[action.run.engine]}</small>}</div><ArrowDown/><div><span className="kicker">Replacement</span><strong>{action.target.request.name}</strong><small>Served as {action.target.servedAs}</small><small>{engineLabel[action.target.request.engine]} · 127.0.0.1:{action.target.port}</small></div></div></>
+      :action.kind==='restore'?<><p>Launch the last configuration in place of the failed run. This does not change any saved presets.</p><div className="transition"><div><span className="kicker">Failed run</span><strong>{action.run.name||action.run.run_id}</strong></div><ArrowDown/><div><span className="kicker">Restore</span><strong>{action.previous.name}</strong>{action.previous.engine&&<small>{engineLabel[action.previous.engine]}</small>}<small>127.0.0.1:{action.previous.port}</small></div></div></>
       :action.kind==='stop'?<p>This stops <strong>{action.run.name||action.run.run_id}</strong> and interrupts active requests. No other service will be changed.</p>:<p>Send a <strong>{action.verb}</strong> request to the local <strong>{action.service.name}</strong> integration. No model settings will change.</p>}
       <div className="dialog-actions"><button autoFocus disabled={busy} onClick={()=>setAction(null)}>Cancel</button><button className={action.kind==='stop'||action.kind==='service'&&action.verb==='stop'?'destructive':'primary'} disabled={busy} onClick={confirm}>Confirm {action.kind==='service'?action.verb:action.kind}<ArrowRight/></button></div></div></Modal>}</div>;
 }

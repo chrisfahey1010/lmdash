@@ -20,6 +20,8 @@ class Settings:
     data: Path
     state: Path
     port: int
+    strata_binary: Path
+    maya_root: Path
 
     @classmethod
     def load(cls):
@@ -28,6 +30,9 @@ class Settings:
         default_binary = Path.home() / "llama.cpp/build/bin/llama-server"
         if not default_binary.is_file():
             default_binary = Path(shutil.which("llama-server") or default_binary)
+        default_strata = Path.home() / ".local/bin/strata"
+        if not default_strata.is_file():
+            default_strata = Path(shutil.which("strata") or default_strata)
         port = cfg.get("port", 7878)
         if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError(
@@ -39,6 +44,8 @@ class Settings:
             xdg("XDG_DATA_HOME", ".local/share"),
             xdg("XDG_STATE_HOME", ".local/state"),
             port,
+            Path(cfg.get("strata_binary", default_strata)).expanduser().absolute(),
+            Path(cfg.get("maya_root", "~/Applications/maya-inkling-mini")).expanduser().resolve(),
         )
 
 
