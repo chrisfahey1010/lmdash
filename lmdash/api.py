@@ -2,7 +2,7 @@
 
 import shlex
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .adapters import LLAMA_CPP
+from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
 from .strata import STRATA
 from .telemetry import ram_info
@@ -23,6 +23,7 @@ class Input(BaseModel):
 class ModelInput(Input):
     model_id: str = Field(min_length=1, max_length=128)
     options: dict[str, Any]
+    engine: Literal['llama.cpp', 'strata', 'maya'] | None = None
 
 
 class LaunchConfiguration(ModelInput):
@@ -131,8 +132,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             raise ValueError("Native engine profiles cannot be refreshed as GGUF library entries.")
         return adapter, item
 
-    def command(model_id, options):
+    def command(model_id, options, engine=None):
         adapter, item = source(model_id)
+        if engine is not None and engine != adapter.id:
+            raise ValueError('The selected launch target does not belong to the requested inference engine.')
         spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
@@ -143,6 +146,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         models, engines = backend.engines.library()
         return {
             "models": models,
+            "model_entries": model_entries(models, engines),
             "root": str(backend.root),
             "engine": engines[LLAMA_CPP],
             "engines": engines,
@@ -160,6 +164,18 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
     def refresh_model(model_id: str):
         _, item = gguf_source(model_id)
         return {"model": backend.library.add(item["path"])}
+
+    @app.post("/api/library/{entry_id}/strata-check")
+    def check_strata(entry_id: str):
+        models, engines = backend.engines.library()
+        entry = next((row for row in model_entries(models, engines) if row['id'] == entry_id), None)
+        if entry is None:
+            raise HTTPException(404, 'The selected model is no longer in the library.')
+        if not engines.get(STRATA, {}).get('available'):
+            raise ValueError('The Strata CLI is unavailable. Check the installation and refresh the library.')
+        if not (path := entry.get('gguf_path')):
+            raise ValueError('The selected model has no single local GGUF for this Strata check.')
+        return backend.engines.engines[STRATA].check_gguf(path)
 
     @app.get("/api/presets/{model_id}")
     def presets(model_id: str):
@@ -193,7 +209,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/preview")
     def preview(data: ModelInput):
-        spec = command(data.model_id, data.options)
+        spec = command(data.model_id, data.options, data.engine)
         exact = shlex.join(spec.argv)
         if spec.cwd is not None:
             exact = f"cd {shlex.quote(str(spec.cwd))} && {exact}"
@@ -206,14 +222,14 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
     @app.post("/api/launch")
     def launch(data: Launch):
         # Preview and execution share the same argv, including generated defaults.
-        spec = command(data.model_id, data.options)
+        spec = command(data.model_id, data.options, data.engine)
         return backend.runs.launch(
             spec.argv, spec.model_name, spec.port,
             data.expected_run_id,
             engine=spec.engine,
             identity=spec.model_name,
             configuration=data.model_dump(
-                include={"model_id", "options", "preset_id"}, exclude_unset=True
+                include={"model_id", "options", "preset_id", "engine"}, exclude_unset=True
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
         )
@@ -225,7 +241,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             if saved.model_id.startswith(f'{STRATA}:') and 'port' not in saved.options:
                 # Older Strata runs did not persist their inherited port in options.
                 saved.options['port'] = previous_port
-            return command(saved.model_id, saved.options)
+            return command(saved.model_id, saved.options, saved.engine)
         return backend.runs.restore(
             data.expected_run_id,
             build,

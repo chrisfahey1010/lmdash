@@ -29,6 +29,12 @@ if args == ['--version']:
     sys.exit(0)
 if args[:2] == ['profile', 'list']:
     rows = {{'profiles': [{{'id': profile, 'revision': 'native-fingerprint', 'source_config': str(source)}}]}}
+elif args[0] == 'launch':
+    assert args[1:3] == ['--model-path', str(source.parent / 'trial.gguf')]
+    assert '--plan' in args and '--access' in args and 'local' in args
+    assert '--yes' not in args and '--restart' not in args
+    print(json.dumps(dict(schema_version=1, ok=False, error={{'code':5, 'message':'this model type is not supported by the Strata engine'}})))
+    sys.exit(5)
 elif args[0] == 'doctor':
     ref = args[args.index('--profile') + 1]
     cfg = cfg if ref == profile else json.loads(Path(ref).read_text())
@@ -93,6 +99,20 @@ def client(tmp_path, strata_cli):
 def select(client):
     [model] = client.get('/api/library').json()['models']
     return model, {'model_id': model['id'], 'options': {'revision': model['revision']}}
+
+
+def test_checks_strata_compatibility_for_the_selected_exact_gguf_without_launching(client, strata_cli):
+    from test_library import gguf
+
+    path = gguf(strata_cli[1].parent / 'trial.gguf')
+    added = client.post('/api/library/add', json={'path': str(path)})
+    assert added.is_success
+    entries = client.get('/api/library').json()['model_entries']
+    [entry] = [entry for entry in entries if entry.get('gguf_path') == str(path)]
+    result = client.post(f"/api/library/{entry['id']}/strata-check", json={})
+    assert result.is_success, result.text
+    assert result.json()['status'] == 'unsupported'
+    assert not hasattr(client.app.state.fixture_backend, 'runs')
 
 
 def test_native_profile_can_be_previewed_without_llama_or_catalog_writes(client, strata_cli):

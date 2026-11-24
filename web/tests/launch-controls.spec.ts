@@ -78,6 +78,6 @@ test('only offers Switch model for a changed launch draft, including preset iden
   await action.click();await page.getByRole('button',{name:'Confirm switch'}).click();
   await expect(page.getByText('Loading',{exact:true})).toBeVisible();
   await expect(action).toBeDisabled();
-  expect(f.posts.find(p=>p.url==='/launch')?.data).toEqual({model_id:'nine',preset_id:'same-values',options:{...opts,context:32768},expected_run_id:active.run_id});
+  expect(f.posts.find(p=>p.url==='/launch')?.data).toEqual({engine:'llama.cpp',model_id:'nine',preset_id:'same-values',options:{...opts,context:32768},expected_run_id:active.run_id});
   await page.reload();await expect(preset).toHaveValue('same-values');await expect(action).toBeDisabled();
 });

@@ -87,6 +87,11 @@ def test_end_to_end_api_contract():
         body = {"model_id": "m1", "options": {"port": 8080}}
         r = c.post("/api/preview", json=body)
         assert r.is_success
+        assert c.post("/api/preview", json={**body, "engine": "llama.cpp"}).json() == r.json()
+        mismatched = c.post("/api/launch", json={**body, "engine": "maya"})
+        assert mismatched.status_code == 422
+        assert "does not belong" in mismatched.json()["detail"]
+        assert not launches
         assert shlex.split(r.json()["command"]) == r.json()["argv"]
         assert c.post(
             "/api/presets/m1", json={"name": "Coding", "options": body["options"]}

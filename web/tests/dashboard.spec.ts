@@ -27,7 +27,7 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   await page.getByRole('button',{name:'Launch model'}).click();await expect(page.getByText('Loading',{exact:true})).toBeVisible();
   f.run.state='ready';f.lines=['Listening on loopback','Runtime initialized'];await expect(page.getByText('Runtime initialized',{exact:true})).toBeVisible();await expect(page.getByText('Ready',{exact:true})).toBeVisible();
   await page.reload();await expect(page.getByText('Daily model',{exact:true})).toBeVisible();await page.getByRole('button',{name:'Stop model'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm stop'}).click();await expect(page.getByText('Idle',{exact:true})).toBeVisible();
-  expect(f.posts.filter(p=>p.url==='/launch').map(p=>p.data)).toEqual([{model_id:'nine',options:{...opts,alias:'Daily model',context:12345},preset_id:'saved',expected_run_id:null}]);
+  expect(f.posts.filter(p=>p.url==='/launch').map(p=>p.data)).toEqual([{engine:'llama.cpp',model_id:'nine',options:{...opts,alias:'Daily model',context:12345},preset_id:'saved',expected_run_id:null}]);
   expect(f.posts.find(p=>p.url==='/stop')?.data).toEqual({expected_run_id:'fresh'});expect(f.posts.some(p=>p.url==='/library/scan')).toBeTruthy();
   expect(f.posts.every(p=>p.marker==='1'&&p.content==='application/json')).toBeTruthy();
 });

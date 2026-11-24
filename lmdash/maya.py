@@ -133,7 +133,19 @@ class Maya:
             profiles[mode] = cfg
             model['profiles'][mode] = settings
             digest.update(mode.encode() + b'\0' + hashlib.sha256(data).digest())
-        return {**model, 'available': True, 'revision': digest.hexdigest()}, profiles
+        plain_weights = self.root / _flag_value(profiles['plain']['args'], '--model')
+        if 'dspark' in profiles and (self.root / _flag_value(profiles['dspark']['args'], '--model')).resolve() != plain_weights.resolve():
+            profiles.pop('dspark')
+            model['profiles'].pop('dspark')
+        # Read only the bounded GGUF directory, never tensor data. The catalog
+        # uses the file's declared architecture, not the native profile name.
+        from .library import _info
+        try:
+            architecture = _info(plain_weights)[1].get('general.architecture')
+        except (OSError, ValueError):
+            architecture = None
+        return {**model, 'available': True, 'revision': digest.hexdigest(), 'architecture': architecture,
+                'weights': [str(plain_weights)]}, profiles
 
     def models(self):
         return [self._installation()[0]]

@@ -1,4 +1,5 @@
 export type EngineId = 'llama.cpp'|'strata'|'maya';
+export const engineIds:readonly EngineId[]=['llama.cpp','strata','maya'];
 export const engineLabel:Record<EngineId,string>={'llama.cpp':'llama.cpp',strata:'Strata',maya:'Maya'};
 export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
 export type StrataModel = { engine:'strata'; id:string; name:string; profile:string; revision:string|null; available:boolean; error?:string };
@@ -8,9 +9,14 @@ export function isLlamaModel(model:Model|undefined):model is LlamaModel{
   return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
 }
 export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
-export type Library = {models:Model[];root:string;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
+export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
+export type Library = {models:Model[];model_entries?:ModelEntry[];root:string;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
+export function catalogEntries(data:Library|null):ModelEntry[]{
+  return data?.model_entries??data?.models.map(model=>({id:model.id,name:model.name,targets:{[model.engine??'llama.cpp']:[model.id]}}))??[];
+}
+export function includesTarget(entry:ModelEntry,id:string|null|undefined){return !!id&&engineIds.some(engine=>entry.targets[engine]?.includes(id));}
 export type PreviousRun = {name:string;port:number;engine?:EngineId};
-export type LaunchConfiguration = {model_id:string;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
+export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string};
 export type Status = {run:Run;services:Service[];gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};

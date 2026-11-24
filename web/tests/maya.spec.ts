@@ -63,7 +63,7 @@ async function mayaFixture(page:Page){
 
 const libraryOf=(page:Page)=>page.getByRole('region',{name:'Model library'});
 const editorOf=(page:Page)=>page.getByRole('region',{name:'Launch configuration'});
-const inklingOf=(page:Page)=>libraryOf(page).getByRole('button',{name:/Inkling 2 Mini.*Maya/});
+const inklingOf=(page:Page)=>libraryOf(page).getByRole('button',{name:/Inkling 2 Mini/});
 
 test('discovers installed Maya without a GGUF scan and copies its native command',async({page,context})=>{
   const {f,m}=await mayaFixture(page);
@@ -77,10 +77,9 @@ test('discovers installed Maya without a GGUF scan and copies its native command
   await library.getByRole('button',{name:'Refresh library'}).click();
   await expect(inklingOf(page)).toBeVisible();
   await expect(editor.getByLabel('Context length')).toHaveValue('32768');
-  await library.getByLabel('Filter by engine').selectOption('maya');
-  await expect(library.getByRole('button',{name:new RegExp(small.name)})).toHaveCount(0);
+  await expect(library.getByLabel('Filter by engine')).toHaveCount(0);
   await inklingOf(page).click();
-  await expect(editor.getByText('Native Maya model')).toBeVisible();
+  await expect(editor.getByText('Selected model')).toBeVisible();
   await expect(editor.getByLabel('Decode profile')).toHaveValue('');
   await expect(editor.getByLabel('Context length')).toHaveAttribute('placeholder','131,072');
   await expect(editor.getByLabel('Maximum output tokens')).toHaveAttribute('placeholder','32,768');
@@ -94,7 +93,6 @@ test('discovers installed Maya without a GGUF scan and copies its native command
   await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(command);
   expect(m.previews).toEqual([{model_id:model.id,options:{revision:model.revision}}]);
   expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
-  await library.getByLabel('Filter by engine').selectOption('all');
   await library.getByRole('button',{name:new RegExp(small.name)}).click();
   await expect(editor.getByLabel('Context length')).toHaveValue('32768');
 });
@@ -214,7 +212,7 @@ test('launches the selected Maya preset and applies later saves only by confirme
   await selection.selectOption('lab');
   await editor.getByRole('button',{name:'Launch model'}).click();
   const options={revision:model.revision,context:16384};
-  const request={model_id:model.id,options,preset_id:'lab',expected_run_id:null};
+  const request={engine:'maya',model_id:model.id,options,preset_id:'lab',expected_run_id:null};
   await expect.poll(()=>m.launches).toEqual([request]);
 
   const runtime=page.getByRole('region',{name:'Active runtime'}),switchModel=editor.getByRole('button',{name:'Switch model'});
@@ -309,13 +307,10 @@ for(const width of [1920,1180,390]){
     await mayaFixture(page);
     await page.goto('/');
     if(width===390)await page.getByRole('navigation',{name:'Workspace panels'}).getByRole('button',{name:'Library'}).click();
-    const filter=libraryOf(page).getByLabel('Filter by engine');
-    await filter.selectOption('maya');
-    expect(await remainingSelectWidth(filter)).toBeGreaterThan(0);
     await inklingOf(page).click();
     const editor=editorOf(page),launch=editor.getByRole('button',{name:'Launch model'});
     await expect(launch).toBeEnabled();
-    for(const name of ['Saved preset','Decode profile','KV cache','Default reasoning effort','Vision']){
+    for(const name of ['Saved preset','Inference engine','Decode profile','KV cache','Default reasoning effort','Vision']){
       const select=editor.getByLabel(name);
       await expect(select).toBeEnabled();
       expect(await remainingSelectWidth(select),`${name} selection fits at ${width}px`).toBeGreaterThan(0);

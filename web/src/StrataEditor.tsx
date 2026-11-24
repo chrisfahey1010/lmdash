@@ -1,4 +1,4 @@
-import {useEffect,useId,useState} from 'react';
+import {useEffect,useId,useState,type ReactNode} from 'react';
 import {Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,type Engine,type Run,type StrataModel,type StrataOptions,type StrataOverrides,type StrataPreset,type StrataPreview} from './api';
 import {Alert,Modal} from './components';
@@ -64,8 +64,8 @@ function sameOverrides(a:StrataOverrides,b:StrataOverrides){
   return numberKeys.every(key=>a[key]===b[key])&&a.kv===b.kv&&a.drafting===b.drafting;
 }
 
-type Props={model:StrataModel;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void};
-export default function StrataEditor({model,engine,libraryError,run,locked,onLaunch,rememberedDraft,onDraft}:Props){
+type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
+export default function StrataEditor({model,modelName,engine,libraryError,run,locked,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [draft,setDraft]=useState<StrataDraft>(()=>{
     const initial=run?.managed&&run.engine==='strata'&&run.configuration?.model_id===model.id?run.configuration:undefined;
@@ -133,7 +133,7 @@ export default function StrataEditor({model,engine,libraryError,run,locked,onLau
   return <section className="panel editor" aria-label="Launch configuration">
     <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">Strata</span></div>
     <div className="editor-scroll">
-      <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Native Strata profile</span><h3>{model.name}</h3></div>{model.name!==model.profile&&<code className="model-path" title={model.profile}>{model.profile}</code>}</div>
+      <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3></div></div>
       <div className="form-group">
         <div className="group-heading"><h3>Launch preset</h3>{presets&&dirty&&<span className="modified">Modified</span>}</div>
         {presetError?<><Alert>{presetError}</Alert><button onClick={()=>{setPresetError('');setRetry(v=>v+1);}}>Retry presets</button></>:!presets?<p className="muted">Loading presets…</p>:<>
@@ -148,6 +148,7 @@ export default function StrataEditor({model,engine,libraryError,run,locked,onLau
           {!saveAs&&saveError&&<Alert>{saveError}</Alert>}
         </>}
       </div>
+      {engineChoice}
       <div className="form-group">
         <div className="group-heading"><h3>Launch overrides</h3></div>
         <p id={helpId} className="field-help">Leave blank to inherit the native profile, or select Native. A blank port uses the shared default of 8080.</p>

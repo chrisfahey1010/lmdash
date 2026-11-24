@@ -1,7 +1,7 @@
-.editor[hidden]{display:none}
-.library-engine-row{display:flex;align-items:center;flex-wrap:wrap;gap:.45rem;margin-top:.45rem}
-.library-engine-row select{flex:1 1 6rem;font-size:.76rem;min-height:2.34rem;padding:.32rem 1.35rem .32rem .52rem}
-.library-engine-row button{padding-inline:.55rem}
+.library-refresh{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.45rem}
+.engine-choice select{width:100%;min-width:0}
+.engine-choice [id]:empty{display:none}
+.engine-setup button{justify-self:start;max-width:100%}
 .library-foot .strata-onboarding{font-size:.73rem;color:var(--muted);overflow-wrap:anywhere}
 .no-model .open-library{align-self:center;margin-top:.45rem}
 @media(min-width:1180px){.no-model .open-library{display:none}}

@@ -75,14 +75,13 @@ test('refreshes native Strata profiles without scanning GGUFs and previews inher
   const library=page.getByRole('region',{name:'Model library'});
   s.profiles.push(profile);
   await library.getByRole('button',{name:'Refresh library'}).click();
-  await expect(library.getByRole('button',{name:/Flash Next.*Strata/})).toBeVisible();
+  await expect(library.getByRole('button',{name:/Flash Next/})).toBeVisible();
   await expect(length).toHaveValue('32768');
   await expect(page.getByRole('button',{name:'Save',exact:true})).toBeEnabled();
-  await library.getByLabel('Filter by engine').selectOption('strata');
-  await expect(library.getByRole('button',{name:new RegExp(small.name)})).toHaveCount(0);
-  await library.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await expect(library.getByLabel('Filter by engine')).toHaveCount(0);
+  await library.getByRole('button',{name:/Flash Next/}).click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
-  await expect(editor.getByText('Native Strata profile',{exact:true})).toBeVisible();
+  await expect(editor.getByText('Selected model',{exact:true})).toBeVisible();
   const contextLength=editor.getByLabel('Context length');
   await expect(contextLength).toHaveValue('');
   await expect(contextLength).toHaveAttribute('placeholder','131,072');
@@ -103,17 +102,41 @@ test('refreshes native Strata profiles without scanning GGUFs and previews inher
   expect(s.strataPreviews).toEqual([{model_id:profile.id,options:{revision:profile.revision}}]);
   expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
   expect(requested).not.toContain('/api/library/scan');
-  await library.getByLabel('Filter by engine').selectOption('all');
   await library.getByRole('button',{name:new RegExp(small.name)}).click();
   await expect(length).toHaveValue('32768');
   await expect(page.getByRole('button',{name:'Save',exact:true})).toBeEnabled();
+});
+
+test('keeps the same model selected when changing between its prepared Strata profiles',async({page})=>{
+  const {s,f}=await strataFixture(page);
+  const alternate={...profile,id:'strata:dedicated-prefill',profile:'dedicated-prefill',revision:'rev-alt'};
+  s.profiles.push(profile,alternate);
+  await page.route('**/api/library',route=>route.fulfill({json:{models:[...f.models,...s.profiles],root:'/fixtures/models',engine:f.engine,
+    engines:{'llama.cpp':f.engine,strata:{available:true,version:'fixture-0.2.18'}},model_entries:[{id:'flash-next',name:'Flash Next IQ2_XS',targets:{strata:[profile.id,alternate.id]}}]}}));
+  await page.goto('/');
+  const row=page.getByRole('region',{name:'Model library'}).getByRole('button',{name:/Flash Next IQ2_XS/});
+  await expect(row).toHaveCount(1);
+  await row.click();
+  const editor=page.getByRole('region',{name:'Launch configuration'});
+  const profiles=editor.getByLabel('Strata profile'),context=editor.getByLabel('Context length');
+  await expect(editor.getByLabel('Inference engine')).toHaveValue('strata');
+  await expect(profiles).toHaveValue(profile.id);
+  await context.fill('99999');
+  await profiles.selectOption(alternate.id);
+  await expect(row).toHaveAttribute('aria-pressed','true');
+  await expect(editor.getByRole('heading',{name:'Flash Next IQ2_XS',exact:true})).toBeVisible();
+  await expect(context).toHaveValue('');
+  await expect.poll(()=>s.strataPreviews.at(-1)).toEqual({model_id:alternate.id,options:{revision:alternate.revision}});
+  await profiles.selectOption(profile.id);
+  await expect(context).toHaveValue('99999');
+  expect(s.strataLaunches).toEqual([]);
 });
 
 test('validates editable Strata overrides before showing or launching the exact command',async({page})=>{
   const {s}=await strataFixture(page,true);
   s.profiles.push(profile);
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
   const launch=editor.getByRole('button',{name:'Launch model'});
   await expect(launch).toBeEnabled();
@@ -144,14 +167,14 @@ test('validates editable Strata overrides before showing or launching the exact 
   const expectedFlags=['--context 65536','--conversation-cache-mib 512','--drafting off','--kv int8','--parallel 2','--vram-reserve-mib 0'];
   await expect(editor.locator('pre')).toHaveText([preview.command.replace('--port 8080','--port 8091'),...expectedFlags].join(' '));
   await launch.click();
-  await expect.poll(()=>s.strataLaunches).toEqual([{model_id:profile.id,options,preset_id:null,expected_run_id:null}]);
+  await expect.poll(()=>s.strataLaunches).toEqual([{engine:'strata',model_id:profile.id,options,preset_id:null,expected_run_id:null}]);
 });
 
 test('saves Strata overrides without pinning the preset revision and launches with the selected preset ID',async({page})=>{
   const {s,presets,presetRequests}=await strataFixture(page);
   s.profiles.push(profile);
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
   const selection=editor.getByLabel('Saved preset');
   await expect(selection.locator('option:checked')).toHaveText('Native profile');
@@ -182,7 +205,7 @@ test('saves Strata overrides without pinning the preset revision and launches wi
   expect(presetRequests.at(-1)?.method).toBe('GET');
 
   await editor.getByRole('button',{name:'Launch model'}).click();
-  const request={model_id:profile.id,options:{revision:profile.revision,context:32768,port:8091},preset_id:'created-0',expected_run_id:null};
+  const request={engine:'strata',model_id:profile.id,options:{revision:profile.revision,context:32768,port:8091},preset_id:'created-0',expected_run_id:null};
   await expect.poll(()=>s.strataLaunches).toEqual([request]);
   const switchModel=editor.getByRole('button',{name:'Switch model'});
   await expect(switchModel).toBeDisabled();
@@ -209,7 +232,7 @@ test('revalidates a dirty Strata draft against the refreshed native revision wit
   presets.push({id:'lab',name:'Lab overrides',options:{port:8091}});
   await page.goto('/');
   const library=page.getByRole('region',{name:'Model library'});
-  const model=library.getByRole('button',{name:/Flash Next.*Strata/});
+  const model=library.getByRole('button',{name:/Flash Next/});
   await model.click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
   const selection=editor.getByLabel('Saved preset');
@@ -235,7 +258,7 @@ test('revalidates a dirty Strata draft against the refreshed native revision wit
   await expect(selection).toHaveValue('lab');
   await expect(editor.getByText('Modified',{exact:true})).toBeVisible();
   await editor.getByRole('button',{name:'Launch model'}).click();
-  await expect.poll(()=>s.strataLaunches).toEqual([{model_id:profile.id,options,preset_id:'lab',expected_run_id:null}]);
+  await expect.poll(()=>s.strataLaunches).toEqual([{engine:'strata',model_id:profile.id,options,preset_id:'lab',expected_run_id:null}]);
   expect(presets[0].options).toEqual({port:8091});
 });
 
@@ -243,7 +266,7 @@ test('switches to a Strata profile after confirming the preview target and stops
   const {f,s}=await strataFixture(page);
   s.profiles.push(profile);f.run={...active,engine:'llama.cpp'};
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   const action=page.getByRole('button',{name:'Switch model'});
   await action.click();
   const dialog=page.getByRole('dialog',{name:'Switch running model?'});
@@ -262,7 +285,7 @@ test('switches to a Strata profile after confirming the preview target and stops
   await expect(runtime.getByRole('heading',{name:preview.model_name})).toBeVisible();
   await expect(runtime.getByText('Strata',{exact:true})).toBeVisible();
   await expect(action).toBeDisabled();
-  expect(s.strataLaunches).toEqual([{model_id:profile.id,options:{revision:profile.revision},preset_id:null,expected_run_id:'llama-replacement'}]);
+  expect(s.strataLaunches).toEqual([{engine:'strata',model_id:profile.id,options:{revision:profile.revision},preset_id:null,expected_run_id:'llama-replacement'}]);
   await runtime.getByRole('button',{name:'Stop model'}).click();
   await page.getByRole('dialog',{name:'Stop managed model?'}).getByRole('button',{name:'Confirm stop'}).click();
   await expect(runtime.getByText('Idle',{exact:true})).toBeVisible();
@@ -279,7 +302,7 @@ test('offers Strata onboarding from an empty mobile workspace',async({page})=>{
   s.profiles.push(profile);
   const library=page.getByRole('region',{name:'Model library'});
   await library.getByRole('button',{name:'Refresh library'}).click();
-  await library.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await library.getByRole('button',{name:/Flash Next/}).click();
   await expect(page.getByRole('button',{name:'Launch model'})).toBeEnabled();
 });
 
@@ -288,9 +311,9 @@ test('retains the default GGUF workspace when Strata profiles sort first',async(
   f.models.splice(1);s.profiles.push(profile);
   await page.goto('/');
   await expect(page.getByRole('heading',{name:f.models[0].name})).toBeVisible();
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   await page.reload();
-  await expect(page.getByText('Native Strata profile',{exact:true})).toBeVisible();
+  await expect(page.getByText('Selected model',{exact:true})).toBeVisible();
 });
 
 test('can switch a legacy Strata run from port 8090 to the shared default',async({page})=>{
@@ -299,7 +322,7 @@ test('can switch a legacy Strata run from port 8090 to the shared default',async
   f.run={state:'ready',engine:'strata',name:profile.name,run_id:'legacy-strata',managed:true,port:8090,
     detail:'Model ready.',configuration:{model_id:profile.id,options:{revision:profile.revision!}}};
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
   await expect(editor.locator('pre')).toContainText('--port 8080');
   await expect(editor.getByRole('button',{name:'Switch model'})).toBeEnabled({timeout:1500});
@@ -316,7 +339,7 @@ test('observes external Strata without stop controls and rejects only its occupi
   await expect(runtime.getByText('Observe only',{exact:true})).toBeVisible();
   await expect(runtime.getByRole('button',{name:/stop/i})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Launch model'})).toBeEnabled(); // llama.cpp on 8222
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   await expect(page.getByText('This endpoint is observe-only. Choose an unused port in Launch overrides.')).toBeVisible();
   await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
   expect(s.strataLaunches).toHaveLength(0);
@@ -324,7 +347,7 @@ test('observes external Strata without stop controls and rejects only its occupi
   await page.getByRole('region',{name:'Launch configuration'}).getByLabel('Port',{exact:true}).fill('8091');
   await page.getByRole('button',{name:'Launch model'}).click();
   await expect(runtime.getByText('127.0.0.1:8091',{exact:true})).toBeVisible();
-  expect(s.strataLaunches).toEqual([{model_id:profile.id,options:{revision:profile.revision,port:8091},preset_id:null,expected_run_id:null}]);
+  expect(s.strataLaunches).toEqual([{engine:'strata',model_id:profile.id,options:{revision:profile.revision,port:8091},preset_id:null,expected_run_id:null}]);
   expect(f.posts.filter(p=>p.url==='/stop')).toHaveLength(0);
 });
 
@@ -333,7 +356,7 @@ test('drops a Strata command and blocks launch when a refreshed profile becomes 
   s.profiles.push(profile);
   s.preview.settings={context:null,kv:null,parallel:null,drafting:null,vram_reserve_mib:null,conversation_cache_mib:null};
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   const editor=page.getByRole('region',{name:'Launch configuration'});
   await expect(editor.getByLabel('Context length')).toHaveAttribute('placeholder','Not reported');
   await expect(editor.getByLabel('KV cache').locator('option:checked')).toHaveText('Native · not reported');
@@ -351,7 +374,7 @@ test('does not switch when the confirmed Strata preview target changes',async({p
   const {f,s}=await strataFixture(page);
   s.profiles.push(profile);f.run={...active,engine:'llama.cpp'};
   await page.goto('/');
-  await page.getByRole('button',{name:/Flash Next.*Strata/}).click();
+  await page.getByRole('button',{name:/Flash Next/}).click();
   await page.getByRole('button',{name:'Switch model'}).click();
   const confirm=page.getByRole('button',{name:'Confirm switch'});
   await expect(confirm).toBeVisible();
@@ -375,7 +398,7 @@ test('switches from managed Strata to llama.cpp and offers the previous Strata c
   await dialog.getByRole('button',{name:'Confirm switch'}).click();
   const runtime=page.getByRole('region',{name:'Active runtime'});
   await expect(runtime.getByText('Loading',{exact:true})).toBeVisible();
-  expect(f.posts.find(p=>p.url==='/launch')?.data).toEqual({model_id:small.id,options:opts,preset_id:'base',expected_run_id:'strata-owned'});
+  expect(f.posts.find(p=>p.url==='/launch')?.data).toEqual({engine:'llama.cpp',model_id:small.id,options:opts,preset_id:'base',expected_run_id:'strata-owned'});
   f.run={...f.run,state:'failed',previous:{name:preview.model_name,port:preview.port,engine:'strata'}};
   await page.getByRole('button',{name:'Restore previous configuration'}).click();
   await expect(dialog.getByText('Strata',{exact:true})).toBeVisible();
@@ -397,18 +420,15 @@ for(const [width,height] of [[1920,1080],[1180,900],[390,780]]){
     await page.goto('/');
     if(width<1180)await page.getByRole('navigation',{name:'Workspace panels'}).getByRole('button',{name:'Library'}).click();
     const library=page.getByRole('region',{name:'Model library'});
-    const filter=library.getByLabel('Filter by engine');
     const refresh=library.getByRole('button',{name:'Refresh library'});
     await expect(refresh).toBeEnabled();
-    expect(await remainingSelectWidth(filter)).toBeGreaterThan(0);
-    await filter.selectOption('strata');
     await library.getByRole('button',{name:/Long Strata profile/}).click();
     const editor=page.getByRole('region',{name:'Launch configuration'});
     const launch=editor.getByRole('button',{name:'Launch model'});
     const copy=editor.getByRole('button',{name:'Copy command'});
     await expect(copy).toBeEnabled();
     await expect(launch).toBeEnabled();
-    for(const name of ['Saved preset','KV cache','Drafting']){
+    for(const name of ['Saved preset','Inference engine','KV cache','Drafting']){
       const select=editor.getByLabel(name);
       await expect(select).toBeEnabled();
       expect(await remainingSelectWidth(select),`${name} selection fits at ${width}px`).toBeGreaterThan(0);

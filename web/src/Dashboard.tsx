@@ -1,10 +1,11 @@
 import {useEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,choose,engineLabel,errorText,isLlamaModel,remember,remembered,type Library as Catalog,type PreviousRun,type Run,type Service,type Status} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
-import Editor,{NoModel} from './Editor';
+import Editor,{NoModel,type LlamaDraft} from './Editor';
+import EngineSelector,{SetupLaunch} from './EngineSelector';
 import StrataEditor,{type StrataDraft} from './StrataEditor';
 import MayaEditor,{type MayaDraft} from './MayaEditor';
 import Monitor,{serviceActions} from './Monitor';
@@ -15,18 +16,17 @@ import './engines.css';
 type Action={kind:'switch';run:Run;target:LaunchTarget}|{kind:'stop';run:Run}|{kind:'service';service:Service;verb:string}|{kind:'restore';run:Run;previous:PreviousRun};
 const RUN_CHANGED='The active run changed. Review the runtime before trying again.';
 const LAUNCH_NOTICE='Launch request submitted.';
+type EngineChoice={engine:EngineId;targets?:Partial<Record<EngineId,string>>};
 const tabs=[{id:'library',name:'Library',Icon:Folder},{id:'configure',name:'Configure',Icon:SlidersHorizontal},{id:'monitor',name:'Monitor',Icon:Activity}];
 function sameRun(before:Run,now:Run){return before.run_id===now.run_id&&before.managed===now.managed;}
 function recoverable(run:Run|null){return run?.managed&&run.run_id&&run.state==='failed'?run.previous:undefined;}
 export default function Dashboard(){
   const lib=useFeed<Catalog>('/library'),status=useFeed<Status>('/status',2500);
-  const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState('configure');const selected=choose(lib.data?.models??[],last),model=lib.data?.models.find(m=>m.id===selected);
-  const [parkedLlama,setParkedLlama]=useState<string|null>(null);
+  const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState('configure');
+  const [choices,setChoices]=useState<Record<string,EngineChoice>>({});
+  const llamaDrafts=useRef(new Map<string,LlamaDraft>());
   const strataDrafts=useRef(new Map<string,StrataDraft>());
   const mayaDrafts=useRef(new Map<string,MayaDraft>());
-  const llama=isLlamaModel(model)?model:lib.data?.models.find(m=>m.id===parkedLlama&&isLlamaModel(m));
-  const engineId=model?.engine??'llama.cpp';
-  const engine=lib.data?.engines?.[engineId]??(engineId==='llama.cpp'?lib.data?.engine:undefined);
   const [action,setAction]=useState<Action|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[notice,setNotice]=useState('');const guard=useRef(false);
   useEffect(()=>{
     if(notice!==LAUNCH_NOTICE)return;
@@ -34,8 +34,34 @@ export default function Dashboard(){
     return()=>clearTimeout(timer);
   },[notice]);
   const run=status.data?.run??null;
+  const sources=lib.data?.models??[],entries=catalogEntries(lib.data);
+  const defaultSource=choose(sources,null);
+  const entry=entries.find(e=>e.id===last||includesTarget(e,last))??entries.find(e=>includesTarget(e,defaultSource));
+  const preference=entry?choices[entry.id]:undefined;
+  const runtimeSource=run?.managed?run.configuration?.model_id:undefined;
+  const selectedSource=sources.find(m=>m.id===last&&entry&&includesTarget(entry,last))
+    ??sources.find(m=>m.id===runtimeSource&&entry&&includesTarget(entry,runtimeSource));
+  const selectedEngine=selectedSource?.engine??'llama.cpp';
+  const lookup=(id:EngineId)=>lib.data?.engines?.[id]??(id==='llama.cpp'?lib.data?.engine:undefined);
+  const availableTarget=(id:EngineId)=>!!entry?.targets[id]?.some(target=>sources.some(source=>source.id===target&&source.available));
+  const engineId=preference?.engine
+    ??(selectedSource&&!entry?.incompatible?.[selectedEngine]?selectedEngine:undefined)
+    ??engineIds.find(id=>!entry?.incompatible?.[id]&&lookup(id)?.available&&availableTarget(id))
+    ??engineIds.find(id=>!entry?.incompatible?.[id]&&entry?.targets[id]?.length)??'llama.cpp';
+  const engine=lookup(engineId);
+  const targets=entry?.targets[engineId]??[];
+  const target=preference?.targets?.[engineId]
+    ??(selectedSource&&targets.includes(selectedSource.id)?selectedSource.id:undefined)
+    ??targets.find(id=>sources.some(m=>m.id===id&&m.available))??targets[0];
+  const model=entry?.incompatible?.[engineId]?undefined:sources.find(m=>m.id===target);
+  const profiles=sources.filter((m):m is StrataModel=>m.engine==='strata'&&!!entry?.targets.strata?.includes(m.id));
   async function act(fn:()=>Promise<void>){if(guard.current)return;guard.current=true;setBusy(true);setMessage('');setNotice('');try{await fn();}catch(e){setMessage(errorText(e));setAction(null);try{await status.refresh();}catch{/* error in status strip */}}finally{guard.current=false;setBusy(false);}}
-  const chooseModel=(id:string)=>{if(guard.current||action)return;if(isLlamaModel(model))setParkedLlama(model.id);setLast(id);remember(id);setTab('configure');setMessage('');setNotice('');};
+  const chooseModel=(id:string)=>{if(guard.current||action)return;setLast(id);remember(id);setTab('configure');setMessage('');setNotice('');};
+  const chooseEngine=(id:EngineId,profile?:string)=>{
+    if(!entry||guard.current||action||entry.incompatible?.[id])return;
+    setChoices(current=>({...current,[entry.id]:{engine:id,targets:{...current[entry.id]?.targets,...(profile?{[id]:profile}:{})}}}));
+    setMessage('');setNotice('');
+  };
   async function checkedRun(old:Run,target:LaunchTarget){
     const current=(await status.refresh()).run;
     if(!sameRun(old,current))throw new Error(RUN_CHANGED);
@@ -45,8 +71,8 @@ export default function Dashboard(){
   }
   async function launch(target:LaunchTarget,old:Run){
     const current=await checkedRun(old,target);
-    const {model_id,options,preset_id}=target.request;
-    await api('/launch',{model_id,options,preset_id,expected_run_id:current.managed?current.run_id:null});
+    const {model_id,engine,options,preset_id}=target.request;
+    await api('/launch',{model_id,engine,options,preset_id,expected_run_id:current.managed?current.run_id:null});
     setAction(null);await status.refresh();setNotice(LAUNCH_NOTICE);
   }
   function beginLaunch(request:LaunchRequest){
@@ -59,6 +85,7 @@ export default function Dashboard(){
     });
   }
   const connected=!!status.data&&!status.error;const locked=busy||!!action;
+  const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
   const previous=connected?recoverable(run):undefined;
   function confirm(){
     if(!action)return;
@@ -91,11 +118,12 @@ export default function Dashboard(){
     {(message||notice||status.error||previous)&&<div className="notifications">{status.error&&<Alert>Runtime status: {status.error}</Alert>}{message&&<Alert>{message}<button className="inline-close" aria-label="Dismiss error" onClick={()=>setMessage('')}><X/></button></Alert>}{notice&&<div role="status" className="notice"><Check/>{notice}<button className="inline-close" aria-label="Dismiss notification" onClick={()=>setNotice('')}><X/></button></div>}{run&&previous&&<div className="notice recovery"><span>Previous configuration: <strong>{previous.name}</strong></span><button disabled={locked} onClick={()=>setAction({kind:'restore',run,previous})}><RotateCcw/> Restore previous configuration</button></div>}</div>}
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon/>{name}</button>)}</nav>
     <div className="workspace" id="workspace" tabIndex={-1} data-panel={tab}>
-      <Library data={lib.data} error={lib.error} refresh={lib.refresh} selected={selected} onSelect={chooseModel} locked={locked}/>
-      {isLlamaModel(llama)&&lib.data&&(status.data||status.error)&&<Editor key={llama.id} model={llama} engine={lib.data.engines?.['llama.cpp']??lib.data.engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(llama.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} hidden={!isLlamaModel(model)}/>}
-      {model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
-      {model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
-      {(!model||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!model} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
+      <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} locked={locked}/>
+      {entry&&isLlamaModel(model)&&engine&&(status.data||status.error)&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
+      {entry&&!model&&(status.data||status.error)&&<SetupLaunch key={`${entry.id}:${engineId}`} entry={entry} engine={engineId} status={engine} choice={engineChoice} run={run} locked={locked} refresh={lib.refresh}/>}
+      {(!entry||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!entry} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
       <Monitor services={status.data?.services} run={run} stale={!connected} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})}/>
     </div></main>
     <footer className="app-foot"><span><Terminal/> {engineLabel[engineId]} <em>/</em> {engine?.available?engine.version||'Version unreported':'Engine unavailable'}</span><span><MonitorDot/> Local workspace</span></footer>

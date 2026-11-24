@@ -129,7 +129,7 @@ class Strata:
 
     def _model(self, row):
         profile = row['id']
-        model = dict(id=f'{self.id}:{profile}', engine=self.id, name=profile, profile=profile,
+        model: dict[str, Any] = dict(id=f'{self.id}:{profile}', engine=self.id, name=profile, profile=profile,
                      revision=None, available=False)
         try:
             path = Path(row['source_config'])
@@ -146,10 +146,34 @@ class Strata:
             isinstance(cfg.get('env'), dict) and cfg['env'].get('STRATA_API_KEY')
         ):
             return {**model, 'name': name, 'error': 'LMDash currently requires a Strata profile without API key authentication.'}
+        args = [arg for key in ('args', 'args_written', 'user_args')
+                if isinstance(cfg.get(key), list) for arg in cfg[key]]
+        if primary := _flag(args, '--native'):
+            model['weights'] = [primary]
+            if ple := _flag(args, '--ple-gguf'):
+                model['companions'] = [ple]
         return {**model, 'name': name, 'revision': revision, 'available': True}
 
     def models(self):
         return [self._model(row) for row in self._profiles()]
+
+    def check_gguf(self, path):
+        """Ask the installed CLI to classify a local file, without setup or serving."""
+        result = self._cli('launch', '--model-path', path, '--access', 'local',
+                           '--vision', 'off', '--drafting', 'off', '--tune', 'skip',
+                           '--plan', '--output', 'json')
+        try:
+            report = json.loads(result.stdout) if len(result.stdout) <= _MAX_CONFIG else None
+        except (ValueError, RecursionError):
+            report = None
+        if isinstance(report, dict) and report.get('schema_version') == 1:
+            if result.returncode == 0 and report.get('ok') is True:
+                return {'status': 'plan_accepted', 'detail': 'Strata accepted the plan. Prepare a matching serving profile before launching from LMDash. This check did not load the model.'}
+            error = report.get('error')
+            if (report.get('ok') is False and isinstance(error, dict) and error.get('code') == 5
+                    and 'model type is not supported by the Strata engine' in str(error.get('message', ''))):
+                return {'status': 'unsupported', 'detail': 'The installed Strata engine reports that this model type is not supported.'}
+        return {'status': 'unverified', 'detail': 'Strata did not confirm compatibility for this file. Check it in the Strata setup tool; no model was started.'}
 
     def _plan(self, base, port, model_name):
         plan = self._json(*base, '--plan', failure='Strata rejected these settings. Check the native profile and launch overrides.').get('plan')
