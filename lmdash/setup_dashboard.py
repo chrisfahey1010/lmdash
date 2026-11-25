@@ -15,7 +15,7 @@ from typing import Protocol, TypedDict
 from . import endpoints
 from .adapters import LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
-from .engine import file_signature, files_current
+from .engine import file_signature, files_current, pinned_cpu_starter_argv
 from .library import Library
 from .settings import ProfilePaths, Settings, profile_directory, read_config_file
 from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, apply, engine_candidates, plan,
@@ -138,6 +138,10 @@ class SetupDashboard:
             return None
 
     def test_connection(self, port: int) -> Observation:
+        with self._transaction:
+            return self._test_connection(port)
+
+    def _test_connection(self, port: int) -> Observation:
         endpoint = LoopbackEndpoint(port)
         settings, registered = self._profile()
         if self._reserved(port, settings):
@@ -148,15 +152,18 @@ class SetupDashboard:
         kind = (classify(endpoint, registered_binary=registered) if classify is not None
                 else ListenerKind.UNIDENTIFIED)
         result = probe_models(endpoint, listener=kind)
-        return {'port': port, 'state': result.state.value, 'reason': result.reason.value,
-                'model_ids': list(result.model_ids), 'verified': result.connection_verified}
+        observed: Observation = {'port': port, 'state': result.state.value, 'reason': result.reason.value,
+                                 'model_ids': list(result.model_ids), 'verified': result.connection_verified}
+        if settings.observe_llm_port == port:
+            self._saved_observation = observed
+        return observed
 
     def _apply(self, proposed: Result) -> Result:
         return apply(proposed.plan_id, paths=self.paths) if proposed.plan_id is not None else proposed
 
     def connect(self, port: int) -> Observation:
         with self._transaction:
-            observed = self.test_connection(port)
+            observed = self._test_connection(port)
             # An empty, valid OpenAI model list is connected but not verified.
             if observed['state'] != ProbeState.REACHABLE:
                 return observed
@@ -213,19 +220,19 @@ class SetupDashboard:
         identity = _engine_identity(binary)
         if identity is None or not _matches_asset(binary, _STARTER_ENGINE):
             return
+        port = self.llama.default_port
+        if self._reserved(port, settings):
+            return
         for model in self.library.models():
             path = Path(model['path'])
             if (not model['available'] or path.name != _STARTER_FILE or not str(path).isprintable()
                     or model['shards'] != [str(path)] or not _matches_asset(path, _STARTER_MODEL)):
                 continue
-            options = {'alias': path.stem, 'context': 2048, 'gpu_layers': '0'}
             try:
-                spec = self.llama.spec(model, options)
+                argv = pinned_cpu_starter_argv(binary, model, port=port)
             except (OSError, ValueError, RuntimeError):
                 continue
-            if self._reserved(spec.port, settings):
-                return
-            self._manual = _ManualPreview(identity, model['file_signatures'], spec.port, shlex.join(spec.argv))
+            self._manual = _ManualPreview(identity, model['file_signatures'], port, shlex.join(argv))
             return
 
     def _manual_command(self, settings: Settings) -> str | None:

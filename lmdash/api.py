@@ -319,8 +319,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             result["supervisor"] = supervisor.describe()
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
-        if setup is not None and (observation := setup.observation()) is not None:
-            result['observation'] = observation
+        if setup is not None:
+            result['observation'] = setup.observation()
         return result
 
     @app.post("/api/services/{service_id}/{action}")

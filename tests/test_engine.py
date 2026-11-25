@@ -16,11 +16,11 @@ CORE_FLAGS = ['-m', '--alias', '--host', '--port', '-c', '-ngl']
 STARTER_FLAGS = ['-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui']
 
 
-def fake_build(path, flags=FLAGS, types="none,draft-mtp"):
+def fake_build(path, flags=FLAGS, types="none,draft-mtp", *, version='version: test (build 1)'):
     help_text = "\n".join(flag + (" " + types if flag == "--spec-type" else " N")
                           for flag in flags)
     path.write_text("#!/usr/bin/env python3\nimport sys\n"
-                    "if sys.argv[1:] == ['--version']: print('version: test (build 1)', file=sys.stderr)\n"
+                    f"if sys.argv[1:] == ['--version']: print({version!r}, file=sys.stderr)\n"
                     f"elif sys.argv[1:] == ['--help']: print({help_text!r})\n"
                     "else: sys.exit(1)\n")
     path.chmod(0o700)

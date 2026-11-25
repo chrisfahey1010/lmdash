@@ -147,7 +147,7 @@ def test_selected_api_is_observed_and_never_takes_ownership(profile):
             assert settings.config_path.read_text() == original_config
             assert list(settings.state.iterdir()) == [owner]
             assert client.get('/api/setup/status').json()['observation'] is None
-            assert 'observation' not in client.get('/api/status').json()
+            assert client.get('/api/status').json()['observation'] is None
 
             saved = client.post('/api/setup/connect', json={'port': port})
             assert saved.is_success, saved.text
@@ -281,6 +281,34 @@ def test_restore_llama_with_inherited_port_uses_the_previous_launch_port(profile
         assert argv[argv.index('--port') + 1] == str(old_default)
 
 
+def test_runtime_reflects_later_explicit_checks_of_the_saved_port_without_config_writes(profile):
+    settings = Settings.load()
+    kind = ListenerKind.RUNNING_SERVER
+    with model_api({'data': [{'id': 'fixture-model'}]}) as (port, requests):
+        backend = backend_for(settings, default_port=port)
+        def classifier(*args, **kwargs):
+            return kind
+
+        with client_for(backend, settings, classify=classifier) as client:
+            selected = client.post('/api/setup/connect', json={'port': port}).json()
+            assert selected['verified'] is True
+            config_identity = settings.config_path.stat().st_ctime_ns
+            kind = ListenerKind.NOT_LISTENING
+            failed = client.post('/api/setup/test-connection', json={'port': port}).json()
+            assert failed['reason'] == 'not_listening'
+            assert client.get('/api/status').json()['observation'] == failed
+            assert settings.config_path.stat().st_ctime_ns == config_identity
+
+        kind = ListenerKind.RUNNING_SERVER
+        with client_for(backend, settings, classify=classifier) as client:
+            assert client.get('/api/status').json()['observation']['reason'] == 'endpoint_configured_not_checked'
+            checked = client.post('/api/setup/test-connection', json={'port': port}).json()
+            assert checked == selected
+            assert client.get('/api/status').json()['observation'] == checked
+            assert settings.config_path.stat().st_ctime_ns == config_identity
+        assert requests == ['/v1/models', '/v1/models']
+
+
 @pytest.mark.parametrize(('payload', 'state', 'reason'), [
     ({'data': []}, 'reachable', 'no_models'),
     ({'data': {'id': 'not a list'}}, 'invalid_response', 'wrong_api'),
@@ -300,7 +328,7 @@ def test_connect_saves_an_empty_model_list_but_not_a_wrong_shape(profile, payloa
             else:
                 assert Settings.load().observe_llm_port is None
                 assert list(settings.state.iterdir()) == []
-                assert 'observation' not in client.get('/api/status').json()
+                assert client.get('/api/status').json()['observation'] is None
         assert requests == ['/v1/models']
 
 
@@ -384,13 +412,14 @@ def test_setup_mutations_reject_invalid_bodies_and_missing_origin_guard(profile)
 
 
 def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(profile, monkeypatch):
-    from lmdash import setup_dashboard
+    from lmdash import engine, setup_dashboard
     from test_engine import STARTER_FLAGS
 
     settings = Settings.load()
     binary = settings.data / 'engines/llama-b12359/llama-server'
     binary.parent.mkdir(parents=True)
-    fake_build(binary, CORE_FLAGS + STARTER_FLAGS)
+    fake_build(binary, CORE_FLAGS + STARTER_FLAGS + ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'],
+               version=engine.STARTER_VERSION)
     binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
     path = gguf(profile / 'folder with spaces' / 'qwen2.5-0.5b-instruct-q4_k_m.gguf')
     unrelated = gguf(profile / 'other' / path.name, layers=2)
@@ -423,11 +452,20 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
 
         restarted = Settings.load()
         with client_for(backend_for(restarted, default_port=port), restarted, classify=no_probe) as client:
+            capability_calls = []
+            real_capabilities = engine.capabilities
+
+            def record_capabilities(binary):
+                capability_calls.append(binary)
+                return real_capabilities(binary)
+
+            monkeypatch.setattr(engine, 'capabilities', record_capabilities)
             assert client.get('/api/setup/status').json()['manual_command'] is None
             assert client.post('/api/setup/recheck', json={'shell': 'anything'}).status_code == 422
             assert client.post('/api/setup/recheck', json={}, headers={'X-LMDash-Request': '0'}).status_code == 403
             rechecked = client.post('/api/setup/recheck', json={})
             assert rechecked.is_success, rechecked.text
             assert rechecked.json()['manual_command'] == manual
+            assert capability_calls == [], 'Recheck must not execute an engine'
             path.unlink()
             assert client.get('/api/setup/status').json().get('manual_command') is None

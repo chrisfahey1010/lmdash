@@ -245,9 +245,7 @@ def _basic_argv(executable, model, o, caps):
     return argv
 
 
-def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
-               default_port: int = 8080) -> list[str]:
-    o = validate_options(options, basic=basic, default_port=default_port)
+def _validate_model_files(model, o):
     if not model.get('available') or not all(_readable(p) for p in [model.get('path'), *model.get('shards', [])]):
         raise ValueError('Model unavailable: a model file or shard is missing, unreadable or invalid.')
     if not files_current(model.get('file_signatures', {})):
@@ -257,6 +255,24 @@ def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
     if o['projector'] and 'projector_signatures' in model:
         if not files_current({o['projector']: model['projector_signatures'].get(o['projector'])}):
             raise ValueError('The selected projector has changed since inspection. Rescan before launching.')
+
+
+def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str]:
+    """Format the tested foreground command after the caller checks both asset hashes."""
+    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
+                         basic=True, default_port=port)
+    _validate_model_files(model, o)
+    # These exact spellings were checked against the b12359 Linux x64 CPU bundle.
+    # Do not use this static capability set for other builds or advanced options.
+    flags = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
+             '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+    return _basic_argv(str(binary.resolve()), model, o, {'version': STARTER_VERSION, 'flags': flags})
+
+
+def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
+               default_port: int = 8080) -> list[str]:
+    o = validate_options(options, basic=basic, default_port=default_port)
+    _validate_model_files(model, o)
     caps = capabilities(binary)
     if not caps['available']:
         raise ValueError(caps['error'])
