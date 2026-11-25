@@ -162,11 +162,13 @@ test('reports connection failures and a saved connection whose last check failed
   const testConnection=guide(page).getByRole('button',{name:'Test connection'});
   await port.fill('http://127.0.0.1:11434');
   await expect(testConnection).toBeDisabled();
+  await port.fill('1023');
+  await expect(testConnection).toBeDisabled();
   await port.fill('11434');
   for(const [state,reason,copy] of [
     ['unreachable','unreachable','Could not reach a server on this port.'],
-    ['wrong_api','wrong_api','The server did not return a compatible model list.'],
-    ['no_models','no_models','The server did not list any models.'],
+    ['invalid_response','wrong_api','The server did not return a compatible model list.'],
+    ['skipped','socket_activated','This port is socket-activated and won’t be contacted.'],
   ]){
     f.setProbe({port:11434,state,reason,model_ids:[],verified:false});
     await testConnection.click();
@@ -174,6 +176,25 @@ test('reports connection failures and a saved connection whose last check failed
     await expect(guide(page).getByRole('button',{name:'Connect (observe-only)'})).toBeDisabled();
   }
   expect(f.setupPosts.map(p=>p.path)).toEqual(Array(3).fill('/api/setup/test-connection'));
+});
+
+test('can save an empty model list without marking onboarding as verified',async({page})=>{
+  const f=await setupFixture(page);
+  f.setProbe({port:11434,state:'reachable',reason:'no_models',model_ids:[],verified:false});
+  await page.goto('/');
+  await open(page);
+  const setup=guide(page);
+  await setup.getByRole('button',{name:'Connect a running server'}).click();
+  await setup.getByRole('textbox',{name:'Local server port'}).fill('11434');
+  await setup.getByRole('button',{name:'Test connection'}).click();
+  await expect(setup.getByRole('status').getByText('The server did not list any models.')).toBeVisible();
+  const connect=setup.getByRole('button',{name:'Connect (observe-only)'});
+  await expect(connect).toBeEnabled();
+  await connect.click();
+  const runtime=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  await expect(runtime.getByText('The server did not list any models.')).toBeVisible();
+  expect(f.setup.observation?.verified).toBe(false);
 });
 
 test('guides a missing engine and missing model independently, with pinned CPU starter links',async({page})=>{
@@ -187,6 +208,10 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await expect(setup.getByRole('heading',{name:'Get a model'})).toBeVisible();
   await expect(setup.getByText(/2 GiB and 4 GiB/)).toBeVisible();
   await expect(setup.getByText(/not a whole-system RAM requirement/)).toBeVisible();
+  const tryStarter=setup.getByText('Try the pinned CPU starter after launch',{exact:true});
+  await tryStarter.click({timeout:4000});
+  await expect(setup.locator('pre').filter({hasText:'/v1/chat/completions'})).toContainText('http://127.0.0.1:PORT/v1/chat/completions');
+  await tryStarter.click();
   await expect(setup.getByRole('link',{name:'Download llama.cpp b12359'})).toHaveAttribute('href','https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz');
   await expect(setup.getByRole('link',{name:'Download the starter GGUF'})).toHaveAttribute('href','https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true');
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();

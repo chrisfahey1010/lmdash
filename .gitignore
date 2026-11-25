@@ -17,3 +17,8 @@ test-results/
 .env.*
 !.env.example
 local/
+config.toml
+setup-plans/
+receipts/
+private-media/
+*.tar.gz

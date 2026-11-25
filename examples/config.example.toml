@@ -1,0 +1,14 @@
+# Example for a new profile only. All choices besides version are optional.
+# Do not add a version field to an existing legacy config just to update it.
+version = 1
+
+# Optional absolute paths; choose your own local locations.
+# model_root = "/home/example/models"
+# llama_binary = "/home/example/engines/llama-server"
+# strata_binary = "/home/example/engines/strata"
+# maya_root = "/home/example/engines/maya"
+
+# Example loopback ports; don't use one port for incompatible services.
+# port = 7878
+# inference_port = 8080
+# observe_llm_port = 18080

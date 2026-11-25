@@ -4,7 +4,7 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 ## Open it
 
-Choose **LMDash** in the application menu, or run the dashboard in the foreground as shown below. The shortcut starts the dashboard on demand and opens **http://127.0.0.1:7878**. Closing the tab does not stop the model. You do not need an inference engine, model, or speech service to open the dashboard.
+Install from source below, open **LMDash** from the application menu, and choose **Get started**. You don't need an AI agent, a model, or an inference engine to open the dashboard. The guide offers **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to it from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
 
 ### Install from source
 
@@ -27,7 +27,7 @@ After building the assets, run:
 .venv/bin/python -m lmdash serve  # then open that loopback URL in your browser
 ```
 
-To build without desktop registration, use `uv sync --locked`, `npm --prefix web ci`, and `npm --prefix web run build` instead of `./install.sh`. Without a compatible user supervisor, the dashboard, library and previews remain available, but managed Start, Stop and Restore are disabled. A fresh profile reports an occupied inference port without sending a request to it. Connecting a specifically selected existing server is a separate onboarding feature (Slice B); the foreground dashboard's `/api/health` reports dashboard health only, not inference readiness.
+To build without desktop registration, use `uv sync --locked`, `npm --prefix web ci`, and `npm --prefix web run build` instead of `./install.sh`. Without a compatible user supervisor, use **Connect a running server** to observe an existing llama.cpp or Ollama server, or use the CPU starter's reviewed foreground command. Managed Start, Stop, and Restore require a compatible user manager. The dashboard's health check verifies only the dashboard, not inference.
 
 ## Choose a model and engine
 
@@ -41,7 +41,6 @@ An unverified engine is still selectable. For an available standalone GGUF, use 
 2. **Choose or save a preset.** Context, thinking mode, default reasoning effort, and multi-token prediction (MTP) are per-launch choices. **Auto** follows the model’s template; **On** and **Off** set the server’s default thinking mode. When supported by both the template and llama.cpp, the effort is a fallback for requests that omit it, not a token limit. For Qwen3.8-27B-UD-Q4_K_M, the template default is `xhigh`, with `low` and `medium` also available. Keep **Auto + Model default** to avoid imposing a particular effort from the launcher, or choose a fallback such as **Medium** for clients that send none. Set a reasoning budget separately if you need a token cap. **Save** updates the selected preset only when it has edits, and those edits survive rescans. **Save As** creates a separate preset without overwriting an existing name. Neither changes the running model.
 3. **Inspect and launch.** Advanced settings sit below MTP in the launch workspace, including a copyable shell-quoted preview. For vision, put a matching projector GGUF beside the model and choose **Refresh projectors** (or **Scan folder** for the whole library). Select the projector explicitly; **None** runs text-only. The backend passes an argument list, not a shell string. MTP needs compatible tensors in the file **and** an engine that accepts draft-MTP options.
 4. **Monitor or switch.** A managed model has health and journal output. **Switch model** requires a change to the model, preset selection, or launch options, plus explicit confirmation. If the selected model is already running, the workspace opens with its launch options. External services can be observed but LMDash does not assume ownership of the process occupying the inference port.
-5. **Manage integrations.** A listening Higgs socket with an idle worker is ready on demand, not offline. Below the speech services, ComfyUI controls the existing `comfyui.service` user unit and links to `http://127.0.0.1:8188/` once the service is ready. LMDash does not install ComfyUI or start it on page load.
 
 ## Strata workflow
 
@@ -65,17 +64,7 @@ Tested with Maya 1.1.70 on a Radeon RX 7900 XTX and the Inkling `UD-Q4_K_XL` wei
 
 ## Local configuration and data
 
-A new profile creates `~/.config/lmdash/config.toml` (unless `XDG_CONFIG_HOME` is set to an absolute directory) with `version = 1`. Everything else is optional. The following paths are examples, not defaults:
-
-```toml
-version = 1
-# model_root = "/path/to/model-folder"
-# llama_binary = "/path/to/llama-server"
-# strata_binary = "/path/to/strata"
-# maya_root = "/path/to/prepared-maya"
-# port = 7878           # dashboard port
-# inference_port = 8080 # runtime status port when there is no managed run
-```
+A new profile creates `~/.config/lmdash/config.toml` (or `$XDG_CONFIG_HOME/lmdash/config.toml` when set to an absolute directory) with `version = 1`. Everything else is optional; see the [example configuration](examples/config.example.toml) and use [the terminal setup commands](SETUP.md) to review changes first.
 
 Restart the dashboard after changing configuration. An unversioned file or an existing catalog, run record or same-checkout desktop registration without a TOML retains legacy behavior, including implicit engine/integration settings. Don't add `version = 1` to an existing installation just to update it: missing settings have different meanings. Rescans preserve saved model names and preset IDs and values, including older automatically seeded presets. The library and presets are stored in `$XDG_DATA_HOME/lmdash` (default `~/.local/share/lmdash`); run ownership lives in `$XDG_STATE_HOME/lmdash` (default `~/.local/state/lmdash`). Keep those directories outside the checkout, along with the configuration directory.
 

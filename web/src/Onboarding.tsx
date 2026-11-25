@@ -2,7 +2,7 @@ import {useLayoutEffect,useRef,useState} from 'react';
 import {api,errorText,type Observation,type SetupStatus} from './api';
 import {Alert} from './components';
 import {ReportedModels} from './Observation';
-import {EngineRecipe,ModelRecipe} from './CpuStarter';
+import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
 import ExactCommand from './ExactCommand';
 import './onboarding.css';
 
@@ -16,37 +16,40 @@ type Props={
 function ConnectServer({saved,onConnect}:{saved:Observation|null;onConnect:()=>Promise<unknown>}){
   const [entered,setEntered]=useState<string|undefined>(),[tested,setTested]=useState<Observation|null>(null);
   const [busy,setBusy]=useState<'test-connection'|'connect'|null>(null),[error,setError]=useState('');
+  const [confirmed,setConfirmed]=useState(false);
   const input=useRef<HTMLInputElement>(null);
   useLayoutEffect(()=>{input.current?.focus();},[]);
   const value=entered??(saved?String(saved.port):'');
   const port=Number(value);
-  const valid=/^\d{1,5}$/.test(value)&&port>0&&port<=65535;
-  const verified=tested?.port===port&&tested.verified&&tested.model_ids.length>0;
-  const connected=saved?.port===port&&saved.verified;
+  const valid=/^\d{1,5}$/.test(value)&&port>=1024&&port<=65535;
+  const canConfirm=tested?.port===port&&tested.state==='reachable'&&!confirmed;
   async function request(action:'test-connection'|'connect'){
-    if(busy||!valid||action==='connect'&&(!verified||connected))return;
-    setError('');setTested(null);setBusy(action);
+    if(busy||!valid||action==='connect'&&!canConfirm)return;
+    setError('');setTested(null);setConfirmed(false);setBusy(action);
     try{
       const result=await api<Observation>(`/setup/${action}`,{port});
       setTested(result);
-      if(action==='connect')await onConnect();
+      if(action==='connect'){
+        await onConnect();
+        setConfirmed(result.state==='reachable');
+      }
     }catch(e){setError(errorText(e));}finally{setBusy(null);}
   }
   return <section className="setup-route" aria-labelledby="setup-server-title">
     <h3 id="setup-server-title">Connect a running server</h3>
-    <p>Use the port of an already running server on this computer (127.0.0.1). It must provide an OpenAI-compatible model list. LMDash can read that list but cannot start or stop the server.</p>
+    <p>Use the port of a running llama.cpp or Ollama server on this computer (127.0.0.1). LMDash can read an OpenAI-compatible model list but cannot start or stop the server.</p>
     <form onSubmit={e=>{e.preventDefault();void request('test-connection');}}>
-      <label className="field setup-port">Local server port<input ref={input} type="text" inputMode="numeric" placeholder="e.g. 8080" value={value} aria-describedby="setup-port-help" onChange={e=>{setEntered(e.target.value);setTested(null);setError('');}} readOnly={!!busy}/></label>
-      <p id="setup-port-help" className="field-help">Enter a number from 1 to 65535, not a URL.</p>
+      <label className="field setup-port">Local server port<input ref={input} type="text" inputMode="numeric" placeholder="e.g. 8080" value={value} aria-describedby="setup-port-help" onChange={e=>{setEntered(e.target.value);setTested(null);setConfirmed(false);setError('');}} readOnly={!!busy}/></label>
+      <p id="setup-port-help" className="field-help">Enter a number from 1024 to 65535, not a URL.</p>
       <div className="setup-actions">
         <button disabled={!!busy||!valid}>Test connection</button>
-        <button className="primary" type="button" disabled={!!busy||!valid||!verified||connected} onClick={()=>void request('connect')}>Connect (observe-only)</button>
+        <button className="primary" type="button" disabled={!!busy||!valid||!canConfirm} onClick={()=>void request('connect')}>Connect (observe-only)</button>
       </div>
     </form>
     {error&&<Alert>{error}</Alert>}
     <div className="setup-result" role="status">
       {busy?<p>{busy==='connect'?'Saving and checking the connection…':'Checking the model list…'}</p>:tested&&<>
-        {tested.verified&&<strong>{connected?'Connected (observe-only)':'Model list found. Connection not confirmed.'}</strong>}
+        {tested.state==='reachable'&&<strong>{confirmed?'Connected (observe-only)':'Model API found. Select Connect to save this check.'}</strong>}
         <ReportedModels observation={tested}/>
       </>}
     </div>
@@ -87,7 +90,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
             {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
             <EngineRecipe/>
           </>}
-          {data.engine_register_command&&<><p>Already built llama.cpp yourself? Open a terminal in the LMDash checkout. Replace the example path with the absolute path to your own <code>llama-server</code>, run the command, then choose <strong>Check again</strong>.</p><ExactCommand title="Register your own llama.cpp build" command={data.engine_register_command}/></>}
+          {data.engine_register_command&&<><p>Already built llama.cpp yourself? In a terminal in the LMDash checkout, replace the example path with your absolute <code>llama-server</code> path. Run this command to review the plan. If you approve it, run <code>.venv/bin/python -B -m lmdash setup apply PLAN_ID</code> with the returned plan ID. Restart LMDash after applying and choose <strong>Check again</strong>.</p><ExactCommand title="Plan a custom llama.cpp registration" command={data.engine_register_command}/></>}
         </>}
       </li>
       <li>
@@ -107,8 +110,9 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
           <>
             <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
             <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>
+            <StarterTest/>
           </>:<>
-            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/></>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
+            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/><StarterTest/></>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
             <div className="setup-actions"><button onClick={onConnectRoute}>Connect the server from your terminal</button></div>
           </>}
       </li>

@@ -32,7 +32,7 @@ export default function Runtime({status,stale,busy,onStop}:{status:Status|null;s
   </section>
     {observation!==undefined&&<section className="server-connection" aria-labelledby="server-connection-title">
       <h2 id="server-connection-title">Running server connection</h2>
-      <p><strong>{stale?'Connection status unavailable':observation?.verified?'Connected (observe-only)':observation?'Saved connection is not verified':'Not connected'}</strong>{observation&&<> · <code>127.0.0.1:{observation.port}</code></>}</p>
+      <p><strong>{stale?'Connection status unavailable':observation?.state==='reachable'?'Connected (observe-only)':observation?'Saved connection is not verified':'Not connected'}</strong>{observation&&<> · <code>127.0.0.1:{observation.port}</code></>}</p>
       {observation&&!stale&&<><p>Showing the latest explicit check. LMDash does not monitor or control this server.</p><ReportedModels observation={observation}/></>}
     </section>}
   </>;

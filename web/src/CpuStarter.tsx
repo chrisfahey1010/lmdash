@@ -20,6 +20,19 @@ esac
 mkdir -p "$data/lmdash/engines"
 tar --no-same-owner -xzf '${archive}' -C "$data/lmdash/engines"
 )`;
+const starterRequest=`curl -q --noproxy '*' --fail --silent --show-error --max-time 30 \\
+  'http://127.0.0.1:PORT/v1/chat/completions' \\
+  -H 'Content-Type: application/json' \\
+  --data-binary '${JSON.stringify({model:gguf.slice(0,-5),messages:[{role:'user',content:'Say hello in one word.'}],max_tokens:16,temperature:0,stream:false})}'`;
+
+export function StarterTest(){
+  return <details className="setup-instructions">
+    <summary>Try the pinned CPU starter after launch</summary>
+    <p>Use this only for the pinned Qwen GGUF with its default CPU starter alias. When your server is ready, replace <code>PORT</code> with the number after <code>--port</code> in the launch command. Running this sends one short request to your model on this computer.</p>
+    <ExactCommand title="Test the pinned CPU starter" command={starterRequest}/>
+    <p>Look for the answer in <code>choices[0].message.content</code>. A model list or a ready status alone is not a response.</p>
+  </details>;
+}
 
 function Source({href,children}:{href:string;children:ReactNode}){
   return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
@@ -49,6 +62,7 @@ export function ModelRecipe(){
       <ExactCommand title="Check the GGUF download" command={verify(modelHash,gguf)}/>
     </details>
     <p>Save the GGUF in any local folder, then add its path. LMDash leaves the file where it is. For a split model, put every part (shard) in the same folder. A vision projector is an attachment, not the model file.</p>
+    <StarterTest/>
     <p>Other models: <Source href="https://huggingface.co/docs/hub/gguf-llamacpp">Hugging Face’s llama.cpp guide</Source>.</p>
   </>;
 }
