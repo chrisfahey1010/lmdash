@@ -2,6 +2,7 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -79,14 +80,19 @@ class Engine(Protocol):
 class LlamaCpp:
     id = LLAMA_CPP
 
-    def __init__(self, library, binary, *, build=build_argv, probe=capabilities):
+    def __init__(self, library, binary, *, basic: bool = False, default_port: int = 8080,
+                 build=None, probe=capabilities):
         self.library, self.binary = library, binary
-        self.build, self.probe = build, probe
+        self.basic, self.default_port = basic, default_port
+        self.build = build if build is not None else partial(build_argv, basic=basic, default_port=default_port)
+        self.probe = probe
 
     def describe(self):
         if self.binary is None:
-            return {'available': False, 'version': None, 'detail': 'No llama.cpp executable configured.'}
-        return self.probe(self.binary)
+            info = {'available': False, 'version': None, 'detail': 'No llama.cpp executable configured.'}
+        else:
+            info = self.probe(self.binary)
+        return {**info, 'basic': True, 'default_port': self.default_port} if self.basic else info
 
     def models(self):
         return self.library.models()
@@ -97,7 +103,7 @@ class LlamaCpp:
         if model.get('architecture') == 'inkling2' and (reason := _llama_incompatibility('inkling2', self.describe())):
             raise ValueError(reason)
         argv = self.build(self.binary, model, options)
-        return LaunchSpec(self.id, argv, argv[argv.index('--alias') + 1], int(options.get('port', 8080)))
+        return LaunchSpec(self.id, argv, argv[argv.index('--alias') + 1], int(options.get('port', self.default_port)))
 
 
 class EngineCatalog:

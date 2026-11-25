@@ -1,6 +1,6 @@
 """Local GGUF catalog. Only inspect metadata and the tensor directory, never weights."""
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 from itertools import chain
 import json
@@ -140,6 +140,7 @@ _ALIASES = {
         ('Qwen3.8 27B Uncensored · Q4_K_P', 'Qwen3.8-27B-Uncensored'),
 }
 _BASELINE, _PLAIN, _MTP = 'Verified 9B baseline', 'Suggested · untested', 'Suggested MTP · untested'
+_CPU_STARTER = 'CPU starter'
 
 
 def _parts(file):
@@ -203,9 +204,12 @@ def _projectors(directory, model_stem):
     return compatible
 
 
-def _seed(stem, model):
-    verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
+def _seed(stem, model, *, basic, default_port):
     fallback = re.sub(r'[^\w.+\-]+', '-', stem).strip('-.+')[:128] or 'local-model'
+    if basic:
+        return {_CPU_STARTER: validate_options(dict(alias=fallback, context=2048, gpu_layers='0'),
+                                               basic=True, default_port=default_port)}
+    verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
     alias = _ALIASES.get(stem, (stem, fallback))[1]
     options = dict(alias=alias,
                    context=65000 if verified else 8192, cache_k='q4_0' if verified else 'q8_0',
@@ -219,9 +223,10 @@ def _seed(stem, model):
 
 
 class Library:
-    def __init__(self, db_path: Path, root: Path | None):
+    def __init__(self, db_path: Path, root: Path | None, *, basic: bool = False, default_port: int = 8080):
         self.db_path = Path(db_path)
         self.root = Path(root).expanduser().resolve() if root is not None else None
+        self.basic, self.default_port = basic, default_port
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -303,7 +308,7 @@ class Library:
         else:
             mtp, evidence = 'absent', 'No positive nextn_predict_layers or .nextn. tensor found in the GGUF directory.'
         model_id = hashlib.sha256(str(file).encode()).hexdigest()
-        display = _ALIASES.get(name, (name,))[0]
+        display = name if self.basic else _ALIASES.get(name, (name,))[0]
         model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
                      architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
                      file_signatures=signatures, shards=list(map(str, parts)),
@@ -321,7 +326,7 @@ class Library:
                 db.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model_id))
             else:
                 db.execute('INSERT INTO models VALUES (?, ?)', (model_id, json.dumps(model)))
-                for label, options in _seed(name, model).items():
+                for label, options in _seed(name, model, basic=self.basic, default_port=self.default_port).items():
                     db.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
                                (str(uuid.uuid4()), model_id, label, json.dumps(options)))
         return model
@@ -361,13 +366,12 @@ class Library:
                                    if files_current({p: model['projector_signatures'][p]})]
         return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))
 
-    @staticmethod
-    def _preset_store(model_id):
+    def _preset_store(self, model_id):
         if model_id.startswith('strata:'):
             return 'strata_presets', validate_overrides
         if model_id.startswith('maya:'):
             return 'maya_presets', validate_maya_overrides
-        return 'presets', validate_options
+        return 'presets', partial(validate_options, basic=self.basic, default_port=self.default_port)
 
     def presets(self, model_id: str) -> list[dict]:
         table, _ = self._preset_store(model_id)
@@ -379,9 +383,12 @@ class Library:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or not name.isprintable():
             raise ValueError('Preset name must contain 1–100 printable characters.')
         name = name.strip()
-        if name.casefold() in {s.casefold() for s in (_BASELINE, _PLAIN, _MTP)}:
-            raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
         table, validate = self._preset_store(model_id)
+        reserved = (_BASELINE, _PLAIN, _MTP)
+        if table == 'presets' and self.basic:
+            reserved += (_CPU_STARTER,)
+        if name.casefold() in {s.casefold() for s in reserved}:
+            raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
         options = validate(options)
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')

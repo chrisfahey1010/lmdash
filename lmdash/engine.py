@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+from typing import Any
 
 
 @lru_cache(maxsize=16)
@@ -54,23 +55,33 @@ _CACHES = 'f32 f16 bf16 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1'.split()
 _CHOICE = {'cache_k': _CACHES, 'cache_v': _CACHES, 'reasoning': ('off', 'on', 'auto')}
 REASONING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _REQUIRED = (_INTEGER.keys() | _REAL.keys() | _CHOICE.keys() | {'alias', 'gpu_layers', 'mtp', 'projector'}) - {'port'}
+_BASIC_REQUIRED = {'alias', 'context', 'gpu_layers'}
+_ENGINE_DEFAULT_FIELDS = _REAL.keys() | _CHOICE.keys() | {'top_k'}
 
 
-def validate_options(options: dict) -> dict:
+def validate_options(options: dict, *, basic: bool = False, default_port: int = 8080) -> dict:
     """Strict JSON types and bounded values, shared with preset storage."""
     if not isinstance(options, dict):
         raise ValueError('Options must be an object.')
     extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort'})
-    missing = _REQUIRED - options.keys()
+    missing = (_BASIC_REQUIRED if basic else _REQUIRED) - options.keys()
     if extra or missing:
         raise ValueError(('Unknown options: ' + ', '.join(sorted(map(str, extra)))) if extra else
                          ('Missing options: ' + ', '.join(sorted(missing))))
-    o = {'port': 8080, **options}
+    o: dict[str, Any] = {'port': default_port}
+    if basic:
+        o.update(dict.fromkeys(_ENGINE_DEFAULT_FIELDS))
+        o.update(mtp=False, projector='', draft_max=2)
+    o.update(options)
     for key, (low, high) in {**_INTEGER, **_REAL}.items():
+        if basic and key in _ENGINE_DEFAULT_FIELDS and o[key] is None:
+            continue
         types = (int,) if key in _INTEGER else (int, float)
         if type(o[key]) not in types or not low <= o[key] <= high:
             raise ValueError(f'{key} must be {"an integer" if key in _INTEGER else "a number"} from {low} to {high}.')
     for key, values in _CHOICE.items():
+        if basic and o[key] is None:
+            continue
         if o[key] not in values:
             raise ValueError(f'{key} must be one of: {", ".join(values)}.')
     if type(o['mtp']) is not bool:
@@ -114,8 +125,85 @@ def files_current(signatures):
         return False
 
 
-def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
-    o = validate_options(options)
+class UnsupportedLlamaFeature(ValueError):
+    """The executable could be probed but does not advertise a required option."""
+
+
+def _model_options(model, o, caps, *, basic):
+    """File-specific opt-ins; preserve the legacy order and validation."""
+    if o['mtp']:
+        if model.get('mtp') != 'present':
+            raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
+        if not caps['mtp']:
+            message = 'This llama-server build does not advertise draft-mtp with --spec-draft-n-max.'
+            if basic:
+                raise UnsupportedLlamaFeature(f'Unsupported MTP (--spec-type): {message}')
+            raise ValueError(message)
+        yield 'MTP', '--spec-type', 'draft-mtp'
+        yield 'MTP draft limit', '--spec-draft-n-max', o['draft_max']
+    if o['projector']:
+        yield 'vision projector', '--mmproj', o['projector']
+    if o.get('reasoning_budget') is not None:
+        yield 'reasoning budget', '--reasoning-budget', o['reasoning_budget']
+    if (effort := o.get('reasoning_effort')) is not None:
+        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
+            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
+        yield 'reasoning effort', '--reasoning-effort', effort
+
+
+def _basic_argv(executable, model, o, caps):
+    argv, flags = [executable], set(caps['flags'])
+
+    def add(feature, value, *names, required=True):
+        for name in names:
+            if name in flags:
+                argv.append(name)
+                if value is not None:
+                    argv.append(str(value))
+                return
+        if required:
+            raise UnsupportedLlamaFeature(
+                f'Unsupported llama-server feature: {feature}. This build does not advertise {" or ".join(names)}.'
+            )
+
+    # The model/identity and the configured loopback port, context and offload
+    # must not be inferred from upstream defaults (offload can default to auto).
+    add('local model file', model['path'], '-m', '--model')
+    add('served alias', o['alias'], '--alias')
+    add('loopback binding', '127.0.0.1', '--host')
+    add('inference port', o['port'], '--port')
+    add('context length', o['context'], '-c', '--ctx-size')
+    add('GPU layers', o['gpu_layers'], '-ngl', '--gpu-layers', '--n-gpu-layers')
+
+    # Best-effort starter defaults. Older builds may rely on their own slot,
+    # thread and UI defaults; without --offline we still pass only local files.
+    add('parallel slots', 1, '-np', '--parallel', required=False)
+    add('inference threads', 4, '-t', '--threads', required=False)
+    add('batch threads', 4, '-tb', '--threads-batch', required=False)
+    add('HTTP threads', 2, '--threads-http', required=False)
+    add('offline mode', None, '--offline', required=False)
+    add('disable bundled web UI', None, '--no-webui', '--no-ui', required=False)
+
+    for key, label, *names in (
+        ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),
+        ('cache_v', 'value cache type', '-ctv', '--cache-type-v'),
+        ('reasoning', 'thinking mode', '--reasoning'),
+        ('temperature', 'temperature', '--temp'),
+        ('top_k', 'top K', '--top-k'),
+        ('top_p', 'top P', '--top-p'),
+        ('min_p', 'min P', '--min-p'),
+        ('repeat_penalty', 'repeat penalty', '--repeat-penalty'),
+    ):
+        if o[key] is not None:
+            add(label, o[key], *names)
+    for label, flag, value in _model_options(model, o, caps, basic=True):
+        add(label, value, flag)
+    return argv
+
+
+def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
+               default_port: int = 8080) -> list[str]:
+    o = validate_options(options, basic=basic, default_port=default_port)
     if not model.get('available') or not all(_readable(p) for p in [model.get('path'), *model.get('shards', [])]):
         raise ValueError('Model unavailable: a model file or shard is missing, unreadable or invalid.')
     if not files_current(model.get('file_signatures', {})):
@@ -128,7 +216,10 @@ def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
     caps = capabilities(binary)
     if not caps['available']:
         raise ValueError(caps['error'])
-    argv = [str(Path(binary).expanduser().resolve()), '-m', model['path'], '--alias', o['alias'],
+    executable = str(Path(binary).expanduser().resolve())
+    if basic:
+        return _basic_argv(executable, model, o, caps)
+    argv = [executable, '-m', model['path'], '--alias', o['alias'],
             '-c', str(o['context']), '-ctk', o['cache_k'], '-ctv', o['cache_v'],
             '--jinja', '--reasoning', o['reasoning'], '--reasoning-preserve',
             '-ngl', o['gpu_layers'], '-np', '1', '--temp', str(o['temperature']),
@@ -136,20 +227,8 @@ def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
             str(o['min_p']), '--repeat-penalty', str(o['repeat_penalty']), '-fa',
             'on', '--metrics', '--cors-origins', 'localhost', '--host', '127.0.0.1',
             '--port', str(o['port'])]
-    if o['mtp']:
-        if model.get('mtp') != 'present':
-            raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
-        if not caps['mtp']:
-            raise ValueError('This llama-server build does not advertise draft-mtp with --spec-draft-n-max.')
-        argv.extend(['--spec-type', 'draft-mtp', '--spec-draft-n-max', str(o['draft_max'])])
-    if o['projector']:
-        argv.extend(['--mmproj', o['projector']])
-    if o.get('reasoning_budget') is not None:
-        argv.extend(['--reasoning-budget', str(o['reasoning_budget'])])
-    if (effort := o.get('reasoning_effort')) is not None:
-        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
-            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
-        argv.extend(['--reasoning-effort', effort])
+    for _, flag, value in _model_options(model, o, caps, basic=False):
+        argv.extend([flag, str(value)])
     missing = [s for s in argv if s.startswith('-') and s not in caps['flags']]
     if missing:
         raise ValueError('llama-server does not advertise: ' + ', '.join(missing))

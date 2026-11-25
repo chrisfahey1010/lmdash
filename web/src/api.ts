@@ -8,7 +8,7 @@ export type Model = LlamaModel|StrataModel|MayaModel;
 export function isLlamaModel(model:Model|undefined):model is LlamaModel{
   return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
 }
-export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
+export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
 export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
 export type Library = {models:Model[];model_entries?:ModelEntry[];root:string|null;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
 export function catalogEntries(data:Library|null):ModelEntry[]{
@@ -25,7 +25,10 @@ export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · '+(supervisor.reason==='literal_argv_unsupported'?'systemd-run lacks literal argument support.':'no working systemd user manager.');
 }
-export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto';reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string;cache_v:string;gpu_layers:string;temperature:number|'';top_k:number|'';top_p:number|'';min_p:number|'';repeat_penalty:number|'';projector:string;port:number|'';reasoning_budget?:number|''|null; [key:string]:unknown};
+// A basic preset uses null (engine default) for optional server overrides.
+// The backend chooses the launch policy; options never select it.
+type OptionalNumber = number|''|null;
+export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto'|null;reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string|null;cache_v:string|null;gpu_layers:string;temperature:OptionalNumber;top_k:OptionalNumber;top_p:OptionalNumber;min_p:OptionalNumber;repeat_penalty:OptionalNumber;projector:string;port:number|'';reasoning_budget?:OptionalNumber; [key:string]:unknown};
 export type StrataOverrides = {context?:number;kv?:'fp16'|'int8'|'q4_0'|'k8v4';parallel?:number;drafting?:'off'|'auto'|'dflash2'|'mtp';port?:number;vram_reserve_mib?:number;conversation_cache_mib?:number};
 export type StrataOptions = StrataOverrides & {revision:string};
 export type StrataPreset = {id:string;name:string;options:StrataOverrides};
@@ -41,7 +44,14 @@ export type Preview = {argv:string[];command:string};
 export type StrataPreview = Preview & {engine:'strata';port:number;model_name:string;settings:{context:number|null;kv:string|null;parallel:number|null;drafting:string|null;vram_reserve_mib:number|null;conversation_cache_mib:number|null}};
 export type MayaPreview = Preview & {engine:'maya';port:number;model_name:string;settings:MayaSettings;working_directory:string};
 export const presetPath=(id:string,preset?:string)=>'/presets/'+encodeURIComponent(id)+(preset?'/'+encodeURIComponent(preset):'');
-export const defaults=(m:LlamaModel):Options=>({alias:m.name.replace(/\.gguf$/i,''),context:4096,reasoning:'auto',mtp:false,draft_max:3,cache_k:'f16',cache_v:'f16',gpu_layers:'all',temperature:0.7,top_k:40,top_p:0.95,min_p:0.05,repeat_penalty:1,projector:'',port:8080});
+export function defaults(m:LlamaModel,basic=false,port=8080):Options{
+  const alias=m.name.replace(/\.gguf$/i,'');
+  if(basic){
+    const safeAlias=Array.from(alias.replace(/[^\p{L}\p{N}_.+-]+/gu,'-').replace(/^[.+-]+|[.+-]+$/g,'')).slice(0,128).join('')||'local-model';
+    return {alias:safeAlias,context:2048,reasoning:null,mtp:false,draft_max:2,cache_k:null,cache_v:null,gpu_layers:'0',temperature:null,top_k:null,top_p:null,min_p:null,repeat_penalty:null,projector:'',port};
+  }
+  return {alias,context:4096,reasoning:'auto',mtp:false,draft_max:3,cache_k:'f16',cache_v:'f16',gpu_layers:'all',temperature:0.7,top_k:40,top_p:0.95,min_p:0.05,repeat_penalty:1,projector:'',port};
+}
 export function sameOptions(a:Options,b:Options){
   // Launch fields are scalars; absent and null optional values use the engine default.
   return [...new Set([...Object.keys(a),...Object.keys(b)])].every(k=>(a[k]??null)===(b[k]??null));

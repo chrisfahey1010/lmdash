@@ -80,6 +80,9 @@ def test_rescan_preserves_legacy_model_identity_and_uncustomized_presets(tmp_pat
     assert reopened.presets(model['id']) == [unchanged, retired]
     assert reopened.models() == [model]
     assert build_argv(binary, reopened.models()[0], reopened.presets(model['id'])[0]['options']) == command
+    basic = Library(db, root, basic=True, default_port=31677)
+    assert basic.scan()['scanned'] == 1
+    assert basic.models() == [model] and basic.presets(model['id']) == [unchanged, retired]
 
 
 def test_shards_are_one_entry_and_a_missing_part_blocks_launch(tmp_path):
