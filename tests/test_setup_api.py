@@ -418,5 +418,16 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
             manual = client.get('/api/setup/status').json()['manual_command']
             assert manual == preview.json()['command'] == shlex.join(preview.json()['argv'])
             assert str(path) in shlex.split(manual)
+        def no_probe(*args, **kwargs):
+            pytest.fail('Rechecking prerequisites must not probe an endpoint')
+
+        restarted = Settings.load()
+        with client_for(backend_for(restarted, default_port=port), restarted, classify=no_probe) as client:
+            assert client.get('/api/setup/status').json()['manual_command'] is None
+            assert client.post('/api/setup/recheck', json={'shell': 'anything'}).status_code == 422
+            assert client.post('/api/setup/recheck', json={}, headers={'X-LMDash-Request': '0'}).status_code == 403
+            rechecked = client.post('/api/setup/recheck', json={})
+            assert rechecked.is_success, rechecked.text
+            assert rechecked.json()['manual_command'] == manual
             path.unlink()
             assert client.get('/api/setup/status').json().get('manual_command') is None

@@ -166,6 +166,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     def setup_status():
         return setup_controller().status()
 
+    @app.post('/api/setup/recheck')
+    def setup_recheck(_data: Input):
+        return setup_controller().recheck()
+
     @app.post('/api/setup/engine')
     def setup_engine(data: SetupEngine):
         return setup_controller().register_engine(data.candidate_id)

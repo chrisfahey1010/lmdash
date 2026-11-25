@@ -29,7 +29,7 @@ _CANDIDATE_LABELS = {
     'system': 'System llama.cpp package',
     'system_local': 'Locally installed llama.cpp',
 }
-_REGISTER_COMMAND = 'lmdash setup plan --llama-binary "/absolute/path/to/llama-server"'
+_REGISTER_COMMAND = '.venv/bin/python -B -m lmdash setup plan --details --llama-binary "/absolute/path/to/llama-server"'
 # The basic foreground offer is for the tested b12359 Linux x64 CPU pair only.
 _STARTER_BINARY = 'engines/llama-b12359/llama-server'
 _STARTER_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -196,6 +196,11 @@ class SetupDashboard:
             except (OSError, ValueError, RuntimeError):
                 # An unavailable setup command must not invalidate Add/Scan.
                 self._manual = None
+
+    def recheck(self) -> dict:
+        """Recheck prerequisites explicitly; never probe a server or launch a workload."""
+        self.indexed_models_changed()
+        return self.status()
 
     def _prepare_manual(self, settings: Settings) -> None:
         if self._manual_command(settings) is not None:
