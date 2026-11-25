@@ -414,6 +414,54 @@ def test_doctor_callback_only_receives_selected_configured_port(profile):
     assert 'private-model-id' not in json.dumps(result.public(details=True))
 
 
+def test_doctor_cli_checks_selected_running_server_without_exposing_model_ids(profile, monkeypatch, capsys):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    import lmdash.endpoints as endpoints
+    from lmdash.setup import cli as setup_cli
+
+    received = []
+
+    class OpenAIModels(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(self.path)
+            body = b'{"data":[{"id":"private-model-sentinel"}]}'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    with HTTPServer(('127.0.0.1', 0), OpenAIModels) as server:
+        port = server.server_port
+        config = profile / 'config/lmdash/config.toml'
+        config.parent.mkdir(parents=True, mode=0o700)
+        config.write_text(f'version = 1\nobserve_llm_port = {port}\n')
+        config.chmod(0o600)
+
+        def identify(endpoint, *, registered_binary):
+            assert endpoint.port == port and registered_binary is None
+            return endpoints.ListenerKind.RUNNING_SERVER
+
+        monkeypatch.setattr(endpoints, 'classify_listener', identify)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            setup_cli(['doctor', '--json'])
+            unchecked = json.loads(capsys.readouterr().out)['checks']['observe_llm_port']
+            assert unchecked['status'] == 'candidate' and received == []
+            setup_cli(['doctor', '--json', '--details', '--check-endpoint', 'observe-llm'])
+            output = capsys.readouterr().out
+            assert json.loads(output)['checks']['observe_llm_port']['status'] == 'reachable'
+            assert 'private-model-sentinel' not in output and received == ['/v1/models']
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
 def test_configured_endpoint_conflict_never_reaches_doctor_probe(profile):
     from lmdash.setup import doctor
 

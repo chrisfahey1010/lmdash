@@ -622,6 +622,21 @@ def _path_arg(raw: str) -> Path:
 Endpoint = Literal['observe-llm', 'comfyui']
 
 
+def _check_observed_llm(port: int, binary: Path | None) -> Check:
+    from .endpoints import LoopbackEndpoint, ProbeReason, ProbeState, classify_listener, probe_models
+
+    endpoint = LoopbackEndpoint(port)
+    result = probe_models(endpoint, listener=classify_listener(endpoint, registered_binary=binary))
+    reason = result.reason.value
+    if result.state is ProbeState.REACHABLE:
+        return Check('reachable', reason, None if result.connection_verified else 'load_model_in_original_server')
+    if result.reason is ProbeReason.SOCKET_ACTIVATED:
+        return Check('unsupported', reason, 'use_running_server_without_socket_activation')
+    if result.reason is ProbeReason.UNIDENTIFIED_LISTENER:
+        return Check('conflict', reason, 'choose_known_inference_port')
+    return Check('needs_input', reason, 'review_selected_endpoint')
+
+
 def doctor(*, check_endpoint: Endpoint | None = None,
            probe: Callable[[Endpoint, int], Check] | None = None) -> Result:
     """Check local app prerequisites without starting it or probing by default.
@@ -656,11 +671,11 @@ def doctor(*, check_endpoint: Endpoint | None = None,
             checks[key] = Check('conflict', 'port_conflicts_with_config', 'choose_port')
         elif endpoint != check_endpoint:
             checks[key] = Check('candidate', 'endpoint_configured_not_checked', 'check_selected_endpoint')
-        elif probe is None:
+        elif probe is None and endpoint != 'observe-llm':
             checks[key] = Check('unsupported', 'endpoint_check_unavailable', 'leave_endpoint_unchecked')
         else:
             try:
-                checked = probe(endpoint, port)
+                checked = probe(endpoint, port) if probe else _check_observed_llm(port, settings.binary)
                 # Details from network adapters are never part of doctor, even with --details.
                 checks[key] = Check(checked.status, checked.reason, checked.action)
             except (OSError, ValueError, RuntimeError):
