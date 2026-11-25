@@ -160,6 +160,20 @@ def test_wrong_model_list_shape_never_returns_partial_results():
         assert "secret sentinel" not in repr(result)
 
 
+@pytest.mark.parametrize("body", [
+    b'{"data":[],"data":[{"id":"not-verified"}]}',
+    b'{"data":[{"id":"first","id":"second"}]}',
+    b'{"data":[{"id":"not-verified"}],"ignored":NaN}',
+    b'{"data":[{"id":"not-verified"}],"ignored":Infinity}',
+    b'{"data":[{"id":"not-verified"}],"ignored":-Infinity}',
+])
+def test_model_list_rejects_ambiguous_or_nonstandard_json(body):
+    with _server(_response(body)) as (port, _):
+        result = probe_models(LoopbackEndpoint(port), listener=ListenerKind.RUNNING_SERVER)
+    assert (result.state, result.reason) == ("invalid_response", "wrong_api")
+    assert result.model_ids == ()
+
+
 def test_selected_server_that_stopped_is_unreachable():
     # Keep the ephemeral binding reserved, but don't listen: a real refusal
     # without a race against any service claiming the released port.

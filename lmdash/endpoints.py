@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import socket
 from time import monotonic
-from typing import BinaryIO, cast
+from typing import BinaryIO, Never, cast
 
 from . import _listener_metadata
 
@@ -256,8 +256,22 @@ def _read_chunks(stream: BinaryIO) -> bytes:
         body.extend(chunk)
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_constant: str) -> Never:
+    raise ValueError("Nonstandard JSON constant")
+
+
 def _model_ids(body: bytes) -> tuple[str, ...]:
-    doc = json.loads(body.decode("utf-8"))
+    doc = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                     parse_constant=_reject_json_constant)
     data = doc.get("data") if isinstance(doc, dict) else None
     if not isinstance(data, list) or len(data) > _MAX_MODELS:
         raise ValueError("Invalid model list")
