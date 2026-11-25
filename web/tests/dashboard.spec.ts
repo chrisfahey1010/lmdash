@@ -87,7 +87,55 @@ test('conflicts and stale status fail closed; launch errors remain actionable',a
 test('shows only advertised speech actions, rechecks them, and bounds the journal',async({page})=>{
   const f=await fixture(page);f.run={...active};f.lines=Array.from({length:600},(_,i)=>`Journal entry ${i}`);await page.goto('/');await expect(page.getByText('Ready on demand',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 599',{exact:true})).toBeVisible();await expect(page.getByText('Journal entry 0',{exact:true})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Start Kokoro'})).toHaveCount(0);await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('button',{name:'Cancel',exact:true}).click();expect(f.posts.filter(p=>p.url!=='/preview')).toHaveLength(0);
-  await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.filter(p=>p.url!=='/preview').map(p=>p.url)).toEqual(['/services/parakeet/start']);
+  await page.getByRole('button',{name:'Start Parakeet'}).click();await page.getByRole('dialog').getByRole('button',{name:'Confirm start'}).click();await expect(page.getByRole('button',{name:'Stop Parakeet'})).toBeVisible();expect(f.posts.filter(p=>p.url!=='/preview').map(({url,data})=>({url,data}))).toEqual([{url:'/services/parakeet/start',data:{}}]);
+});
+
+const managedComfy={id:'comfyui',name:'ComfyUI',kind:'Image',state:'running',label:'Running',detail:'Healthy.',
+  actions:['stop'],port:18383,mode:'managed',action_token:'target-verified-1'};
+
+test('managed confirmation sends the original action token for a matching target',async({page})=>{
+  const f=await fixture(page);
+  f.services.push({...managedComfy});
+  await page.goto('/');
+  await page.getByRole('button',{name:'Stop ComfyUI'}).click();
+  await page.getByRole('dialog').getByRole('button',{name:'Confirm stop'}).press('Enter');
+  await expect(page.getByText('Stop requested for ComfyUI.')).toBeVisible();
+  expect(f.posts.filter(p=>p.url.startsWith('/services')).map(({url,data,marker})=>({url,data,marker}))).toEqual([
+    {url:'/services/comfyui/stop',data:{expected_action_token:'target-verified-1'},marker:'1'},
+  ]);
+});
+
+for(const [description,snapshot,change] of [
+  ['managed token changes',managedComfy,{action_token:'target-verified-2'}],
+  ['managed port changes',managedComfy,{port:18384}],
+  ['legacy port changes',{...managedComfy,mode:undefined,action_token:undefined},{port:18384}],
+  // Keep the token unchanged to ensure a mode change is independently rejected.
+  ['mode changes from managed to legacy',managedComfy,{mode:undefined}],
+] as const){
+  test(`service confirmation refuses a stale target when the ${description}`,async({page})=>{
+    const f=await fixture(page);
+    const row={...snapshot};
+    f.services.push(row);
+    await page.goto('/');
+    await page.getByRole('button',{name:'Stop ComfyUI'}).click();
+    const dialog=page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    Object.assign(row,change);
+    await dialog.getByRole('button',{name:'Confirm stop'}).press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole('alert')).toContainText('Service actions changed. Review the current service status.');
+    expect(f.posts.filter(p=>p.url.startsWith('/services'))).toEqual([]);
+  });
+}
+
+test('managed controls require an action token even if a verb is advertised',async({page})=>{
+  const f=await fixture(page);
+  const row={...managedComfy,action_token:undefined};
+  f.services.push(row);
+  await page.goto('/');
+  await expect(page.getByRole('heading',{name:'ComfyUI'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Stop ComfyUI'})).toHaveCount(0);
+  expect(f.posts.filter(p=>p.url.startsWith('/services'))).toEqual([]);
 });
 
 test('puts ComfyUI under speech services and links only while serving',async({page})=>{

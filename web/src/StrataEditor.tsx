@@ -1,6 +1,5 @@
 import {useEffect,useId,useState,type ReactNode} from 'react';
-import {TourStop} from './WorkspaceTour';
-import {Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
+import {Layers3,Save,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,type Engine,type Run,type StrataModel,type StrataOptions,type StrataOverrides,type StrataPreset,type StrataPreview} from './api';
 import {Alert,Modal} from './components';
 import ExactCommand from './ExactCommand';
@@ -131,9 +130,7 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,ob
     const {label,unit}: {label:string;unit?:string}=numbers[key];
     return <label className="field"><span>{label}{unit&&<small className="field-help"> ({unit})</small>}</span><input aria-describedby={helpId} inputMode="numeric" value={draft.fields[key]??''} disabled={disableFields} placeholder={baseline?.toLocaleString(undefined,{useGrouping:key!=='port'})??(native||issue?'Not reported':'Loading…')} onChange={e=>edit({[key]:e.target.value})}/></label>;
   }
-  return <section className="panel editor" aria-label="Launch configuration" tabIndex={-1}>
-    <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">Strata</span></div>
-    <TourStop pane="configure"/>
+  return <>
     <div className="editor-scroll">
       <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3></div></div>
       <div className="form-group">
@@ -174,5 +171,5 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,ob
       if(preview&&options)onLaunch({engine:'strata',model_id:model.id,name:model.name,options,preset_id:presetId||null,preview});
     }}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these overrides for <strong>{model.name}</strong>. The native profile stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||previewIssue)&&<Alert>{saveError||previewIssue}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saveBlocked||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}
-  </section>;
+  </>;
 }

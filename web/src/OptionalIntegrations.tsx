@@ -6,21 +6,23 @@ const integrations={
   kokoro:{name:'Kokoro',description:'Text to speech. LMDash needs a compatible local wrapper; the upstream project is a reference, not a drop-in integration.',docs:'https://github.com/remsky/Kokoro-FastAPI',link:'Kokoro-FastAPI project'},
   parakeet:{name:'Parakeet',description:'Speech to text. Parakeet is a model, not an HTTP service. LMDash needs a compatible local wrapper.',docs:'https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3',link:'NVIDIA Parakeet model docs'},
 } as const;
-type IntegrationId=keyof typeof integrations;
-type Props={services:Service[];refreshStatus:()=>Promise<Service[]>;onClose:()=>void};
+export type IntegrationId=keyof typeof integrations;
+export function isIntegrationId(id:string):id is IntegrationId{return Object.hasOwn(integrations,id);}
+type Props={initialId?:IntegrationId;services:Service[];refreshStatus:()=>Promise<Service[]>;onClose:()=>void};
 type Request='test'|'connect';
 
-export default function OptionalIntegrations({services,refreshStatus,onClose}:Props){
+export default function OptionalIntegrations({initialId='comfyui',services,refreshStatus,onClose}:Props){
   const title=useRef<HTMLHeadingElement>(null);
-  const [id,setId]=useState<IntegrationId>('comfyui');
+  const [id,setId]=useState(initialId);
   const [entered,setEntered]=useState<string>(),[busy,setBusy]=useState<Request|null>(null);
   const [testedPort,setTestedPort]=useState<number|null>(null),[result,setResult]=useState(''),[saved,setSaved]=useState(false);
   const service=integrations[id],current=services.find(row=>row.id===id);
   const value=entered??String(current?.port??('port' in service?service.port:'')),port=Number(value);
   const valid=/^\d{1,5}$/.test(value)&&port>=1024&&port<=65535;
   const alreadySaved=current?.mode==='observed'&&current.port===port;
-  const managed=current?.mode==='managed';
-  const canConnect=valid&&testedPort===port&&!alreadySaved&&!saved&&!managed;
+  const replacementIssue=current?.mode==='managed'?'This integration is already managed. See its status in Integrations.':
+    current&&current.mode===undefined?'An existing legacy integration cannot be replaced with an observe-only connection. See its status in Integrations.':'';
+  const canConnect=valid&&testedPort===port&&!alreadySaved&&!saved&&!replacementIssue;
   useLayoutEffect(()=>{title.current?.focus();},[]);
   function clearResult(){setTestedPort(null);setResult('');setSaved(false);}
   async function request(action:Request){
@@ -36,9 +38,9 @@ export default function OptionalIntegrations({services,refreshStatus,onClose}:Pr
       }else{
         if(action==='test'&&alreadySaved)await refreshStatus();
         if(action==='test'&&reachable)setTestedPort(port);
-        const next=managed?'This integration is already managed. See its status in Integrations.':
+        const next=replacementIssue||(
           reachable?(alreadySaved?'This port is already saved (observe-only).':'Select Connect to save this port.'):
-          `If needed, start a compatible ${service.name} instance locally, then check the port and try again.`;
+          `If needed, start a compatible ${service.name} instance locally, then check the port and try again.`);
         setResult(`${row.detail} ${next}`);
       }
     }catch(e){setResult(`${errorText(e)} Check the port and try again.`);}finally{setBusy(null);}
@@ -57,9 +59,9 @@ export default function OptionalIntegrations({services,refreshStatus,onClose}:Pr
       <div className="setup-actions">
         <button aria-disabled={!!busy||!valid}>Test connection</button>
         <button className="primary" type="button" aria-disabled={!!busy||!canConnect} onClick={()=>void request('connect')}>Connect (observe-only)</button>
-        <button type="button" aria-disabled={!!busy} onClick={()=>{if(!busy)onClose();}}>{saved||alreadySaved||managed?'Done':'Skip integrations'}</button>
+        <button type="button" aria-disabled={!!busy} onClick={()=>{if(!busy)onClose();}}>{saved||alreadySaved||replacementIssue?'Done':'Skip integrations'}</button>
       </div>
     </form>
-    <p className="setup-result" role="status">{busy==='test'?'Checking read-only service information…':busy==='connect'?'Checking and saving the port…':result}</p>
+    <p className="setup-result" role="status">{busy==='test'?'Checking read-only service information…':busy==='connect'?'Checking and saving the port…':result||replacementIssue}</p>
   </section>;
 }

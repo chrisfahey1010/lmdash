@@ -15,6 +15,7 @@
 .setup-actions > * { max-width: 100%; }
 .setup-actions button[aria-disabled=true] { opacity: .58; cursor: default; }
 .integration-tools { padding: .55rem var(--pad); }
+.service-recheck button { margin-top: .4rem; padding: .28rem .46rem; min-height: 1.65rem; font-size: .65rem; }
 .setup-invite { display: flex; flex-wrap: wrap; align-items: center; }
 .setup-invite p { margin-right: auto; }
 @media (max-width: 700px) {

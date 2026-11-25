@@ -14,7 +14,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   let engineFailure:SetupStatus['engine']|null=null;
   let reviewedCommand:string|undefined;
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
-  const integrations=new Map<string,IntegrationRow>();
+  const integrations=new Map<string,Service>();
   let integrationCheck:((id:string,port:number,action:string)=>IntegrationRow)|undefined;
   await page.route('**/*', async route=>{
     const request=route.request(),url=new URL(request.url());
@@ -378,6 +378,45 @@ test('focuses the existing Scan folder control without scanning unless activated
   await expect(page.getByText(/Scan complete/)).toBeVisible();
 });
 
+for(const [destination,detour] of [['Add GGUF','Optional integrations'],['Scan folder','Replay tour']] as const){
+  test(`${detour} preserves the ready model guide after ${destination}`,async({page})=>{
+    await page.setViewportSize({width:390,height:780});
+    await setupFixture(page,{engine:true,root:'/fixtures/models'});
+    await page.goto('/');
+    await open(page);
+    await local(page);
+    const adding=destination==='Add GGUF';
+    await guide(page).getByRole('button',{name:adding?'Add a GGUF you already have':'Scan configured folder'}).press('Enter');
+    await expect(page.getByRole('button',{name:destination,exact:true})).toBeFocused();
+    await page.keyboard.press('Enter');
+    if(adding){
+      await page.getByRole('textbox',{name:'GGUF path'}).fill('/fixtures/models/Added GGUF.gguf');
+      await page.getByRole('button',{name:'Add to library'}).press('Enter');
+      await expect(page.getByRole('heading',{name:'Added GGUF'})).toBeVisible();
+    }else await expect(page.getByText(/Scan complete/)).toBeVisible();
+    await expect(resume(page)).toBeInViewport();
+
+    const help=page.getByRole('button',{name:'Help',exact:true});
+    await help.press('Enter');
+    await page.getByRole('button',{name:detour,exact:true}).press('Enter');
+    if(adding){
+      const integrations=page.getByRole('region',{name:'Optional integrations'});
+      await expect(integrations.getByRole('heading')).toBeFocused();
+      await integrations.getByRole('button',{name:'Skip integrations'}).press('Enter');
+    }else{
+      await expect(page.getByRole('region',{name:'Model library'})).toBeFocused();
+      await page.getByRole('button',{name:'Dismiss tour'}).press('Enter');
+    }
+    await expect(help).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(resume(page)).toBeFocused();
+    await expect(resume(page)).toBeInViewport();
+    await page.keyboard.press('Enter');
+    await expect(guide(page).getByRole('heading',{name:'Run a model on this computer'})).toBeFocused();
+    await expect(guide(page).getByRole('heading',{name:'Model ready'})).toBeVisible();
+  });
+}
+
 test('ready local prerequisites open the real preview workspace without launching',async({page})=>{
   const f=await setupFixture(page,{model:true,engine:true});
   await page.goto('/');
@@ -496,7 +535,7 @@ test('connects only a tested integration port and rechecks that saved port witho
   const check=setup.getByRole('button',{name:'Test connection'});
   const connect=setup.getByRole('button',{name:'Connect (observe-only)'});
   const monitor=page.getByRole('region',{name:'Integrations',exact:true});
-  const link=monitor.getByRole('link',{name:'Open ComfyUI'});
+  const link=monitor.getByRole('link',{name:'Open ComfyUI (last verified)',exact:true});
   for(const invalid of ['http://127.0.0.1:8188','1023','1e4','65536']){
     await port.fill(invalid,{timeout:4000});
     await expect(check).toBeDisabled();
@@ -517,11 +556,13 @@ test('connects only a tested integration port and rechecks that saved port witho
   await expect(connect).toBeEnabled();
   await connect.press('Enter');
   await expect(link).toHaveAttribute('href','http://127.0.0.1:18382/');
-  await expect(monitor.getByText('Observed',{exact:true})).toBeVisible();
+  await expect(monitor.getByText('Reachable at last check',{exact:true})).toBeVisible();
+  await expect(monitor.getByText('127.0.0.1:18382',{exact:true})).toBeVisible();
+  await expect(monitor.getByText('Running',{exact:true})).toHaveCount(0);
   await expect(monitor.getByRole('button',{name:/start|stop/i})).toHaveCount(0);
   await expect(setup.getByRole('status')).toContainText('Connected (observe-only)');
   await setup.getByRole('button',{name:'Done'}).click();
-  await monitor.getByRole('button',{name:'Set up integrations'}).click();
+  await monitor.getByRole('button',{name:'Recheck connection for ComfyUI'}).press('Enter');
   await expect(port).toHaveValue('18382');
   ready=false;
   await check.press('Space');
@@ -537,11 +578,52 @@ test('connects only a tested integration port and rechecks that saved port witho
   expect(f.dashboard.posts).toEqual([]);
 });
 
+test('an observed row opens its own saved port for explicit recheck without probing',async({page})=>{
+  const f=await setupFixture(page);
+  const kokoro:IntegrationRow={id:'kokoro',name:'Kokoro',kind:'TTS',port:18384,state:'running',label:'Running',detail:'Metadata matched.',mode:'observed',actions:[]};
+  f.integrations.set(kokoro.id,kokoro);
+  f.setIntegrationCheck((id,port)=>({...kokoro,id,port}));
+  await page.goto('/');
+  await expect.poll(()=>f.requests.filter(request=>request==='GET /api/status').length).toBeGreaterThan(1);
+  expect(f.setupPosts).toEqual([]);
+  const recheck=page.getByRole('button',{name:'Recheck connection for Kokoro'});
+  await recheck.press('Enter');
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  await expect(optional.getByRole('heading')).toBeFocused();
+  await expect(optional.getByRole('combobox',{name:'Integration'})).toHaveValue('kokoro');
+  await expect(optional.getByRole('textbox',{name:'Local service port'})).toHaveValue('18384');
+  expect(f.setupPosts).toEqual([]);
+  await optional.getByRole('button',{name:'Test connection'}).press('Enter');
+  await expect(optional.getByRole('status')).toContainText('This port is already saved');
+  await optional.getByRole('button',{name:'Done'}).press('Enter');
+  await expect(recheck).toBeFocused();
+  expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/kokoro/test',body:{port:18384},marker:'1'}]);
+});
+
+test('a legacy integration keeps its controls but cannot be replaced by an observe-only connection',async({page})=>{
+  const f=await setupFixture(page,{legacy:true});
+  const legacy:Service={id:'comfyui',name:'ComfyUI',kind:'Image',port:8188,state:'running',label:'Running',detail:'Healthy.',actions:['stop']};
+  f.integrations.set(legacy.id,legacy);
+  f.setIntegrationCheck((id,port)=>({...legacy,id,port,mode:'observed',actions:[]}));
+  await page.goto('/');
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  await expect(monitor.getByRole('button',{name:'Stop ComfyUI'})).toBeEnabled();
+  await monitor.getByRole('button',{name:'Set up integrations'}).click();
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  await optional.getByRole('textbox',{name:'Local service port'}).fill('18383');
+  await optional.getByRole('button',{name:'Test connection'}).press('Enter');
+  const connect=optional.getByRole('button',{name:'Connect (observe-only)'});
+  await expect(optional.getByRole('status')).toContainText('existing legacy integration cannot be replaced');
+  await expect(connect).toBeDisabled();
+  await connect.press('Enter');
+  expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/comfyui/test',body:{port:18383},marker:'1'}]);
+});
+
 test('a tested managed integration is not offered as a new observe-only connection',async({page})=>{
   const f=await setupFixture(page);
-  const managed:IntegrationRow={id:'comfyui',name:'ComfyUI',kind:'Image',mode:'managed',port:18383,state:'running',label:'Running',detail:'Healthy.',actions:['stop']};
+  const managed:IntegrationRow={id:'comfyui',name:'ComfyUI',kind:'Image',mode:'managed',port:18383,state:'running',label:'Running',detail:'Healthy.',actions:['stop'],action_token:'target-verified-1'};
   f.integrations.set(managed.id,managed);
-  f.setIntegrationCheck((id,port)=>({...managed,id,port,mode:'observed',actions:[]}));
+  f.setIntegrationCheck((id,port)=>({...managed,id,port,mode:'observed',actions:[],action_token:undefined}));
   await page.goto('/');
   const monitor=page.getByRole('region',{name:'Integrations',exact:true});
   const openIntegrations=monitor.getByRole('button',{name:'Set up integrations'});
@@ -558,6 +640,33 @@ test('a tested managed integration is not offered as a new observe-only connecti
 });
 
 for(const [device,width,height] of [['desktop',1180,820],['mobile',390,780]] as const){
+  test(`tour step 2 retains keyboard focus when the launch editor loads late on ${device}`,async({page})=>{
+    await page.setViewportSize({width,height});
+    const f=await setupFixture(page,{engine:true,model:true});
+    let release!:()=>void;
+    const held=new Promise<void>(resolve=>{release=resolve;});
+    await page.route(/\/api\/(library|status)$/,async route=>{await held;await route.fallback();});
+    await page.goto('/');
+    await replay(page);
+    const tour=page.getByRole('region',{name:'Workspace tour'});
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Next'})).toBeFocused();
+    await page.keyboard.press('Enter');
+    const configuration=page.getByRole('region',{name:'Launch configuration'});
+    await expect(configuration).toBeFocused();
+    await expect(configuration.getByRole('heading',{name:'Waiting for the library'})).toBeVisible();
+    release();
+    await expect(configuration.getByRole('heading',{name:'Launch workspace'})).toBeVisible();
+    await expect(configuration).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Back'})).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Next'})).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('region',{name:'Integrations',exact:true})).toBeFocused();
+    expect(f.requests.filter(request=>request.startsWith('POST ')||request.startsWith('Network:'))).toEqual([]);
+  });
+
   test(`keyboard tour follows the real workspace panels on ${device}`,async({page})=>{
     await page.setViewportSize({width,height});
     const f=await setupFixture(page,device==='desktop'?{legacy:true}:{});
