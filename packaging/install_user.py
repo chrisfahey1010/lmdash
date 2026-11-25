@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # Support direct invocation from a source checkout.
 from lmdash.settings import DESKTOP_MARK, Settings, desktop_entries, matches_install, require_outside_checkout
-from lmdash.supervisor import user_manager_available
+from lmdash.supervisor import dashboard_fragment, user_manager_available
 
 
 def quoted(path):
@@ -19,6 +19,16 @@ def quoted(path):
     if any(c in str(path) for c in '\n\r\t%$"\\`'):
         raise SystemExit(f"Unsupported character in installation directory: {path}")
     return f'"{path}"'
+
+
+def effective_fragment(unit: Path) -> Path | None:
+    try:
+        fragment = dashboard_fragment(ROOT)
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    if fragment is not None and (fragment != unit or not unit.is_file() or unit.is_symlink()):
+        raise SystemExit(f"Refusing to shadow the effective lmdash.service fragment: {fragment}")
+    return fragment
 
 
 def install(write_only=False):
@@ -65,7 +75,7 @@ StartupNotify=false
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise SystemExit(f"Refusing to overwrite unrelated file: {path}")
         if not path.exists():
-            changes[path] = (text, None)
+            changes[path] = text
             continue
         existing = path.read_text(encoding="utf-8")
         if not existing.startswith(DESKTOP_MARK + "\n"):
@@ -74,34 +84,32 @@ StartupNotify=false
         # alone isn't authorization to replace another checkout or a custom unit.
         if not matches_install(existing, entries[path]):
             raise SystemExit(f"Refusing to replace a different LMDash checkout or ambiguous entry: {path}")
-        if existing != text:
-            changes[path] = (text, existing)
-    if not write_only and not user_manager_available():
+        # Same-checkout entries are kept byte-for-byte, including local settings.
+    if not user_manager_available():
         print('Desktop integration skipped: no working systemd user manager. Run .venv/bin/python -m lmdash serve.')
         return
+    fragment = effective_fragment(unit)
     settings.initialize()
-    for path, (text, previous) in changes.items():
+    for path, text in changes.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as staged:
             pending = Path(staged.name)
             try:
                 staged.write(text)
                 staged.flush()
-                if previous is None:
-                    os.link(pending, path)
-                else:
-                    if path.is_symlink() or path.read_text(encoding="utf-8") != previous:
-                        raise SystemExit(f"Desktop entry changed during installation: {path}")
-                    os.replace(pending, path)
+                os.link(pending, path)
             finally:
                 pending.unlink(missing_ok=True)
         print(path)
     if not write_only:
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
+        if fragment is None:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
+            if effective_fragment(unit) is None:
+                raise SystemExit(f"Desktop files were written, but lmdash.service was not resolved by the user manager: {unit}")
         print('Desktop integration registered. Open LMDash from the application menu.')
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--write-only", action="store_true")
+    p.add_argument("--write-only", action="store_true", help="Stage files without asking the user manager to reload.")
     install(p.parse_args().write_only)

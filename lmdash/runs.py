@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .adapters import LLAMA_CPP
+from .locks import private_lock_file
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
 from .strata import STRATA
 from .supervisor import Supervisor
@@ -293,10 +294,7 @@ class Runs:
 
     @contextmanager
     def _lock(self):
-        def private_lock(path, flags):
-            return os.open(path, flags | os.O_NOFOLLOW, 0o600)
-
-        with open(self.state_dir / "run.lock", "a+b", opener=private_lock) as lock:
+        with private_lock_file(self.state_dir / "run.lock") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 

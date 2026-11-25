@@ -29,13 +29,18 @@ def require_outside_checkout(*paths: Path) -> None:
             raise ValueError("LMDash configuration, data and state must be outside the checkout.")
 
 
+def unit_identity(checkout: Path) -> tuple[str, str]:
+    return (
+        f"WorkingDirectory={checkout}",
+        f'ExecStart="{checkout / ".venv/bin/python"}" -m lmdash serve',
+    )
+
+
 def desktop_entries() -> dict[Path, tuple[str, str]]:
     """Expected identity fields in the original and current desktop registration."""
     python = CHECKOUT / ".venv/bin/python"
     return {
-        xdg_home("XDG_CONFIG_HOME", ".config") / "systemd/user/lmdash.service": (
-            f"WorkingDirectory={CHECKOUT}", f'ExecStart="{python}" -m lmdash serve',
-        ),
+        xdg_home("XDG_CONFIG_HOME", ".config") / "systemd/user/lmdash.service": unit_identity(CHECKOUT),
         xdg_home("XDG_DATA_HOME", ".local/share") / "applications/lmdash.desktop": (
             f"Path={CHECKOUT}", f'Exec="{python}" -m lmdash open',
         ),
@@ -112,7 +117,9 @@ class Settings:
         require_outside_checkout(
             path.parent, path, data, state,
             *(data / f"library.sqlite3{s}" for s in ("", "-wal", "-shm", "-journal")),
-            *(state / s for s in ("run.json", "run.lock", "maya-configs", "strata-configs")),
+            *(state / s for s in (
+                "run.json", "run.lock", "kokoro.lock", "parakeet.lock", "maya-configs", "strata-configs",
+            )),
         )
         if (path.exists() or path.is_symlink()) and not path.is_file():
             raise ValueError("LMDash configuration must be a regular file.")

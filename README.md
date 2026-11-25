@@ -16,7 +16,7 @@ Requirements for a source build: Linux, Python 3.12, `uv`, Node 22+ and npm. Des
 .venv/bin/python -m lmdash open
 ```
 
-The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. It needs no sudo and does not enable autostart at login. It refuses to replace registrations from a different checkout or with ambiguous ownership; do not delete another installation's files to try a second checkout. Without a working user manager, it skips desktop registration.
+The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. It needs no sudo and does not enable autostart at login. Reinstalling keeps same-checkout registrations as written, including local unit environment settings. The installer and menu launcher refuse conflicting systemd units, drop-ins, or pending unit changes rather than replacing or starting an unverified service. Use foreground mode to try a second checkout or run without a working user manager.
 
 ### Run in the foreground
 

@@ -15,7 +15,9 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
+from .locks import private_lock_file
 from .runs import _bindable, _command, _json_get, _listeners, _owns_listeners, _show
+from .settings import require_outside_checkout, xdg
 
 _NAMES = {
     "higgs": ("Higgs TTS 3", "TTS"),
@@ -341,7 +343,7 @@ def services() -> list[dict]:
     return [_inspect(i) for i in _NAMES]
 
 
-def control(service_id: str, action: str) -> dict:
+def control(service_id: str, action: str, *, state_dir: Path | None = None) -> dict:
     if service_id not in _NAMES or action not in ("start", "stop"):
         raise ValueError("Unknown service or action")
     if service_id == "higgs":
@@ -357,20 +359,22 @@ def control(service_id: str, action: str) -> dict:
         if row["state"] not in (("loading", "running") if action == "start" else ("stopped",)):
             raise RuntimeError(f"{action} could not be verified: {row['detail']}")
         return row
-    spec = _spec(service_id)
     # A wrapper may take minutes to load weights: serialize dashboard mutations,
     # not status probes. Never start a second worker while the first is loading.
-    lockdir = (
-        Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "lmdash"
-    )
+    lockdir = state_dir if state_dir is not None else xdg("XDG_STATE_HOME", ".local/state")
+    if not lockdir.is_absolute():
+        raise ValueError("LMDash state directory must be absolute.")
+    lockpath = lockdir / f"{service_id}.lock"
+    require_outside_checkout(lockdir, lockpath)
     lockdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (lockdir / f"{service_id}.lock").open("a+") as lock:
+    with private_lock_file(lockpath) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(
                 "A speech control operation is already in progress."
             ) from exc
+        spec = _spec(service_id)
         row = _speech(spec)
         if action not in row["actions"]:
             raise RuntimeError(row["detail"])

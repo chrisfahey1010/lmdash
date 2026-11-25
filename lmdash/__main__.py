@@ -5,12 +5,14 @@ import json
 import os
 import subprocess
 import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-from .settings import Settings, gpu_info
+from .settings import Settings, gpu_info, matches_install, unit_identity
+from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,7 +48,7 @@ def assemble(settings: Settings):
             supervisor=Supervisor.detect(),
         ),
         services=services if settings.legacy else lambda: [],
-        control=control if settings.legacy else None,
+        control=partial(control, state_dir=settings.state) if settings.legacy else None,
         gpu=gpu_info,
     )
 
@@ -73,8 +75,20 @@ def serve(settings: Settings):
 
 
 def open_dashboard(url, browser):
+    if not user_manager_available():
+        raise SystemExit('No working systemd user manager. Run .venv/bin/python -m lmdash serve.')
+    try:
+        fragment = dashboard_fragment(ROOT)
+        if fragment is None:
+            raise RuntimeError(f'{DASHBOARD_UNIT} is not registered for this checkout.')
+        if fragment.is_symlink() or not fragment.is_file() or not matches_install(
+            fragment.read_text(encoding='utf-8'), unit_identity(ROOT)
+        ):
+            raise RuntimeError(f'Refusing to start {DASHBOARD_UNIT}: effective fragment is not owned by this checkout.')
+    except (OSError, RuntimeError, UnicodeError) as exc:
+        raise SystemExit(f'{exc} Run .venv/bin/python -m lmdash serve.') from exc
     subprocess.run(
-        ["systemctl", "--user", "start", "lmdash.service"], check=True, timeout=35
+        ["systemctl", "--user", "start", DASHBOARD_UNIT], check=True, timeout=35
     )
     opener = build_opener(ProxyHandler({}))
     deadline = time.monotonic() + 40

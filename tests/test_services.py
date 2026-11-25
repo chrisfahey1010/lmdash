@@ -237,3 +237,101 @@ def test_missing_integrations_do_not_advertise_start_or_stop(tmp_path, monkeypat
     ]:
         with pytest.raises(ValueError):
             speech.control(service_id, verb)
+
+
+@pytest.fixture
+def speech_lock_profile(tmp_path, monkeypatch):
+    from lmdash import services
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('PATH', str(tmp_path / 'empty-bin'))
+    for name in ('CONFIG', 'DATA', 'STATE'):
+        monkeypatch.setenv(f'XDG_{name}_HOME', str(tmp_path / name.lower()))
+    config = tmp_path / 'config/lmdash/config.toml'
+    config.parent.mkdir(parents=True)
+    config.write_text('')  # An existing legacy profile enables compatibility controls.
+    monkeypatch.setattr(services, '_spec', lambda service: service)
+    monkeypatch.setattr(services, '_speech', lambda _: {'actions': [], 'detail': 'fixture stopped control'})
+    return services
+
+
+def test_assembled_speech_control_uses_validated_profile_state(tmp_path, monkeypatch, speech_lock_profile):
+    from lmdash.__main__ import assemble
+    from lmdash.settings import Settings
+
+    settings = Settings.load()
+    backend = assemble(settings)
+    monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'unrelated'))
+    with pytest.raises(RuntimeError, match='fixture stopped control'):
+        backend.control('kokoro', 'start')
+    assert (settings.state / 'kokoro.lock').is_file()
+    assert not (tmp_path / 'unrelated').exists()
+
+
+@pytest.mark.parametrize('value', ['', 'relative'])
+def test_compatibility_speech_control_uses_xdg_fallback(tmp_path, monkeypatch, speech_lock_profile, value):
+    monkeypatch.setenv('XDG_STATE_HOME', value)
+    with pytest.raises(RuntimeError, match='fixture stopped control'):
+        speech_lock_profile.control('kokoro', 'start')
+    assert (tmp_path / 'home/.local/state/lmdash/kokoro.lock').is_file()
+    assert not (tmp_path / value / 'lmdash').exists()
+
+
+def test_speech_lock_is_created_private_even_with_permissive_umask(tmp_path, speech_lock_profile):
+    import stat
+
+    old_mask = os.umask(0)
+    try:
+        with pytest.raises(RuntimeError, match='fixture stopped control'):
+            speech_lock_profile.control('kokoro', 'start')
+    finally:
+        os.umask(old_mask)
+    lock = tmp_path / 'state/lmdash/kokoro.lock'
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    assert stat.S_IMODE(lock.parent.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize('kind', ['world-readable', 'symlink', 'fifo', 'directory'])
+def test_speech_control_rejects_unsafe_existing_lock(tmp_path, speech_lock_profile, kind):
+    import stat
+
+    lock = tmp_path / 'state/lmdash/parakeet.lock'
+    lock.parent.mkdir(parents=True, mode=0o700)
+    if kind == 'world-readable':
+        lock.touch()
+        lock.chmod(0o644)
+    elif kind == 'symlink':
+        lock.symlink_to(tmp_path / 'never-create-me')
+    elif kind == 'fifo':
+        os.mkfifo(lock, 0o600)
+    else:
+        lock.mkdir(mode=0o700)
+    before = lock.lstat()
+    with pytest.raises(RuntimeError, match='private regular lock'):
+        speech_lock_profile.control('parakeet', 'start')
+    after = lock.lstat()
+    assert (after.st_ino, stat.S_IMODE(after.st_mode)) == (before.st_ino, stat.S_IMODE(before.st_mode))
+    assert not (tmp_path / 'never-create-me').exists()
+
+
+@pytest.mark.parametrize('kind', ['state-directory', 'lock-file'])
+def test_speech_state_rejects_symlink_escape_into_checkout(tmp_path, monkeypatch, speech_lock_profile, kind):
+    from lmdash import settings
+
+    checkout = tmp_path / 'synthetic-checkout'
+    checkout.mkdir()
+    monkeypatch.setattr(settings, 'CHECKOUT', checkout)
+    state = tmp_path / 'state/lmdash'
+    state.parent.mkdir()
+    if kind == 'state-directory':
+        state.symlink_to(checkout, target_is_directory=True)
+    else:
+        state.mkdir()
+        (state / 'kokoro.lock').symlink_to(checkout / 'kokoro.lock')
+
+    with pytest.raises(ValueError, match='outside the checkout'):
+        speech_lock_profile.control('kokoro', 'start')
+    with pytest.raises(ValueError, match='outside the checkout'):
+        settings.Settings.load()
+    assert not list(checkout.iterdir())
