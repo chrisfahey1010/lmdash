@@ -2,7 +2,7 @@
 
 import shlex
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -14,6 +14,9 @@ from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
 from .strata import STRATA
 from .telemetry import ram_info
+
+if TYPE_CHECKING:
+    from .setup_dashboard import SetupDashboard
 
 
 class Input(BaseModel):
@@ -50,7 +53,16 @@ class Add(Input):
     path: str = Field(min_length=1, max_length=4096)
 
 
-def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI:
+class SetupPort(Input):
+    port: int = Field(ge=1024, le=65535)
+
+
+class SetupEngine(Input):
+    candidate_id: str = Field(min_length=1, max_length=32)
+
+
+def create_app(*, backend, port: int, static_dir: Path | None = None,
+               setup: 'SetupDashboard | None' = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
@@ -145,6 +157,27 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         if supervisor := getattr(getattr(backend, 'runs', None), 'supervisor', None):
             supervisor.require()
 
+    def setup_controller():
+        if setup is None:
+            raise HTTPException(404, 'Local setup is unavailable.')
+        return setup
+
+    @app.get('/api/setup/status')
+    def setup_status():
+        return setup_controller().status()
+
+    @app.post('/api/setup/engine')
+    def setup_engine(data: SetupEngine):
+        return setup_controller().register_engine(data.candidate_id)
+
+    @app.post('/api/setup/test-connection')
+    def setup_test_connection(data: SetupPort):
+        return setup_controller().test_connection(data.port)
+
+    @app.post('/api/setup/connect')
+    def setup_connect(data: SetupPort):
+        return setup_controller().connect(data.port)
+
     @app.get("/api/library")
     def library():
         models, engines = backend.engines.library()
@@ -158,11 +191,17 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/library/scan")
     def scan():
-        return {"result": backend.library.scan()}
+        result = backend.library.scan()
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"result": result}
 
     @app.post("/api/library/add")
     def add(data: Add):
-        return {"model": backend.library.add(data.path)}
+        model = backend.library.add(data.path)
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"model": model}
 
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
@@ -244,8 +283,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         require_supervision()
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
-            if saved.model_id.startswith(f'{STRATA}:') and 'port' not in saved.options:
-                # Older Strata runs did not persist their inherited port in options.
+            adapter = backend.engines.engine_for(saved.model_id)
+            if adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
+                # An omitted option inherited the launch-time default, not today's.
                 saved.options['port'] = previous_port
             return command(saved.model_id, saved.options, saved.engine)
         return backend.runs.restore(
@@ -275,6 +315,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             result["supervisor"] = supervisor.describe()
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
+        if setup is not None and (observation := setup.observation()) is not None:
+            result['observation'] = observation
         return result
 
     @app.post("/api/services/{service_id}/{action}")
