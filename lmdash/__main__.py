@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-from .settings import Settings, gpu_info, matches_install, unit_identity
+from .settings import ProfilePaths, Settings, gpu_info, matches_install, unit_identity
 from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +24,7 @@ def assemble(settings: Settings):
     from .maya import Maya, STANDALONE_PORT as MAYA_PORT
     from .runs import Runs
     from .services import control, services
+    from .setup_dashboard import SetupDashboard
     from .strata import Strata
     from .supervisor import Supervisor
 
@@ -34,11 +35,17 @@ def assemble(settings: Settings):
     lib = Library(settings.data / "library.sqlite3", settings.root, **llama_policy)
     if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.models():
         lib.scan()
-    engines: list[Engine] = [LlamaCpp(lib, settings.binary, **llama_policy)]
+    llama = LlamaCpp(lib, settings.binary, **llama_policy)
+    engines: list[Engine] = [llama]
     if settings.strata_binary is not None:
         engines.append(Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"))
     if settings.maya_root is not None:
         engines.append(Maya(settings.maya_root, config_dir=settings.state / "maya-configs"))
+    supervisor = Supervisor.detect()
+    setup = SetupDashboard(
+        paths=ProfilePaths(settings.config_path, settings.data, settings.state),
+        port=settings.port, library=lib, llama=llama, supervisor=supervisor,
+    )
     return SimpleNamespace(
         root=settings.root,
         library=lib,
@@ -47,8 +54,9 @@ def assemble(settings: Settings):
             settings.state, default_port=settings.inference_port,
             observed_ports=(8090, MAYA_PORT) if settings.legacy else (),
             legacy_observation=settings.legacy,
-            supervisor=Supervisor.detect(),
+            supervisor=supervisor,
         ),
+        setup=setup,
         services=services if settings.legacy else lambda: [],
         control=partial(control, state_dir=settings.state) if settings.legacy else None,
         gpu=gpu_info,
@@ -65,7 +73,8 @@ def serve(settings: Settings):
         raise SystemExit(
             "Missing web build. Run npm --prefix web ci && npm --prefix web run build."
         )
-    app = create_app(backend=assemble(settings), port=settings.port, static_dir=dist)
+    backend = assemble(settings)
+    app = create_app(backend=backend, port=settings.port, static_dir=dist, setup=backend.setup)
     uvicorn.run(
         app,
         host="127.0.0.1",

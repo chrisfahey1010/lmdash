@@ -89,8 +89,9 @@ def running_dashboard(tmp_path, env):
 
 def write_profile(env, port, inference_port, extra=''):
     path = Path(env['XDG_CONFIG_HOME']) / 'lmdash/config.toml'
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     path.write_text(f'version = 1\nport = {port}\ninference_port = {inference_port}\n{extra}')
+    path.chmod(0o600)
     return path
 
 
@@ -115,6 +116,11 @@ def test_blank_profile_starts_without_scanning_or_probing(tmp_path):
             assert catalog['root'] is None
             assert not catalog['engine']['available']
             assert set(catalog['engines']) <= {'llama.cpp'}
+            setup = local_json(url + '/api/setup/status')
+            assert setup['version'] == 1 and setup['legacy'] is False
+            assert setup['engine']['state'] in {'not_configured', 'candidate'}
+            assert setup['model']['state'] == 'not_configured' and setup['observation'] is None
+            assert setup['supervisor']['available'] is False
             for _ in range(2):
                 status = local_json(url + '/api/status')
                 assert status['run']['state'] == 'conflict' and status['run']['port'] == inference_port
