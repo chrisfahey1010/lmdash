@@ -80,6 +80,86 @@ def test_versioned_config_does_not_inherit_workstation_defaults(tmp_path, monkey
     assert settings.port == 7922 and settings.inference_port == 7923
 
 
+def test_first_config_remains_readable_if_writer_is_killed_at_publication(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    import sys
+
+    from lmdash.settings import profile_directory, read_config_file
+
+    config = private_xdg(tmp_path, monkeypatch)
+    config.parent.mkdir(parents=True, mode=0o700)
+    # Kill the writer at the first Python trace event after the kernel adds
+    # the public name: no opportunity to unlink a second name or fsync the dir.
+    writer = '''
+import os, signal, sys
+from pathlib import Path
+from lmdash import settings
+
+config = Path(sys.argv[1])
+
+def trace(frame, event, arg):
+    if frame.f_globals is not vars(settings):
+        return None
+    if config.exists():
+        os.kill(os.getpid(), signal.SIGKILL)
+    return trace
+
+with settings.profile_directory(config.parent) as directory:
+    sys.settrace(trace)
+    settings.publish_private(config, directory, b'version = 1\\n')
+'''
+    result = subprocess.run([sys.executable, '-B', '-S', '-c', writer, str(config)],
+                            cwd=Path(__file__).resolve().parents[1], timeout=5, capture_output=True)
+    assert result.returncode == -signal.SIGKILL, result.stderr
+    with profile_directory(config.parent) as directory:
+        snapshot = read_config_file(config.name, directory=directory, private=True)
+    assert snapshot is not None and snapshot.raw == b'version = 1\n'
+    assert list(config.parent.iterdir()) == [config]
+
+
+def test_concurrent_first_config_publication_keeps_one_writer(tmp_path, monkeypatch):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from lmdash.settings import ConfigChanged, profile_directory, publish_private, read_config_file
+
+    config = private_xdg(tmp_path, monkeypatch)
+    config.parent.mkdir(parents=True, mode=0o700)
+    payloads = [b'version = 1\nport = 23001\n', b'version = 1\nport = 23002\n']
+    staged = Barrier(2, timeout=5)
+    synced = []
+    fsync = os.fsync
+    with profile_directory(config.parent) as directory:
+        def sync(fd):
+            fsync(fd)
+            if fd == directory:
+                snapshot = read_config_file(config.name, directory=directory, private=True)
+                assert snapshot is not None
+                synced.append(snapshot.raw)
+            else:
+                staged.wait()
+
+        monkeypatch.setattr(os, 'fsync', sync)
+
+        def write(raw):
+            try:
+                publish_private(config, directory, raw)
+            except ConfigChanged:
+                return None
+            return raw
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(write, payloads))
+        assert outcomes.count(None) == 1
+        winner, = (value for value in outcomes if value is not None)
+        assert synced == [winner]
+        snapshot = read_config_file(config.name, directory=directory, private=True)
+        assert snapshot is not None and snapshot.raw == winner
+    assert list(config.parent.iterdir()) == [config]
+
+
 @pytest.mark.parametrize("value", ["", "relative-xdg"])
 def test_blank_and_relative_xdg_use_safe_absolute_home_defaults(tmp_path, monkeypatch, value):
     from lmdash.settings import Settings

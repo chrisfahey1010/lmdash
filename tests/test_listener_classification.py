@@ -146,6 +146,75 @@ def test_argument_and_registration_name_alone_do_not_identify_listener(proc, tmp
     assert endpoints.classify_listener(endpoint, registered_binary=alias) is ListenerKind.RUNNING_SERVER
 
 
+@pytest.mark.parametrize('registration', ['implicit_path', 'missing_file', 'explicit'])
+def test_doctor_only_uses_explicit_registration_for_the_selected_listener(proc, tmp_path, monkeypatch, capsys,
+                                                                        registration):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import json
+    from threading import Thread
+
+    from lmdash.settings import Settings
+    from lmdash.setup import cli
+
+    binary = tmp_path / 'unrelated-executable'
+    binary.write_text('#!/bin/sh\nexit 99\n')
+    binary.chmod(0o700)
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    (bindir / 'llama-server').symlink_to(binary)
+    monkeypatch.setenv('PATH', str(bindir))
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    for name in ('CONFIG', 'DATA', 'STATE'):
+        monkeypatch.setenv(f'XDG_{name}_HOME', str(tmp_path / name.lower()))
+
+    received = []
+
+    class Models(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append((self.headers['Host'], self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"private-model-sentinel"}]}')
+
+        def log_message(self, format, *args):
+            pass
+
+    with HTTPServer(('127.0.0.1', 0), Models) as server, socket.socket() as unselected:
+        port = server.server_port
+        unselected.bind(('127.0.0.1', 0))
+        unselected.listen()
+        config = tmp_path / 'config/lmdash/config.toml'
+        config.parent.mkdir(parents=True, mode=0o700)
+        value = tmp_path / 'missing' if registration == 'missing_file' else binary
+        raw = f'observe_llm_port = {port}\ncomfyui_port = {unselected.getsockname()[1]}\n'
+        if registration != 'implicit_path':
+            raw += f'llama_binary = {json.dumps(str(value))}\n'
+        config.write_text(raw)
+        config.chmod(0o600)
+        assert Settings.load().binary == value  # Retain the effective legacy runtime setting.
+        _write_tcp(proc, 101, port=port)
+        _holder(proc, 22, binary, 101)
+
+        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        thread.start()
+        try:
+            cli(['doctor', '--json', '--check-endpoint', 'observe-llm'])
+            output = capsys.readouterr().out
+            checks = json.loads(output)['checks']
+            assert checks.get('comfyui_port', {}).get('reason') == 'endpoint_configured_not_checked', checks
+            assert not select([unselected], [], [], 0)[0]
+            assert 'private-model-sentinel' not in output
+            if registration == 'explicit':
+                assert checks['observe_llm_port']['reason'] == 'models_listed'
+                assert received == [(f'127.0.0.1:{port}', '/v1/models')]
+            else:
+                assert received == []
+                assert checks['observe_llm_port']['reason'] == 'unidentified_listener'
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
 def test_socket_activation_wins_over_identified_inherited_fd(proc, tmp_path, monkeypatch):
     _write_tcp(proc, 101)
     _holder(proc, 22, tmp_path / "ollama", 101)

@@ -35,13 +35,14 @@ def inputs(tmp_path):
     return binary, dict(path=str(path), mtp="absent", available=True, projectors=[])
 
 
-def test_verified_9b_argv(inputs):
+@pytest.mark.parametrize('layers', ['all', '00'])
+def test_verified_9b_argv(inputs, layers):
     from lmdash.engine import build_argv
     binary, model = inputs
-    assert build_argv(binary, model, BASELINE) == [
+    assert build_argv(binary, model, dict(BASELINE, gpu_layers=layers)) == [
         str(binary), "-m", model["path"], "--alias", "Qwen3.5-9B-Uncensored",
         "-c", "65000", "-ctk", "q4_0", "-ctv", "q4_0", "--jinja", "--reasoning",
-        "off", "--reasoning-preserve", "-ngl", "all", "-np", "1", "--temp", "1.0",
+        "off", "--reasoning-preserve", "-ngl", layers, "-np", "1", "--temp", "1.0",
         "--top-k", "20", "--top-p", "0.95", "--min-p", "0", "--repeat-penalty",
         "1.0", "-fa", "on", "--metrics", "--cors-origins", "localhost", "--host",
         "127.0.0.1", "--port", "8080",
@@ -85,19 +86,22 @@ def test_basic_launch_uses_known_advertised_aliases(inputs):
     ]
 
 
-@pytest.mark.parametrize('missing', [None, '--offline', '--device', '--no-kv-offload', '--no-op-offload'])
-def test_pinned_cpu_build_requires_explicit_cpu_and_offline_flags(inputs, missing):
+@pytest.mark.parametrize('layers', ['0', '00', '000', '0000'])
+@pytest.mark.parametrize('missing', [None, '--offline', '--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'])
+def test_pinned_cpu_build_requires_explicit_cpu_and_offline_flags(inputs, missing, layers):
     from lmdash.engine import build_argv
 
     binary, model = inputs
     pinned = ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj']
     fake_build(binary, [flag for flag in [*CORE_FLAGS, *STARTER_FLAGS, *pinned] if flag != missing])
     binary.write_text(binary.read_text().replace('test (build 1)', '1.0.0-dev (build 12359, commit b1b770d90)'))
+    options = dict(BASIC, gpu_layers=layers)
     if missing:
         with pytest.raises(ValueError, match=f'Unsupported.*{missing}'):
-            build_argv(binary, model, BASIC, basic=True)
+            build_argv(binary, model, options, basic=True)
         return
-    argv = build_argv(binary, model, BASIC, basic=True)
+    argv = build_argv(binary, model, options, basic=True)
+    assert argv[argv.index('-ngl') + 1] == layers
     assert argv[argv.index('--device') + 1] == 'none'
     assert {'--offline', '--no-kv-offload', '--no-op-offload', '--no-mmproj'} <= set(argv)
 

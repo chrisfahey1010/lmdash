@@ -1,13 +1,31 @@
 """Construct local llama-server argv. This module does not launch inference."""
+from collections.abc import Iterator
 from functools import lru_cache
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
-from typing import Any
+from typing import Any, NamedTuple
 
 STARTER_VERSION = 'version: 1.0.0-dev (build 12359, commit b1b770d90)'
+
+
+def _version_line(output: str) -> str:
+    lines = [s.strip() for s in output.splitlines() if s.strip()]
+    return next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
+
+
+def _help_options(output: str) -> tuple[set[str], bool]:
+    flags, mtp_type = set(), False
+    for line in output.splitlines():
+        # Only recognize declarations, not flags casually mentioned in help prose.
+        if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line.lstrip()):
+            names = re.findall(r'-[\w-]+', declaration[1])
+            flags.update(names)
+            if '--spec-type' in names:
+                mtp_type = bool(re.search(r'(?<![\w-])draft-mtp(?![\w-])', line))
+    return flags, mtp_type and '--spec-draft-n-max' in flags
 
 
 @lru_cache(maxsize=16)
@@ -19,21 +37,11 @@ def _probe(path, fingerprint):
                                 timeout=6, check=True, text=True, errors='replace')
         return result.stdout
 
-    version_text, help_text = run('--version'), run('--help')
-    lines = [s.strip() for s in version_text.splitlines() if s.strip()]
-    version = next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
-    flags, mtp_type = set(), False
-    for line in help_text.splitlines():
-        # Only recognize declarations, not flags casually mentioned in help prose.
-        declaration = re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line)
-        if declaration:
-            names = re.findall(r'-[\w-]+', declaration[1])
-            flags.update(names)
-            if '--spec-type' in names:
-                mtp_type = bool(re.search(r'(?<![\w-])draft-mtp(?![\w-])', line))
+    version = _version_line(run('--version'))
+    flags, mtp = _help_options(run('--help'))
     if not flags or not version:
         raise ValueError('llama-server returned no recognizable version or option declarations.')
-    return version, tuple(sorted(flags)), mtp_type and '--spec-draft-n-max' in flags
+    return version, tuple(sorted(flags)), mtp
 
 
 def capabilities(binary: Path) -> dict:
@@ -153,6 +161,49 @@ def _model_options(model, o, caps, *, basic):
         yield 'reasoning effort', '--reasoning-effort', effort
 
 
+class _BasicFlag(NamedTuple):
+    feature: str
+    names: tuple[str, ...]
+    value: str | int | None = None
+    required: bool = True
+
+
+def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | None = None,
+                 options: dict | None = None) -> Iterator[_BasicFlag]:
+    """Semantic flags, in launch order. Registration checks the same requirements."""
+    o = {} if options is None else options
+    # Never infer model identity, loopback address, context, or offload from defaults.
+    yield _BasicFlag('local model file', ('-m', '--model'), model_path)
+    yield _BasicFlag('served alias', ('--alias',), o.get('alias'))
+    yield _BasicFlag('loopback binding', ('--host',), '127.0.0.1')
+    yield _BasicFlag('inference port', ('--port',), o.get('port'))
+    yield _BasicFlag('context length', ('-c', '--ctx-size'), o.get('context'))
+    yield _BasicFlag('GPU layers', ('-ngl', '--gpu-layers', '--n-gpu-layers'), o.get('gpu_layers'))
+
+    # The tested starter promises explicit CPU, text-only, and offline settings.
+    # Other builds can retain their own device, networking, slot, and UI defaults.
+    if cpu:
+        yield _BasicFlag('disable device offload', ('--device', '-dev'), 'none', pinned)
+        yield _BasicFlag('disable KV offload', ('--no-kv-offload', '-nkvo'), required=pinned)
+        yield _BasicFlag('disable operation offload', ('--no-op-offload',), required=pinned)
+    if pinned and text_only:
+        yield _BasicFlag('text-only mode', ('--no-mmproj',))
+    yield _BasicFlag('parallel slots', ('-np', '--parallel'), 1, False)
+    yield _BasicFlag('inference threads', ('-t', '--threads'), 4, False)
+    yield _BasicFlag('batch threads', ('-tb', '--threads-batch'), 4, False)
+    yield _BasicFlag('HTTP threads', ('--threads-http',), 2, False)
+    yield _BasicFlag('offline mode', ('--offline',), required=pinned)
+    yield _BasicFlag('disable bundled web UI', ('--no-webui', '--no-ui'), required=False)
+
+
+def supports_basic_cpu_launch(version_output: str, help_output: str) -> bool:
+    """Check an approved probe's output against the basic text-only CPU policy."""
+    version = _version_line(version_output)
+    flags, _ = _help_options(help_output)
+    policy = _basic_flags(pinned=version == STARTER_VERSION, cpu=True, text_only=True)
+    return bool(version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
+
+
 def _basic_argv(executable, model, o, caps):
     argv, flags = [executable], set(caps['flags'])
     pinned = caps.get('version') == STARTER_VERSION
@@ -169,30 +220,13 @@ def _basic_argv(executable, model, o, caps):
                 f'Unsupported llama-server feature: {feature}. This build does not advertise {" or ".join(names)}.'
             )
 
-    # The model/identity and the configured loopback port, context and offload
-    # must not be inferred from upstream defaults (offload can default to auto).
-    add('local model file', model['path'], '-m', '--model')
-    add('served alias', o['alias'], '--alias')
-    add('loopback binding', '127.0.0.1', '--host')
-    add('inference port', o['port'], '--port')
-    add('context length', o['context'], '-c', '--ctx-size')
-    add('GPU layers', o['gpu_layers'], '-ngl', '--gpu-layers', '--n-gpu-layers')
-
-    # The tested prebuilt CPU release promises explicit CPU and offline flags.
-    # Other builds can use documented core flags, but may retain their own
-    # device, networking, slot, thread, and UI defaults.
-    if o['gpu_layers'] == '0':
-        add('disable device offload', 'none', '--device', '-dev', required=pinned)
-        add('disable KV offload', None, '--no-kv-offload', '-nkvo', required=pinned)
-        add('disable operation offload', None, '--no-op-offload', required=pinned)
-    if pinned and not o['projector']:
-        add('text-only mode', None, '--no-mmproj')
-    add('parallel slots', 1, '-np', '--parallel', required=False)
-    add('inference threads', 4, '-t', '--threads', required=False)
-    add('batch threads', 4, '-tb', '--threads-batch', required=False)
-    add('HTTP threads', 2, '--threads-http', required=False)
-    add('offline mode', None, '--offline', required=pinned)
-    add('disable bundled web UI', None, '--no-webui', '--no-ui', required=False)
+    # Every validated numeric spelling of zero needs the same CPU protections;
+    # leave the caller's literal value in the argv and saved options.
+    layers = o['gpu_layers']
+    cpu = layers != 'all' and int(layers) == 0
+    for item in _basic_flags(pinned=pinned, cpu=cpu, text_only=not o['projector'],
+                             model_path=model['path'], options=o):
+        add(item.feature, item.value, *item.names, required=item.required)
 
     for key, label, *names in (
         ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),

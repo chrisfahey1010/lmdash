@@ -130,7 +130,7 @@ def test_engine_preview_does_not_execute_and_apply_validates(profile):
 printf '%s\n' "$1" >> "{marker}"
 case "$1" in
     --version) echo 'version: private-binary-output' ;;
-    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--host' '--port' ;;
+    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--alias' '--host' '--port' ;;
     *) exit 5 ;;
 esac
 ''')
@@ -147,6 +147,46 @@ esac
     assert Settings.load().binary == binary
     assert 'private-binary-output' not in applied.stdout + applied.stderr
     assert str(binary) not in planned.stdout + applied.stdout + applied.stderr
+
+
+@pytest.mark.parametrize('pinned,missing', [
+    (False, '--alias'), (False, None), (True, None), (True, '--device'),
+    (True, '--no-kv-offload'), (True, '--no-op-offload'), (True, '--no-mmproj'), (True, '--offline'),
+])
+def test_cli_engine_registration_matches_basic_launch_requirements(profile, pinned, missing):
+    binary = profile / 'fixture-server'
+    version = ('version: 1.0.0-dev (build 12359, commit b1b770d90)' if pinned else
+               'version: 0.1.2-dev (build 10523, commit d59d455fd)')
+    gpu_flag = '-ngl' if pinned or missing else '--n-gpu-layers'
+    flags = ['--model', '--alias', '--ctx-size', gpu_flag, '--host', '--port']
+    if pinned:
+        flags += ['-np', '--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj', '--offline']
+    if missing == '--alias':
+        # Parallel slots aren't a substitute for a served alias. A mention of
+        # the flag in help prose is not an option declaration, either.
+        flags += ['-np', 'Configure the served name using --alias.']
+    names = ' '.join(f"'{flag}'" for flag in flags if flag != missing)
+    binary.write_text(f'''#!/bin/sh
+case "$1" in
+    --version) printf '%s\\n' 'build metadata' '{version}' ;;
+    --help) printf '%s\\n' {names} ;;
+    *) exit 5 ;;
+esac
+''')
+    binary.chmod(0o700)
+    config = profile / 'config/lmdash/config.toml'
+    planned = cli('setup', 'plan', '--json', '--llama-binary', binary)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    applied = cli('setup', 'apply', '--json', json.loads(planned.stdout)['plan_id'])
+    checks = json.loads(applied.stdout)['checks']
+    if missing:
+        assert applied.returncode == 2, applied.stdout + applied.stderr
+        assert checks['llama_binary']['reason'] == 'engine_candidate_unsupported'
+        assert not config.exists()
+    else:
+        assert applied.returncode == 0, applied.stdout + applied.stderr
+        assert checks['llama_binary']['reason'] == 'engine_capabilities_verified'
+        assert config.is_file()
 
 
 def test_browser_engine_candidates_do_not_trust_path_or_cli_receipts(profile):
@@ -320,7 +360,7 @@ if [ -n "$EXAMPLE_API_KEY" ] || [ "$PATH" = "{profile / 'bin'}" ]; then
 fi
 case "$1" in
     --version) echo 'version: 12359' ;;
-    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--host' '--port' ;;
+    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--alias' '--host' '--port' ;;
     *) exit 5 ;;
 esac
 ''')
@@ -362,7 +402,7 @@ def test_reapplying_configured_engine_plan_does_not_probe_twice(profile):
 printf '%s\n' "$1" >> "{marker}"
 case "$1" in
     --version) echo 'version: 1' ;;
-    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--host' '--port' ;;
+    --help) printf '%s\n' '-m, --model' '-c, --ctx-size' '-ngl, --gpu-layers' '-np, --parallel' '--alias' '--host' '--port' ;;
     *) exit 5 ;;
 esac
 ''')

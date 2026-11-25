@@ -1,5 +1,7 @@
 """Machine-local configuration and low-cost, read-only AMD VRAM telemetry."""
 
+import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -200,6 +202,20 @@ def locked_config(paths: ProfilePaths, *, create: bool = False):
         yield directory
 
 
+def _rename_noreplace(directory: int, source: str, destination: str) -> None:
+    """Atomically move one directory entry without replacing any existing name."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, 'Atomic no-clobber rename is unavailable.') from exc
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    renameat2.restype = ctypes.c_int
+    rename_noreplace = 1  # Linux RENAME_NOREPLACE
+    if renameat2(directory, os.fsencode(source), directory, os.fsencode(destination), rename_noreplace):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), destination)
+
+
 def publish_private(path: Path, directory: int, raw: bytes, *, expected: FileSnapshot | None = None,
                     private_dir: bool = False) -> None:
     """Durably publish a complete private file, with no overwrite on first creation."""
@@ -216,10 +232,9 @@ def publish_private(path: Path, directory: int, raw: bytes, *, expected: FileSna
                 raise ConfigChanged('Profile directory changed during write.')
         if expected is None:
             try:
-                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                _rename_noreplace(directory, name, path.name)
             except FileExistsError as exc:
                 raise ConfigChanged('Configuration appeared during write.') from exc
-            os.unlink(name, dir_fd=directory)
         else:
             if read_config_file(path.name, directory=directory) != expected:
                 raise ConfigChanged('Configuration changed during write.')
@@ -246,6 +261,8 @@ class Settings:
     maya_root: Path | None
     observe_llm_port: int | None = None
     comfyui_port: int | None = None
+    # Unlike the effective runtime binary, this never comes from legacy discovery.
+    registered_llama_binary: Path | None = None
 
     @property
     def legacy(self):
@@ -310,11 +327,12 @@ class Settings:
         def optional_port(key):
             return validate_port(cfg[key], key) if key in cfg else None
 
+        llama_binary = configured("llama_binary")
         return cls(
             config_path=path,
             version=version,
             root=configured("model_root"),
-            binary=configured("llama_binary"),
+            binary=llama_binary,
             data=data,
             state=state,
             port=validate_port(cfg.get("port", 7878), "Dashboard"),
@@ -323,6 +341,7 @@ class Settings:
             maya_root=configured("maya_root"),
             observe_llm_port=optional_port('observe_llm_port'),
             comfyui_port=optional_port('comfyui_port'),
+            registered_llama_binary=llama_binary if 'llama_binary' in cfg else None,
         )
 
 

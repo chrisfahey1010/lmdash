@@ -21,6 +21,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal, cast
 
+from .engine import supports_basic_cpu_launch
 from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, Settings,
                        locked_config, merge_config, profile_directory, publish_private,
                        read_config_file, validate_port)
@@ -196,8 +197,6 @@ class SetupChoices:
                 for item in fields(self) if (value := getattr(self, item.name)) is not None}
 
 
-_CORE_FLAGS = (('-m', '--model'), ('-c', '--ctx-size'), ('-ngl', '--gpu-layers'),
-               ('-np', '--parallel'), ('--host',), ('--port',))
 EngineCandidateId = Literal['configured', 'pinned', 'system', 'system_local']
 _PACKAGE_BINARIES = {'system': Path('/usr/bin/llama-server'), 'system_local': Path('/usr/local/bin/llama-server')}
 _PINNED_BINARY = 'engines/llama-b12359/llama-server'
@@ -241,11 +240,10 @@ def _safe_engine_path(path: Path, *, owner: int | None) -> bool:
         return False
 
 
-def _candidate_paths(settings: Settings, raw: bytes | None) -> dict[str, Path]:
+def _candidate_paths(settings: Settings) -> dict[str, Path]:
     candidates = {'pinned': settings.data / _PINNED_BINARY, **_PACKAGE_BINARIES}
-    # An implicit legacy PATH fallback isn't an explicitly registered executable.
-    if settings.binary is not None and raw is not None and 'llama_binary' in tomllib.loads(raw.decode('utf-8')):
-        candidates['configured'] = settings.binary
+    if settings.registered_llama_binary is not None:
+        candidates['configured'] = settings.registered_llama_binary
     return candidates
 
 
@@ -265,7 +263,7 @@ def engine_candidates(*, paths: ProfilePaths | None = None) -> dict[str, Check]:
     paths.validate()
     raw = _raw(_snapshot(paths))
     return {candidate: _trusted_candidate(candidate, path)[0]
-            for candidate, path in _candidate_paths(Settings.parse(paths, raw), raw).items()}
+            for candidate, path in _candidate_paths(Settings.parse(paths, raw)).items()}
 
 
 def _engine_output(path: Path, fd: int, option: str) -> str:
@@ -336,12 +334,7 @@ def _confirm_binary(path: Path, identity: tuple[int, ...]) -> Check:
         return Check('unsupported', 'engine_probe_timed_out', 'choose_engine')
     except (ValueError, subprocess.SubprocessError):
         return Check('unsupported', 'engine_candidate_unsupported', 'choose_engine')
-    # Match option declarations, not examples or prose mentions in the help text.
-    flags = set()
-    for line in help_text.splitlines():
-        if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line.lstrip()):
-            flags.update(re.findall(r'-[\w-]+', declaration[1]))
-    if not version.strip() or not all(any(flag in flags for flag in choices) for choices in _CORE_FLAGS):
+    if not supports_basic_cpu_launch(version, help_text):
         return Check('unsupported', 'engine_candidate_unsupported', 'choose_engine')
     return Check('available', 'engine_capabilities_verified')
 
@@ -438,7 +431,7 @@ def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: En
         identity = None
         binary = None
         if candidate_id is not None:
-            selected = _candidate_paths(settings, raw).get(candidate_id)
+            selected = _candidate_paths(settings).get(candidate_id)
             if selected is None:
                 return _issue('plan', 'llama_binary', 'needs_input', 'engine_candidate_missing', 'choose_engine')
             checks['llama_binary'], binary, identity = _trusted_candidate(candidate_id, selected)
@@ -544,7 +537,7 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
     if choices.llama_binary is not None:
         candidate_id = receipt['candidate_id']
         if candidate_id is not None:
-            selected = _candidate_paths(settings, raw).get(candidate_id)
+            selected = _candidate_paths(settings).get(candidate_id)
             if selected is None or selected != choices.llama_binary:
                 return _stale()
             check, binary, identity = _trusted_candidate(candidate_id, selected)
@@ -675,7 +668,8 @@ def doctor(*, check_endpoint: Endpoint | None = None,
             checks[key] = Check('unsupported', 'endpoint_check_unavailable', 'leave_endpoint_unchecked')
         else:
             try:
-                checked = probe(endpoint, port) if probe else _check_observed_llm(port, settings.binary)
+                checked = (probe(endpoint, port) if probe else
+                           _check_observed_llm(port, settings.registered_llama_binary))
                 # Details from network adapters are never part of doctor, even with --details.
                 checks[key] = Check(checked.status, checked.reason, checked.action)
             except (OSError, ValueError, RuntimeError):
