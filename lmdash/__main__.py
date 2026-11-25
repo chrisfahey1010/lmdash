@@ -15,41 +15,53 @@ from .settings import Settings, gpu_info
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def serve(settings):
-    import uvicorn
-
-    from .adapters import EngineCatalog, LlamaCpp
-    from .api import create_app
+def assemble(settings: Settings):
+    from .adapters import Engine, EngineCatalog, LlamaCpp
     from .library import Library
     from .maya import Maya, STANDALONE_PORT as MAYA_PORT
     from .runs import Runs
     from .services import control, services
     from .strata import Strata
+    from .supervisor import Supervisor
+
+    settings.initialize()
+    for path in (settings.data, settings.state):
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lib = Library(settings.data / "library.sqlite3", settings.root)
+    if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.models():
+        lib.scan()
+    engines: list[Engine] = [LlamaCpp(lib, settings.binary)]
+    if settings.strata_binary is not None:
+        engines.append(Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"))
+    if settings.maya_root is not None:
+        engines.append(Maya(settings.maya_root, config_dir=settings.state / "maya-configs"))
+    return SimpleNamespace(
+        root=settings.root,
+        library=lib,
+        engines=EngineCatalog(*engines),
+        runs=Runs(
+            settings.state, default_port=settings.inference_port,
+            observed_ports=(8090, MAYA_PORT) if settings.legacy else (),
+            legacy_observation=settings.legacy,
+            supervisor=Supervisor.detect(),
+        ),
+        services=services if settings.legacy else lambda: [],
+        control=control if settings.legacy else None,
+        gpu=gpu_info,
+    )
+
+
+def serve(settings: Settings):
+    import uvicorn
+
+    from .api import create_app
 
     dist = ROOT / "web/dist"
     if not (dist / "index.html").is_file():
         raise SystemExit(
             "Missing web build. Run npm --prefix web ci && npm --prefix web run build."
         )
-    for path in (settings.data, settings.state):
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lib = Library(settings.data / "library.sqlite3", settings.root)
-    if settings.root.is_dir() and not lib.models():
-        lib.scan()
-    backend = SimpleNamespace(
-        root=settings.root,
-        library=lib,
-        engines=EngineCatalog(
-            LlamaCpp(lib, settings.binary),
-            Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"),
-            Maya(settings.maya_root, config_dir=settings.state / "maya-configs"),
-        ),
-        runs=Runs(settings.state, observed_ports=(8090, MAYA_PORT)),
-        services=services,
-        control=control,
-        gpu=gpu_info,
-    )
-    app = create_app(backend=backend, port=settings.port, static_dir=dist)
+    app = create_app(backend=assemble(settings), port=settings.port, static_dir=dist)
     uvicorn.run(
         app,
         host="127.0.0.1",

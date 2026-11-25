@@ -84,12 +84,16 @@ class LlamaCpp:
         self.build, self.probe = build, probe
 
     def describe(self):
+        if self.binary is None:
+            return {'available': False, 'version': None, 'detail': 'No llama.cpp executable configured.'}
         return self.probe(self.binary)
 
     def models(self):
         return self.library.models()
 
     def spec(self, model, options):
+        if self.binary is None:
+            raise ValueError('No llama.cpp executable configured.')
         if model.get('architecture') == 'inkling2' and (reason := _llama_incompatibility('inkling2', self.describe())):
             raise ValueError(reason)
         argv = self.build(self.binary, model, options)

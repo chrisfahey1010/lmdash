@@ -11,13 +11,14 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from .adapters import LLAMA_CPP
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
 from .strata import STRATA
+from .supervisor import Supervisor
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,7 @@ def _bindable(port):
             return False
 
 
-def _unmanaged(port):
+def _unmanaged(port, *, legacy_probe):
     view = {
         "state": "idle",
         "name": None,
@@ -196,6 +197,9 @@ def _unmanaged(port):
     }
     if not _listeners(port) and _bindable(port):
         return view
+    conflict = {**view, "state": "conflict", "detail": f"Local port {port} is occupied; identity unverified."}
+    if not legacy_probe:
+        return conflict
     health = _json_get(port, "/health")
     if health.get("status") == "ok" and health.get("service") == STRATA:
         name = health.get("model")
@@ -213,10 +217,7 @@ def _unmanaged(port):
             detail="External model endpoint; observe only.",
         )
     else:
-        view.update(
-            state="conflict",
-            detail=f"Local port {port} is occupied; identity unverified.",
-        )
+        return conflict
     return view
 
 
@@ -270,12 +271,17 @@ def _previous(record):
 
 
 class Runs:
-    def __init__(self, state_dir: Path, default_port: int = 8080, *, observed_ports=()):
+    def __init__(
+        self, state_dir: Path, default_port: int = 8080, *, observed_ports=(),
+        legacy_observation=True, supervisor=Supervisor(),
+    ):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
             raise ValueError("Invalid default port")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.default_port = default_port
+        self.legacy_observation = legacy_observation
+        self.supervisor = supervisor
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         # Distinct namespaces for independent dashboards and temporary test fixtures.
         self._prefix = (
@@ -287,7 +293,10 @@ class Runs:
 
     @contextmanager
     def _lock(self):
-        with (self.state_dir / "run.lock").open("a+b") as lock:
+        def private_lock(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+        with open(self.state_dir / "run.lock", "a+b", opener=private_lock) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
@@ -348,7 +357,7 @@ class Runs:
         ports = dict.fromkeys((last_port, *self.observed_ports)) if last_port else self.observed_ports
         idle = None
         for port in ports:
-            view = _unmanaged(port)
+            view = _unmanaged(port, legacy_probe=self.legacy_observation)
             if view["state"] != "idle":
                 return view
             if port == self.default_port:
@@ -374,10 +383,10 @@ class Runs:
             view["configuration"] = configuration
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
-            if not r.get("failure"):
+            if self.legacy_observation and not r.get("failure"):
                 r["failure"] = detail
                 self._write(r)
-            view.update(state="failed", detail=r["failure"])
+            view.update(state="failed", detail=r.get("failure") or detail)
         elif props["ActiveState"] == "inactive":
             view.update(state="failed", detail=r["failure"])
         else:
@@ -410,18 +419,22 @@ class Runs:
         return view
 
     def status(self) -> dict:
-        with self._lock():
-            try:
+        try:
+            if not self.supervisor.available:
+                return self._observe()
+            # The ownership file is atomically replaced. Read a complete
+            # snapshot without creating lock files or rewriting run state.
+            with self._lock() if self.legacy_observation else nullcontext():
                 return self._status(self._read())
-            except RuntimeError as exc:
-                return {
-                    "state": "unknown",
-                    "managed": False,
-                    "name": None,
-                    "run_id": None,
-                    "port": self.default_port,
-                    "detail": str(exc),
-                }
+        except RuntimeError as exc:
+            return {
+                "state": "unknown",
+                "managed": False,
+                "name": None,
+                "run_id": None,
+                "port": self.default_port,
+                "detail": str(exc),
+            }
 
     def launch(
         self,
@@ -435,6 +448,7 @@ class Runs:
         identity: str | None = None,
         cwd: Path | None = None,
     ) -> dict:
+        self.supervisor.require()
         with self._lock():
             old = self._read()
             current = self._status(old)
@@ -452,6 +466,7 @@ class Runs:
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
+        self.supervisor.require()
         with self._lock():
             old = self._read()
             current = self._status(old)
@@ -507,12 +522,17 @@ class Runs:
             and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
         ):
             raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
-        if engine == MAYA and (
-            (not current["managed"] and current.get("engine") == MAYA)
-            or any(_show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS)
-            or ((not current["managed"] or old["port"] != MAYA_PORT) and _unmanaged(MAYA_PORT).get("engine") == MAYA)
-        ):
-            raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
+        if engine == MAYA:
+            standalone = (not current["managed"] and current.get("engine") == MAYA) or any(
+                _show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS
+            )
+            if not standalone and (not current["managed"] or old["port"] != MAYA_PORT):
+                endpoint = _unmanaged(MAYA_PORT, legacy_probe=self.legacy_observation)
+                standalone = endpoint.get("engine") == MAYA
+                if not self.legacy_observation and endpoint["state"] == "conflict":
+                    raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
+            if standalone:
+                raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
@@ -564,6 +584,7 @@ class Runs:
         self._write(r)
 
     def stop(self, expected_run_id: str) -> dict:
+        self.supervisor.require()
         with self._lock():
             r = self._read()
             if not r or expected_run_id != r["id"] or not self._status(r)["managed"]:
@@ -572,7 +593,9 @@ class Runs:
             return self._status(r)
 
     def logs(self) -> list[str]:
-        with self._lock():
+        if not self.supervisor.available:
+            return []
+        with self._lock() if self.legacy_observation else nullcontext():
             r = self._read()
             if not r:
                 return []

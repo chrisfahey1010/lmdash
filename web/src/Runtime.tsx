@@ -1,5 +1,5 @@
 import {Activity,Cpu,MemoryStick,Network,Square} from 'lucide-react';
-import {engineLabel,gib,type Status} from './api';
+import {engineLabel,gib,supervisorIssue,type Status} from './api';
 import {Badge,titleCase} from './components';
 import './runtime-memory.css';
 
@@ -19,10 +19,11 @@ function MemoryInstrument({label,kind,Icon,memory,suffix,detail}:{
 
 export default function Runtime({status,stale,busy,onStop}:{status:Status|null;stale:boolean;busy:boolean;onStop:()=>void}){
   const r=status?.run,g=status?.gpu;
+  const controlIssue=supervisorIssue(status?.supervisor);
   const state=stale?'unknown':r?.state;const active=state&&['ready','external','loading'].includes(state);
   const engine=r?.engine??(r?.managed?'llama.cpp':undefined);
-  return <section className="runtime runtime-with-ram" aria-label="Active runtime"><div className="runtime-active"><div className="runtime-symbol"><Activity/></div><div className="runtime-info"><p className="kicker">Active runtime {state&&<Badge label={titleCase(state)} tone={state==='ready'?'ok':['unknown','conflict','external','loading'].includes(state)?'warn':state==='failed'?'danger':'plain'}/>} {engine&&<span className="engine-tag runtime-engine">{engineLabel[engine]}</span>}</p><h2 title={r?.name||''}>{r?.name||(state==='idle'?'No model running':state==='conflict'?'Endpoint occupied':state==='unknown'?'Runtime unverified':state==='failed'?'Run failed':'Checking runtime…')}</h2><p className="runtime-detail">{stale?'Status unavailable · showing last observation':r?.detail||'Waiting for a status response.'}</p></div>{r?.managed&&r.run_id&&!stale&&!['external','unknown'].includes(r.state)&&<button className="destructive stop" aria-label="Stop model" onClick={onStop} disabled={busy}><Square/> Stop</button>}</div>
-    <div className="instrument endpoint"><p className="kicker"><Network/> Inference endpoint</p><strong className="mono">{r?.port?`127.0.0.1:${r.port}`:'—'}</strong><small>{stale?'Last observation':active&&r?.managed?'Managed by LMDash':active||state==='conflict'?'Observe only':state==='idle'?'Not serving':'No verified endpoint'}</small></div>
+  return <section className="runtime runtime-with-ram" aria-label="Active runtime"><div className="runtime-active"><div className="runtime-symbol"><Activity/></div><div className="runtime-info"><p className="kicker">Active runtime {state&&<Badge label={titleCase(state)} tone={state==='ready'?'ok':['unknown','conflict','external','loading'].includes(state)?'warn':state==='failed'?'danger':'plain'}/>} {engine&&<span className="engine-tag runtime-engine">{engineLabel[engine]}</span>}</p><h2 title={r?.name||''}>{r?.name||(state==='idle'?'No model running':state==='conflict'?'Endpoint occupied':state==='unknown'?'Runtime unverified':state==='failed'?'Run failed':'Checking runtime…')}</h2><p className="runtime-detail">{stale?'Status unavailable · showing last observation':r?.detail||'Waiting for a status response.'}</p>{controlIssue&&<p className="runtime-detail">{controlIssue}</p>}</div>{!controlIssue&&r?.managed&&r.run_id&&!stale&&!['external','unknown'].includes(r.state)&&<button className="destructive stop" aria-label="Stop model" onClick={onStop} disabled={busy}><Square/> Stop</button>}</div>
+    <div className="instrument endpoint"><p className="kicker"><Network/> Inference endpoint</p><strong className="mono">{r?.port?`127.0.0.1:${r.port}`:'—'}</strong><small>{stale?'Last observation':active&&r?.managed?'Managed by LMDash':state==='conflict'?'Identity unverified':active?'Observe only':state==='idle'?'Not serving':'No verified endpoint'}</small></div>
     <MemoryInstrument label="GPU memory" kind="GPU" Icon={Cpu} memory={g&&{...g,available_bytes:Math.max(0,g.total_bytes-g.used_bytes)}} suffix="free" detail={g?.name}/>
     <MemoryInstrument label="System RAM" kind="RAM" Icon={MemoryStick} memory={status?.ram} suffix="available" detail="Excludes swap"/>
   </section>;

@@ -141,13 +141,17 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
             raise ValueError("Inference port cannot be the dashboard port.")
         return spec
 
+    def require_supervision():
+        if supervisor := getattr(getattr(backend, 'runs', None), 'supervisor', None):
+            supervisor.require()
+
     @app.get("/api/library")
     def library():
         models, engines = backend.engines.library()
         return {
             "models": models,
             "model_entries": model_entries(models, engines),
-            "root": str(backend.root),
+            "root": str(backend.root) if backend.root is not None else None,
             "engine": engines[LLAMA_CPP],
             "engines": engines,
         }
@@ -221,6 +225,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/launch")
     def launch(data: Launch):
+        require_supervision()
         # Preview and execution share the same argv, including generated defaults.
         spec = command(data.model_id, data.options, data.engine)
         return backend.runs.launch(
@@ -236,6 +241,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/restore")
     def restore(data: Confirmation):
+        require_supervision()
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
             if saved.model_id.startswith(f'{STRATA}:') and 'port' not in saved.options:
@@ -249,6 +255,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/stop")
     def stop(data: Confirmation):
+        require_supervision()
         return backend.runs.stop(data.expected_run_id)
 
     @app.get("/api/logs")
@@ -257,15 +264,24 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.get("/api/status")
     def status():
-        return {
+        rows = backend.services()
+        result = {
             "run": backend.runs.status(),
-            "services": backend.services(),
+            "services": rows,
             "gpu": backend.gpu(),
             "ram": ram_info(),
         }
+        if supervisor := getattr(backend.runs, 'supervisor', None):
+            result["supervisor"] = supervisor.describe()
+            if not supervisor.available:
+                result["services"] = [{**row, "actions": []} for row in rows]
+        return result
 
     @app.post("/api/services/{service_id}/{action}")
     def service_action(service_id: str, action: str):
+        require_supervision()
+        if backend.control is None:
+            raise HTTPException(404, "No service controls configured.")
         return backend.control(service_id, action)
 
     if static_dir is not None:

@@ -6,4 +6,3 @@ uv sync --frozen --python "${LMDASH_PYTHON:-3.12}"
 npm --prefix web ci --no-fund --no-audit
 npm --prefix web run build
 .venv/bin/python packaging/install_user.py
-printf 'Installed. Open LMDash from the application menu.\n'

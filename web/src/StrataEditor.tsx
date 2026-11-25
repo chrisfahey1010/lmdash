@@ -64,8 +64,8 @@ function sameOverrides(a:StrataOverrides,b:StrataOverrides){
   return numberKeys.every(key=>a[key]===b[key])&&a.kv===b.kv&&a.drafting===b.drafting;
 }
 
-type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
-export default function StrataEditor({model,modelName,engine,libraryError,run,locked,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
+export default function StrataEditor({model,modelName,engine,libraryError,run,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [draft,setDraft]=useState<StrataDraft>(()=>{
     const initial=run?.managed&&run.engine==='strata'&&run.configuration?.model_id===model.id?run.configuration:undefined;
@@ -97,7 +97,7 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,lo
   const preview=current?.preview;
   const settings=native?.preview?.settings;
   const previewIssue=issue||validation||current?.error;
-  const block=preview?runtimeIssue(run,preview.port,'strata'):'';
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'strata'):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='strata'&&run.state!=='failed'&&configuration?.model_id===model.id&&configuration.options.revision===revision
     &&run.port===preview?.port&&presetId===(configuration.preset_id??'')&&sameOverrides(overrides,configuration.options as StrataOverrides);

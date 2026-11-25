@@ -219,9 +219,14 @@ def _seed(stem, model):
 
 
 class Library:
-    def __init__(self, db_path: Path, root: Path):
-        self.db_path, self.root = Path(db_path), Path(root).expanduser().resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Path, root: Path | None):
+        self.db_path = Path(db_path)
+        self.root = Path(root).expanduser().resolve() if root is not None else None
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            pass  # Leave original catalog permissions and contents intact.
         with self._db() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
@@ -306,20 +311,24 @@ class Library:
                      projectors=sorted(candidates), projector_signatures=candidates)
         if problems:
             model['error'] = '; '.join(problems)
-        seeds = _seed(name, model)
         with self._db() as db:
-            db.execute('INSERT INTO models VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-                       (model_id, json.dumps(model)))
-            for label, options in seeds.items():
-                db.execute('''INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)
-                           ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options
-                           WHERE presets.customized=0''',
-                           (str(uuid.uuid4()), model_id, label, json.dumps(options)))
-            for stale in {_BASELINE, _PLAIN, _MTP} - seeds.keys():
-                db.execute('DELETE FROM presets WHERE model_id=? AND name=? AND customized=0', (model_id, stale))
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute('SELECT data FROM models WHERE id=?', (model_id,)).fetchone()
+            if prior is not None:
+                # Refresh evidence, not identity or presets. Automatic seeds
+                # from earlier releases are pinned just like user-saved rows.
+                model['name'] = json.loads(prior['data'])['name']
+                db.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model_id))
+            else:
+                db.execute('INSERT INTO models VALUES (?, ?)', (model_id, json.dumps(model)))
+                for label, options in _seed(name, model).items():
+                    db.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
+                               (str(uuid.uuid4()), model_id, label, json.dumps(options)))
         return model
 
     def scan(self):
+        if self.root is None:
+            raise ValueError('No GGUF folder configured. Add a GGUF by path first, or configure a model folder.')
         seen, errors = set(), []
         external = (Path(p) for m in self.models() if not Path(m['path']).is_relative_to(self.root)
                     for p in m['shards'] if Path(p).is_file())

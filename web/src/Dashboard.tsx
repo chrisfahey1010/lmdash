@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type Status,type StrataModel} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
@@ -34,6 +34,7 @@ export default function Dashboard(){
     return()=>clearTimeout(timer);
   },[notice]);
   const run=status.data?.run??null;
+  const controlIssue=supervisorIssue(status.data?.supervisor);
   const sources=lib.data?.models??[],entries=catalogEntries(lib.data);
   const defaultSource=choose(sources,null);
   const entry=entries.find(e=>e.id===last||includesTarget(e,last))??entries.find(e=>includesTarget(e,defaultSource));
@@ -63,9 +64,9 @@ export default function Dashboard(){
     setMessage('');setNotice('');
   };
   async function checkedRun(old:Run,target:LaunchTarget){
-    const current=(await status.refresh()).run;
+    const {run:current,supervisor}=await status.refresh();
     if(!sameRun(old,current))throw new Error(RUN_CHANGED);
-    const block=runtimeIssue(current,target.port,target.request.engine);
+    const block=supervisorIssue(supervisor)||runtimeIssue(current,target.port,target.request.engine);
     if(block)throw new Error(block);
     return current;
   }
@@ -76,7 +77,7 @@ export default function Dashboard(){
     setAction(null);await status.refresh();setNotice(LAUNCH_NOTICE);
   }
   function beginLaunch(request:LaunchRequest){
-    if(!run||status.error)return;
+    if(!run||status.error||controlIssue)return;
     void act(async()=>{
       const target=await prepareLaunch(request);
       const current=await checkedRun(run,target);
@@ -86,7 +87,7 @@ export default function Dashboard(){
   }
   const connected=!!status.data&&!status.error;const locked=busy||!!action;
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
-  const previous=connected?recoverable(run):undefined;
+  const previous=connected&&!controlIssue?recoverable(run):undefined;
   function confirm(){
     if(!action)return;
     const a=action;
@@ -119,11 +120,11 @@ export default function Dashboard(){
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon/>{name}</button>)}</nav>
     <div className="workspace" id="workspace" tabIndex={-1} data-panel={tab}>
       <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} locked={locked}/>
-      {entry&&isLlamaModel(model)&&engine&&(status.data||status.error)&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
-      {entry&&model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
-      {entry&&model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
+      {entry&&isLlamaModel(model)&&engine&&(status.data||status.error)&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
       {entry&&!model&&(status.data||status.error)&&<SetupLaunch key={`${entry.id}:${engineId}`} entry={entry} engine={engineId} status={engine} choice={engineChoice} run={run} locked={locked} refresh={lib.refresh}/>}
-      {(!entry||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!entry} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
+      {(!entry||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!entry} canScan={!!lib.data?.root} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
       <Monitor services={status.data?.services} run={run} stale={!connected} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})}/>
     </div></main>
     <footer className="app-foot"><span><Terminal/> {engineLabel[engineId]} <em>/</em> {engine?.available?engine.version||'Version unreported':'Engine unavailable'}</span><span><MonitorDot/> Local workspace</span></footer>

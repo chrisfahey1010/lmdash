@@ -10,7 +10,7 @@ export function isLlamaModel(model:Model|undefined):model is LlamaModel{
 }
 export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string};
 export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
-export type Library = {models:Model[];model_entries?:ModelEntry[];root:string;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
+export type Library = {models:Model[];model_entries?:ModelEntry[];root:string|null;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
 export function catalogEntries(data:Library|null):ModelEntry[]{
   return data?.model_entries??data?.models.map(model=>({id:model.id,name:model.name,targets:{[model.engine??'llama.cpp']:[model.id]}}))??[];
 }
@@ -19,7 +19,12 @@ export type PreviousRun = {name:string;port:number;engine?:EngineId};
 export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string};
-export type Status = {run:Run;services:Service[];gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
+export type Status = {run:Run;services:Service[];supervisor?:Supervisor;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export function supervisorIssue(supervisor?:Supervisor){
+  if(supervisor?.available!==false)return '';
+  return 'Managed Start/Stop unavailable · '+(supervisor.reason==='literal_argv_unsupported'?'systemd-run lacks literal argument support.':'no working systemd user manager.');
+}
 export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto';reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string;cache_v:string;gpu_layers:string;temperature:number|'';top_k:number|'';top_p:number|'';min_p:number|'';repeat_penalty:number|'';projector:string;port:number|'';reasoning_budget?:number|''|null; [key:string]:unknown};
 export type StrataOverrides = {context?:number;kv?:'fp16'|'int8'|'q4_0'|'k8v4';parallel?:number;drafting?:'off'|'auto'|'dflash2'|'mtp';port?:number;vram_reserve_mib?:number;conversation_cache_mib?:number};
 export type StrataOptions = StrataOverrides & {revision:string};
