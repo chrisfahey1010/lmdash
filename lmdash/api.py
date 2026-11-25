@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
+from .settings import PublicService
 from .strata import STRATA
 from .telemetry import ram_info
 
@@ -151,6 +152,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
+        if setup is not None and setup.integration_port_reserved(spec.port):
+            raise ValueError('Inference port is reserved for an optional integration.')
         return spec
 
     def require_supervision():
@@ -181,6 +184,14 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/connect')
     def setup_connect(data: SetupPort):
         return setup_controller().connect(data.port)
+
+    @app.post('/api/setup/integrations/{service_id}/test')
+    def setup_test_integration(service_id: PublicService, data: SetupPort):
+        return setup_controller().integration(service_id, data.port, save=False)
+
+    @app.post('/api/setup/integrations/{service_id}/connect')
+    def setup_connect_integration(service_id: PublicService, data: SetupPort):
+        return setup_controller().integration(service_id, data.port, save=True)
 
     @app.get("/api/library")
     def library():

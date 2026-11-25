@@ -9,16 +9,19 @@ from pathlib import Path
 import shlex
 import stat
 from threading import Lock
-import tomllib
-from typing import Protocol, TypedDict
+from typing import Callable, Protocol, TypedDict
 
 from . import endpoints
 from .adapters import LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
 from .engine import file_signature, files_current, pinned_cpu_starter_argv
 from .library import Library
-from .settings import ProfilePaths, Settings, profile_directory, read_config_file
-from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, apply, engine_candidates, plan,
+from .services import (PRIVATE_SOCKET_ID, check_integration, control as legacy_control, control_managed_comfyui,
+                       control_private_socket, integration_control_lock, integration_issue, managed_comfyui,
+                       private_socket_row, services)
+from .settings import (PUBLIC_SERVICES, ProfilePaths, PublicService, Settings, UnsafeProfile, locked_config,
+                       merge_config, publish_private, read_config_file, validate_port)
+from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, _raw, _snapshot, apply, engine_candidates, plan,
                     plan_engine_candidate)
 from .supervisor import Supervisor
 
@@ -93,32 +96,156 @@ def _matches_asset(path: Path, asset: tuple[int, str]) -> bool:
 class SetupDashboard:
     def __init__(self, *, paths: ProfilePaths, port: int, library: Library,
                  llama: LlamaCpp, supervisor: Supervisor,
-                 classify: ListenerClassifier | None = None):
+                 classify: ListenerClassifier | None = None, boot_settings: Settings | None = None,
+                 run_port_claimed: Callable[[int], bool] | None = None):
         self.paths, self.port = paths, port
         self.library, self.llama, self.supervisor = library, llama, supervisor
         self._classify = classify
+        self._boot_settings = boot_settings
+        self._read_safe_profile = False
+        self._run_port_claimed = run_port_claimed
         self._saved_observation: Observation | None = None
+        self._integration_checks: dict[PublicService, dict] = {}
         self._verified_engine: tuple | None = None
         self._manual: _ManualPreview | None = None
         self._transaction = Lock()
 
     def _profile(self) -> tuple[Settings, Path | None]:
-        try:
-            with profile_directory(self.paths.config_path.parent) as directory:
-                snapshot = read_config_file(self.paths.config_path.name, directory=directory)
-        except FileNotFoundError:
-            snapshot = None
-        raw = snapshot.raw if snapshot is not None else None
-        settings = Settings.parse(self.paths, raw)
+        settings = Settings.parse(self.paths, _raw(_snapshot(self.paths)))
+        self._read_safe_profile = True
         # A legacy PATH/home fallback is not an owner registration.
-        explicitly_registered = raw is not None and 'llama_binary' in tomllib.loads(raw.decode('utf-8'))
-        return settings, settings.binary if explicitly_registered else None
+        return settings, settings.registered_llama_binary
 
     def _settings(self) -> Settings:
         return self._profile()[0]
 
     def _reserved(self, port: int, settings: Settings) -> bool:
-        return port in (self.port, settings.port, settings.comfyui_port)
+        return port in (self.port, settings.port, *settings.integration_ports())
+
+    def integration_port_reserved(self, port: int) -> bool:
+        try:
+            settings = self._settings()
+        except (OSError, RuntimeError, ValueError):
+            settings = self._boot_settings
+        return settings is not None and port in settings.integration_ports()
+
+    def _integration_reserved(self, service: PublicService, port: int, settings: Settings) -> bool:
+        if port in (self.port, self.llama.default_port, *settings.integration_conflicts(service)):
+            return True
+        try:
+            return self._run_port_claimed is not None and self._run_port_claimed(port)
+        except RuntimeError:
+            return True  # An unreadable ownership record cannot safely be ruled out.
+
+    def _legacy(self, settings: Settings) -> bool:
+        # Deleting a versioned config while running must not enable implicit
+        # legacy discovery just because the catalog now exists.
+        return settings.legacy and (self._boot_settings is None or self._boot_settings.legacy)
+
+    def _legacy_fallback(self, exc: Exception) -> Settings | None:
+        # Older installs did not require setup-writer permissions for reads.
+        # Never fall back to implicit controls after reading newer settings.
+        if not self._read_safe_profile and isinstance(exc, UnsafeProfile):
+            return self._boot_settings
+        return None
+
+    @staticmethod
+    def _legacy_excluded(settings: Settings) -> set[str]:
+        excluded = {service for service in PUBLIC_SERVICES if settings.integration_port(service) is not None}
+        return {*excluded, 'higgs'} if settings.private_socket is not None else set(excluded)
+
+    def service_rows(self) -> list[dict]:
+        try:
+            settings = self._settings()
+        except (OSError, ValueError, RuntimeError) as exc:
+            if (boot := self._legacy_fallback(exc)) is not None and boot.legacy:
+                return services(exclude=self._legacy_excluded(boot))
+            return []
+        selected: dict[PublicService, int] = {service: port for service in PUBLIC_SERVICES
+                                             if (port := settings.integration_port(service)) is not None}
+        rows = services(exclude=self._legacy_excluded(settings)) if self._legacy(settings) else []
+        if settings.private_socket is not None:
+            rows.append(private_socket_row(settings.private_socket, available=self.supervisor.available))
+        checks = self._integration_checks
+        for service, port in selected.items():
+            unit = settings.comfyui_unit if service == 'comfyui' else None
+            if self._integration_reserved(service, port, settings):
+                rows.append(integration_issue(service, port, 'port_conflicts_with_config',
+                                              mode='managed' if unit else 'observed'))
+            elif unit is not None:
+                rows.append(managed_comfyui(port, unit, available=self.supervisor.available))
+            elif (checked := checks.get(service)) is not None and checked['port'] == port:
+                rows.append(dict(checked))
+            else:
+                rows.append(integration_issue(service, port, 'endpoint_configured_not_checked', mode='observed'))
+        return rows
+
+    def service_control(self, service: str, action: str) -> dict:
+        if action not in ('start', 'stop') or service not in ('higgs', PRIVATE_SOCKET_ID, *PUBLIC_SERVICES):
+            raise ValueError('Unknown service or action')
+        try:
+            settings = self._settings()
+        except (OSError, ValueError, RuntimeError) as exc:
+            if ((boot := self._legacy_fallback(exc)) is not None and boot.legacy and service != PRIVATE_SOCKET_ID
+                    and service not in self._legacy_excluded(boot)):
+                return legacy_control(service, action, state_dir=self.paths.state)
+            raise RuntimeError('The local integration configuration could not be verified.') from exc
+        if service == 'comfyui' and settings.comfyui_unit is not None:
+            self.supervisor.require()
+            with integration_control_lock(self.paths.state, service), locked_config(self.paths):
+                settings = self._settings()
+                port, unit = settings.comfyui_port, settings.comfyui_unit
+                if unit is None or port is None or self._integration_reserved('comfyui', port, settings):
+                    raise RuntimeError('The managed integration or its port is not available.')
+                return control_managed_comfyui(port, unit, action)
+        if service == PRIVATE_SOCKET_ID and settings.private_socket is not None:
+            self.supervisor.require()
+            with integration_control_lock(self.paths.state, service), locked_config(self.paths):
+                if (mapping := self._settings().private_socket) is None:
+                    raise RuntimeError('The private socket integration is not configured.')
+                return control_private_socket(mapping, action)
+        if (self._legacy(settings) and service != PRIVATE_SOCKET_ID and service not in self._legacy_excluded(settings)):
+            return legacy_control(service, action, state_dir=self.paths.state)
+        raise RuntimeError('This integration does not have managed controls.')
+
+    def integration(self, service: PublicService, port: int, *, save: bool) -> dict:
+        if service not in PUBLIC_SERVICES:
+            raise ValueError('Choose a supported integration.')
+        validate_port(port)
+        try:
+            with self._transaction:
+                before = _snapshot(self.paths)
+                raw = _raw(before)
+                settings = Settings.parse(self.paths, raw)
+                self._read_safe_profile = True
+                if self._integration_reserved(service, port, settings):
+                    return integration_issue(service, port, 'port_conflicts_with_config')
+                if (save and service == 'comfyui' and settings.comfyui_unit is not None
+                        and settings.comfyui_port != port):
+                    return integration_issue(service, port, 'managed_port_change')
+                row = check_integration(service, port)
+                saved = settings.integration_port(service) == port
+                if save and row['state'] == 'running':
+                    merged = merge_config(settings, raw, {f'{service}_port': port})
+                    path = self.paths.config_path
+                    with locked_config(self.paths, create=before is None) as directory:
+                        if read_config_file(path.name, directory=directory) != before:
+                            return integration_issue(service, port, 'plan_stale')
+                        if self._integration_reserved(service, port, settings):
+                            return integration_issue(service, port, 'port_conflicts_with_config')
+                        if raw != merged:
+                            publish_private(path, directory, merged, expected=before)
+                        current = read_config_file(path.name, directory=directory)
+                        if current is None or current.raw != merged:
+                            return integration_issue(service, port, 'plan_stale')
+                        saved = Settings.parse(self.paths, current.raw).integration_port(service) == port
+                        if not saved:
+                            return integration_issue(service, port, 'plan_stale')
+                if saved:
+                    self._integration_checks[service] = dict(row, mode='observed')
+                return row
+        except (OSError, ValueError, RuntimeError):
+            return integration_issue(service, port, 'config_not_accessible')
 
     def _observation(self, settings: Settings) -> Observation | None:
         port = settings.observe_llm_port

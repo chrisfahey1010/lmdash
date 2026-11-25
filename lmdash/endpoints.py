@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import socket
 from time import monotonic
-from typing import BinaryIO, Never, cast
+from typing import BinaryIO, Callable, Never, cast
 
 from . import _listener_metadata
 
@@ -48,7 +48,8 @@ class ListenerKind(StrEnum):
     NOT_LISTENING = "not_listening"
 
 
-def classify_listener(endpoint: LoopbackEndpoint, *, registered_binary: Path | None = None) -> ListenerKind:
+def classify_listener(endpoint: LoopbackEndpoint, *, registered_binary: Path | None = None,
+                      identify: _listener_metadata.HolderCheck | None = None) -> ListenerKind:
     """Classify a selected port from local metadata, without connecting to it.
 
     Only pass an absolute executable path from trusted local registration,
@@ -68,8 +69,9 @@ def classify_listener(endpoint: LoopbackEndpoint, *, registered_binary: Path | N
             return ListenerKind.NOT_LISTENING
         if _listener_metadata.socket_activated(endpoint.port):
             return ListenerKind.SOCKET_ACTIVATED
+        kwargs = {'identify': identify} if identify is not None else {}
         if _listener_metadata.identified_holders(
-            endpoint.port, inodes, registered_binary, monotonic() + _PROC_LOOKUP_SECONDS
+            endpoint.port, inodes, registered_binary, monotonic() + _PROC_LOOKUP_SECONDS, **kwargs
         ):
             return ListenerKind.RUNNING_SERVER
     except (OSError, ValueError):
@@ -85,6 +87,7 @@ class ProbeState(StrEnum):
 
 
 class ProbeReason(StrEnum):
+    METADATA_VERIFIED = "metadata_verified"
     MODELS_LISTED = "models_listed"
     NO_MODELS = "no_models"
     CONNECTION_FAILED = "connection_failed"
@@ -126,16 +129,39 @@ def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> Probe
     The total probe deadline is one second. The response is limited to 64 KiB
     of body and 80 KiB on the wire. Validate UTF-8 JSON by shape, not media type.
     """
+    result, model_ids = _probe_json(endpoint, listener, '/v1/models', _model_ids)
+    if result is not None:
+        return result
+    reason = ProbeReason.MODELS_LISTED if model_ids else ProbeReason.NO_MODELS
+    return ProbeResult(ProbeState.REACHABLE, reason, model_ids)
+
+
+def probe_metadata(endpoint: LoopbackEndpoint, *, listener: ListenerKind, path: str,
+                   valid: Callable[[object], bool]) -> ProbeResult:
+    """Verify a fixed adapter's read-only HTTP contract without retaining its data."""
+    def validate(body: bytes) -> tuple[str, ...]:
+        if not valid(_decode_json(body)):
+            raise ValueError('Unexpected metadata shape')
+        return ()
+
+    result, _ = _probe_json(endpoint, listener, path, validate)
+    return result if result is not None else ProbeResult(ProbeState.REACHABLE, ProbeReason.METADATA_VERIFIED)
+
+
+def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
+                parse: Callable[[bytes], tuple[str, ...]]) -> tuple[ProbeResult | None, tuple[str, ...]]:
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
+    if not re.fullmatch(r'/[a-z0-9/_-]+', path):
+        raise ValueError('Expected a fixed metadata path')
     if listener is ListenerKind.SOCKET_ACTIVATED:
-        return ProbeResult(ProbeState.SKIPPED, ProbeReason.SOCKET_ACTIVATED)
+        return ProbeResult(ProbeState.SKIPPED, ProbeReason.SOCKET_ACTIVATED), ()
     if listener is ListenerKind.NOT_LISTENING:
-        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.NOT_LISTENING)
+        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.NOT_LISTENING), ()
     if listener is not ListenerKind.RUNNING_SERVER:
-        return ProbeResult(ProbeState.SKIPPED, ProbeReason.UNIDENTIFIED_LISTENER)
+        return ProbeResult(ProbeState.SKIPPED, ProbeReason.UNIDENTIFIED_LISTENER), ()
     request = (
-        f"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n"
+        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n"
         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     ).encode("ascii")
     deadline = monotonic() + _TIMEOUT_SECONDS
@@ -150,18 +176,17 @@ def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> Probe
             source = cast(socket.socket, _DeadlineReader(sock, deadline))
             with HTTPResponse(source, method="GET") as response:
                 body = _read_body(response)
-        model_ids = _model_ids(body)
+        values = parse(body)
         _remaining(deadline)
     except TimeoutError:
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.TIMEOUT)
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.TIMEOUT), ()
     except _ResponseTooLarge:
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.RESPONSE_TOO_LARGE)
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.RESPONSE_TOO_LARGE), ()
     except (HTTPException, ValueError, RecursionError):
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.WRONG_API)
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.WRONG_API), ()
     except OSError:
-        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.CONNECTION_FAILED)
-    reason = ProbeReason.MODELS_LISTED if model_ids else ProbeReason.NO_MODELS
-    return ProbeResult(ProbeState.REACHABLE, reason, model_ids)
+        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.CONNECTION_FAILED), ()
+    return None, values
 
 
 def _remaining(deadline: float) -> float:
@@ -269,9 +294,13 @@ def _reject_json_constant(_constant: str) -> Never:
     raise ValueError("Nonstandard JSON constant")
 
 
+def _decode_json(body: bytes) -> object:
+    return json.loads(body.decode("utf-8"), object_pairs_hook=_unique_json_object,
+                      parse_constant=_reject_json_constant)
+
+
 def _model_ids(body: bytes) -> tuple[str, ...]:
-    doc = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_json_object,
-                     parse_constant=_reject_json_constant)
+    doc = _decode_json(body)
     data = doc.get("data") if isinstance(doc, dict) else None
     if not isinstance(data, list) or len(data) > _MAX_MODELS:
         raise ValueError("Invalid model list")

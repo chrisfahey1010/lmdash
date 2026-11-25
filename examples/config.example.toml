@@ -12,3 +12,16 @@ version = 1
 # port = 7878
 # inference_port = 8080
 # observe_llm_port = 18080
+
+# Optional integrations are disabled until you choose a localhost port.
+# ComfyUI is observe-only unless a dedicated user unit is also authorized here.
+# comfyui_port = 8188
+# comfyui_unit = "example-comfyui.service"
+# kokoro_port = 8766
+# parakeet_port = 8765
+
+# Advanced: optional private socket/worker pair, inspected without network I/O.
+# This is not selectable in public setup and does not install either unit.
+# [private_socket]
+# socket = "example-local.socket"
+# worker = "example-local.service"

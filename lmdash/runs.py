@@ -339,6 +339,11 @@ class Runs:
         finally:
             os.close(fd)
 
+    def port_claimed(self, port: int) -> bool:
+        """Leave a recorded run's port to Runs, including during submission."""
+        record = self._read()
+        return record is not None and record['port'] == port
+
     def _unit(self, r):
         return self._prefix + r["id"] + ".service"
 

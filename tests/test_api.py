@@ -173,6 +173,42 @@ def test_basic_cpu_preset_previews_exactly_the_argv_launched(tmp_path):
         assert c.get(f"/api/presets/{model['id']}").json()['presets'] == [preset, copy.json()['preset']]
 
 
+def test_model_preview_and_launch_refuse_an_explicit_integration_port(tmp_path, monkeypatch):
+    import sys
+    from lmdash.__main__ import assemble
+    from lmdash.api import create_app
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+    from test_engine import BASIC, CORE_FLAGS, fake_build
+    from test_library import gguf
+    from test_onboarding import listener, private_profile
+
+    env = private_profile(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    bin_dir = Path(env['PATH'])
+    bin_dir.mkdir()
+    (bin_dir / 'python3').symlink_to(sys.executable)
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    settings = Settings.load()
+    settings.initialize()
+    binary = fake_build(tmp_path / 'llama-server', CORE_FLAGS)
+    with listener() as (_, dashboard), listener() as (_, inference), listener() as (_, integration):
+        settings.config_path.write_text(f'version = 1\nport = {dashboard}\ninference_port = {inference}\n'
+                                        f'kokoro_port = {integration}\nllama_binary = "{binary}"\n')
+    backend = assemble(Settings.load())
+    model = backend.library.add(str(gguf(tmp_path / 'model.gguf')))
+    launched = []
+    backend.runs.launch = lambda *args, **kwargs: launched.append(args) or {'state': 'loading'}
+    with TestClient(create_app(backend=backend, port=dashboard, setup=backend.setup),
+                    base_url=f'http://127.0.0.1:{dashboard}', headers={'X-LMDash-Request': '1'}) as client:
+        body = {'model_id': model['id'], 'options': dict(BASIC, port=integration)}
+        for route in ('preview', 'launch'):
+            response = client.post('/api/' + route, json=body)
+            assert response.status_code == 422 and 'integration' in response.json()['detail']
+        assert not launched
+
+
 def test_basic_api_distinguishes_missing_engine_from_unsupported_feature_without_launch(tmp_path):
     from lmdash.api import create_app
     from lmdash.library import Library

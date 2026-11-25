@@ -160,9 +160,11 @@ def preflight(*, model_root: Path | None = None, dashboard_port: int | None = No
     dashboard = dashboard_port or settings.port
     observed = observe_llm_port or settings.observe_llm_port
     comfyui = comfyui_port or settings.comfyui_port
-    for key, port, conflicts in (('dashboard_port', dashboard_port, (observed, comfyui)),
-                                 ('observe_llm_port', observe_llm_port, (dashboard, comfyui)),
-                                 ('comfyui_port', comfyui_port, (dashboard, observed))):
+    other = settings.integration_ports(excluding='comfyui')
+    for key, port, conflicts in (('dashboard_port', dashboard_port, (observed, comfyui, *other)),
+                                 ('observe_llm_port', observe_llm_port, (dashboard, comfyui, *other)),
+                                 ('comfyui_port', comfyui_port,
+                                  settings.integration_conflicts('comfyui', dashboard=dashboard, observed=observed))):
         checks[key] = (_check_port(port, dashboard=key == 'dashboard_port', conflicts=conflicts) if port is not None
                        else Check('not_configured', 'port_not_selected'))
     return Result('preflight', 'blocked' if _blocked(checks) else 'ok', checks)
@@ -345,10 +347,12 @@ def _check_choices(choices: SetupChoices, settings: Settings) -> dict[str, Check
         checks['model_root'] = _check_root(choices.model_root)
     observed = choices.observe_llm_port or settings.observe_llm_port
     comfyui = choices.comfyui_port or settings.comfyui_port
-    for key, port, other in (('observe_llm_port', choices.observe_llm_port, comfyui),
-                            ('comfyui_port', choices.comfyui_port, observed)):
-        if port is not None:
-            checks[key] = _check_port(port, conflicts=(settings.port, other))
+    if choices.observe_llm_port is not None:
+        checks['observe_llm_port'] = _check_port(choices.observe_llm_port, conflicts=(
+            settings.port, comfyui, *settings.integration_ports(excluding='comfyui')))
+    if choices.comfyui_port is not None:
+        checks['comfyui_port'] = _check_port(
+            choices.comfyui_port, conflicts=settings.integration_conflicts('comfyui', observed=observed))
     return checks
 
 
@@ -630,6 +634,20 @@ def _check_observed_llm(port: int, binary: Path | None) -> Check:
     return Check('needs_input', reason, 'review_selected_endpoint')
 
 
+def _check_observed_comfyui(port: int) -> Check:
+    from .services import check_integration
+
+    row = check_integration('comfyui', port)
+    reason = row['reason']
+    if row['state'] == 'running':
+        return Check('reachable', reason)
+    if reason == 'socket_activated':
+        return Check('unsupported', reason, 'use_running_server_without_socket_activation')
+    if reason == 'unidentified_listener':
+        return Check('conflict', reason, 'choose_known_integration_port')
+    return Check('needs_input', reason, 'review_selected_endpoint')
+
+
 def doctor(*, check_endpoint: Endpoint | None = None,
            probe: Callable[[Endpoint, int], Check] | None = None) -> Result:
     """Check local app prerequisites without starting it or probing by default.
@@ -656,20 +674,24 @@ def doctor(*, check_endpoint: Endpoint | None = None,
         'observe-llm': ('observe_llm_port', settings.observe_llm_port),
         'comfyui': ('comfyui_port', settings.comfyui_port),
     }
+    conflicts = {'observe-llm': (settings.port, *settings.integration_ports()),
+                 'comfyui': settings.integration_conflicts('comfyui')}
     for endpoint, (key, port) in endpoint_ports.items():
         if port is None:
             checks[key] = (Check('needs_input', 'endpoint_not_configured', 'choose_endpoint_port')
                            if endpoint == check_endpoint else Check('not_configured', 'endpoint_not_configured'))
-        elif port == settings.port or len([p for _, p in endpoint_ports.values() if p == port]) > 1:
+        elif port in conflicts[endpoint]:
             checks[key] = Check('conflict', 'port_conflicts_with_config', 'choose_port')
         elif endpoint != check_endpoint:
             checks[key] = Check('candidate', 'endpoint_configured_not_checked', 'check_selected_endpoint')
-        elif probe is None and endpoint != 'observe-llm':
-            checks[key] = Check('unsupported', 'endpoint_check_unavailable', 'leave_endpoint_unchecked')
         else:
             try:
-                checked = (probe(endpoint, port) if probe else
-                           _check_observed_llm(port, settings.registered_llama_binary))
+                if probe is not None:
+                    checked = probe(endpoint, port)
+                elif endpoint == 'comfyui':
+                    checked = _check_observed_comfyui(port)
+                else:
+                    checked = _check_observed_llm(port, settings.registered_llama_binary)
                 # Details from network adapters are never part of doctor, even with --details.
                 checks[key] = Check(checked.status, checked.reason, checked.action)
             except (OSError, ValueError, RuntimeError):

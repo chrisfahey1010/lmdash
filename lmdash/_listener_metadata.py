@@ -7,10 +7,11 @@ from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
-from stat import S_ISREG
+from stat import S_ISREG, S_ISSOCK
 import subprocess
 import sys
 from time import monotonic
+from typing import Callable
 from urllib.parse import quote_from_bytes
 
 
@@ -120,14 +121,35 @@ def _manager_absent(marker: Path) -> bool:
     return False
 
 
+def _runtime_dir() -> Path:
+    path = Path(os.environ.get('XDG_RUNTIME_DIR', ''))
+    return path if path.is_absolute() else Path('/run/user') / str(os.getuid())
+
+
+def _manager_env(runtime: Path) -> dict[str, str]:
+    return {'PATH': os.defpath, 'LC_ALL': 'C', 'SYSTEMD_COLORS': '0', 'XDG_RUNTIME_DIR': str(runtime)}
+
+
+def user_systemctl(args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+    """Contact only the existing local user manager, not a generic session bus."""
+    runtime = _runtime_dir()
+    marker = runtime / 'systemd/private'
+    info = marker.lstat()
+    if not S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+        raise OSError('User manager is unavailable')
+    env = _manager_env(runtime)
+    env['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + quote_from_bytes(os.fsencode(marker))
+    return subprocess.run(['systemctl', '--user', '--no-pager', '--no-ask-password', *args],
+                          env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          errors='replace', timeout=timeout, check=False)
+
+
 def socket_activated(port: int) -> bool:
     """Inspect local manager socket listings; a known match wins over errors."""
-    runtime_dir = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
-    if not runtime_dir.is_absolute():
-        runtime_dir = Path("/run/user") / str(os.getuid())
+    runtime_dir = _runtime_dir()
     # No ambient bus addresses, ssh transports, pagers, or executable lookup
     # outside the system directories. Only local manager IPC, never the port.
-    env = {"PATH": os.defpath, "LC_ALL": "C", "SYSTEMD_COLORS": "0", "XDG_RUNTIME_DIR": str(runtime_dir)}
+    env = _manager_env(runtime_dir)
     markers = {"--system": Path("/run/systemd/system"), "--user": runtime_dir / "systemd" / "private"}
     incomplete = False
     for scope, marker in markers.items():
@@ -215,7 +237,11 @@ class _Holder:
                 and _fd_matches(self.fds, deadline) and _process_identity(self.pid) == self.identity)
 
 
-def identified_holders(port: int, inodes: frozenset[str], binary: Path | None, deadline: float) -> bool:
+HolderCheck = Callable[[Path, Path], bool]
+
+
+def identified_holders(port: int, inodes: frozenset[str], binary: Path | None, deadline: float,
+                       *, identify: HolderCheck | None = None) -> bool:
     """Require at least one stable approved holder per selected listener inode."""
     registered = _registered_exe(binary)
     targets = {f"socket:[{inode}]" for inode in inodes}
@@ -251,11 +277,16 @@ def identified_holders(port: int, inodes: frozenset[str], binary: Path | None, d
             # foreign holder vetoes the result, including a shared descriptor.
             holder = _Holder(pid, _process_identity(pid), fds)
             executable = holder.identity[1]
-            if executable.path.name not in _INFERENCE_BASENAMES and executable != registered:
+            if identify is not None:
+                if pid.stat().st_uid != os.geteuid() or not identify(pid, executable.path):
+                    return False
+            elif executable.path.name not in _INFERENCE_BASENAMES and executable != registered:
                 return False
             if not holder.stable(deadline):
                 return False
             holders.append(holder)
             covered.update(fds.values())
     return (covered == targets and listener_inodes(port, deadline) == inodes
-            and all(holder.stable(deadline) for holder in holders))
+            and all(holder.stable(deadline) and (identify is None or (
+                holder.pid.stat().st_uid == os.geteuid() and identify(holder.pid, holder.identity[1].path)
+            )) for holder in holders))

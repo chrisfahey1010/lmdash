@@ -43,3 +43,19 @@ The dashboard's **Get started** guide is the default path. Use this page if you 
 | `unsupported` | Leave the option unset or follow the reported local fix. |
 
 JSON is one versioned object on stdout. Exit codes: `0` succeeded (optional items may be missing), `2` needs a choice or conflict resolution, `1` operation error. Stop before installing anything unless you've reviewed the source, version, cost, and destination. Never stop the model serving your setup agent to make room for a test. LMDash is loopback-only and intended for a single-user workstation; that does not make local commands or outputs private from other processes or from a hosted agent you share them with.
+
+## Optional integrations
+
+In **Help → Optional integrations**, enter the port of a service you already run on `127.0.0.1`. **Test connection** checks metadata without saving. **Connect (observe-only)** checks it again, then saves only the port. Runtime shows the latest explicit check for that saved port; after a dashboard restart, test it again. Setup never starts a service, and choosing a port does not authorize contact with an unidentified or socket-activated listener.
+
+| Integration | Recognized process and read-only HTTP contract |
+| --- | --- |
+| ComfyUI | Direct Python `main.py` in a `ComfyUI` checkout with `server.py` and `comfy/`. `GET /system_stats`: a JSON object with a `system` object and `devices` array. A verified check offers an **Open ComfyUI** link. |
+| Kokoro | Direct Python `kokoro_server.py` wrapper. `GET /health`: a JSON object with `status: "ok"` and a nonblank, printable `voice_default` string of at most 256 characters. |
+| Parakeet | Direct Python `hermes_parakeet_server.py` wrapper. `GET /health`: a JSON object with `ok: true`, an integer `pid` matching the sole verified listener process, and a nonblank, printable `model_dir` string of at most 4096 characters. |
+
+Checks require a listener owned by the dashboard user and a recognized process (or the locally authorized ComfyUI unit for managed status). They accept HTTP 200 and UTF-8 JSON, with a one-second HTTP deadline, a 64 KiB body limit and an 80 KiB wire limit; no proxy, redirects, or compression. Setup does not submit speech, audio, images, or workflows. These metadata contracts were exercised with synthetic services. They do not imply compatibility with other wrappers or prove synthesis, transcription, or image generation; there is no tested speech installation recipe here.
+
+From the terminal, use `setup plan --json --comfyui-port <port>`, review and apply the receipt, then run `doctor --json --check-endpoint comfyui`. The plan and apply do not contact the listener. Regular `doctor` does not probe it either.
+
+**Advanced local controls:** See [the example TOML](examples/config.example.toml). A local `comfyui_unit` paired with `comfyui_port` opts in to managed ComfyUI controls for an existing named `systemd --user` service; the browser cannot set the unit or retarget its port. Start requires a loaded, inactive unit, a free port, and no socket activation. Stop requires the unit's main process to own the listener. If an action is unconfirmed, check the original unit locally rather than launching another worker. The optional `[private_socket]` mapping takes an exclusive `.socket`/`.service` pair. Runtime reads only unit metadata; **Ready on demand** does not wake the worker. Its Start targets the socket, and Stop targets the pair. No unit files are installed or modified by setup.

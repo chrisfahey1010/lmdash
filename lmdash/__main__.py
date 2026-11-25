@@ -6,13 +6,12 @@ import os
 import subprocess
 import sys
 import time
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-from .settings import ProfilePaths, Settings, gpu_info, matches_install, unit_identity
+from .settings import LEGACY_OBSERVED_PORTS, ProfilePaths, Settings, gpu_info, matches_install, unit_identity
 from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,9 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def assemble(settings: Settings):
     from .adapters import Engine, EngineCatalog, LlamaCpp
     from .library import Library
-    from .maya import Maya, STANDALONE_PORT as MAYA_PORT
+    from .maya import Maya
     from .runs import Runs
-    from .services import control, services
     from .setup_dashboard import SetupDashboard
     from .strata import Strata
     from .supervisor import Supervisor
@@ -42,23 +40,22 @@ def assemble(settings: Settings):
     if settings.maya_root is not None:
         engines.append(Maya(settings.maya_root, config_dir=settings.state / "maya-configs"))
     supervisor = Supervisor.detect()
+    runs = Runs(settings.state, default_port=settings.inference_port,
+                observed_ports=LEGACY_OBSERVED_PORTS if settings.legacy else (),
+                legacy_observation=settings.legacy, supervisor=supervisor)
     setup = SetupDashboard(
         paths=ProfilePaths(settings.config_path, settings.data, settings.state),
-        port=settings.port, library=lib, llama=llama, supervisor=supervisor,
+        port=settings.port, library=lib, llama=llama, supervisor=supervisor, boot_settings=settings,
+        run_port_claimed=runs.port_claimed,
     )
     return SimpleNamespace(
         root=settings.root,
         library=lib,
         engines=EngineCatalog(*engines),
-        runs=Runs(
-            settings.state, default_port=settings.inference_port,
-            observed_ports=(8090, MAYA_PORT) if settings.legacy else (),
-            legacy_observation=settings.legacy,
-            supervisor=supervisor,
-        ),
+        runs=runs,
         setup=setup,
-        services=services if settings.legacy else lambda: [],
-        control=partial(control, state_dir=settings.state) if settings.legacy else None,
+        services=setup.service_rows,
+        control=setup.service_control,
         gpu=gpu_info,
     )
 
