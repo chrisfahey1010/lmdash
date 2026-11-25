@@ -14,6 +14,9 @@
 .setup-actions > * { max-width: 100%; }
 .setup-invite { display: flex; flex-wrap: wrap; align-items: center; }
 .setup-invite p { margin-right: auto; }
+@media (max-width: 700px) {
+  .setup-resume { position: sticky; top: 0; z-index: 2; }
+}
 .dashboard-help { position: relative; }
 .dashboard-help-options {
   position: absolute;

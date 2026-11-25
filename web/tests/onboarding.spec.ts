@@ -10,7 +10,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   const requests:string[]=[];
   const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
   const libraryPosts:{path:string;body:unknown}[]=[];
-  let engineError='';
+  let engineFailure:SetupStatus['engine']|null=null;
   let reviewedCommand:string|undefined;
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
   await page.route('**/*', async route=>{
@@ -21,6 +21,12 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services:dashboard.services,gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
     if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
     if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
+    if(url.pathname==='/api/library/scan'&&request.method()==='POST'&&root&&!legacy){
+      libraryPosts.push({path:url.pathname,body:request.postDataJSON()});
+      dashboard.models=[{...small,path:`${root}/${small.name}.gguf`}];
+      setup.model={state:'available',reason:'gguf_available'};
+      return route.fulfill({json:{result:{indexed:1}}});
+    }
     if(url.pathname==='/api/library/add'&&!legacy){
       const {path}=request.postDataJSON();
       libraryPosts.push({path:url.pathname,body:{path}});
@@ -33,14 +39,21 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.pathname.startsWith('/api/setup/')&&request.method()==='POST'){
       const body=request.postDataJSON();
       setupPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
-      if(url.pathname==='/api/setup/test-connection')return route.fulfill({json:{...probe,port:body.port}});
+      if(url.pathname==='/api/setup/test-connection'){
+        const observation={...probe,port:body.port};
+        if(setup.observation?.port===body.port)setup.observation=observation;
+        return route.fulfill({json:observation});
+      }
       if(url.pathname==='/api/setup/connect'){
         setup.observation={...probe,port:body.port};
         return route.fulfill({json:setup.observation});
       }
       if(url.pathname==='/api/setup/recheck')return route.fulfill({json:{...setup,manual_command:reviewedCommand??setup.manual_command}});
       if(url.pathname==='/api/setup/engine'){
-        if(engineError)return route.fulfill({status:409,json:{detail:engineError}});
+        if(engineFailure){
+          setup.engine=engineFailure;
+          return route.fulfill({status:200,json:setup});
+        }
         setup.engine={state:'available',reason:'usable_engine',candidates:[]};
         dashboard.engine.available=true;
         return route.fulfill({json:setup});
@@ -53,10 +66,11 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'usable_engine',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,failEngine:(error:string)=>{engineError=error;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
+const resume=(page:Page)=>page.getByRole('button',{name:'Resume setup',exact:true});
 async function openFromHelp(page:Page){
   await page.getByRole('button',{name:'Help',exact:true}).click({timeout:4000});
   await page.getByRole('button',{name:'Setup',exact:true}).click({timeout:4000});
@@ -79,6 +93,7 @@ test('existing users open Setup on demand and can skip and resume using the keyb
   await page.goto('/');
   await expect(page.getByRole('heading',{name:'Launch workspace'})).toBeVisible();
   await expect(guide(page)).toHaveCount(0);
+  await expect(resume(page)).toHaveCount(0);
   await expect(page.getByRole('dialog')).toHaveCount(0);
   const help=page.getByRole('button',{name:'Help',exact:true});
   await help.focus();
@@ -178,6 +193,33 @@ test('reports connection failures and a saved connection whose last check failed
   expect(f.setupPosts.map(p=>p.path)).toEqual(Array(3).fill('/api/setup/test-connection'));
 });
 
+test('a failed retest of a connected port immediately updates the Runtime without polling',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat'],verified:true};
+  // Stop the dashboard's scheduled status poll; the new status must come from the retest.
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  const runtime=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  await expect(runtime.getByText('fixture/chat')).toBeVisible();
+  await openFromHelp(page);
+  const setup=guide(page);
+  await setup.getByRole('button',{name:'Connect a running server'}).click();
+  await expect(setup.getByRole('textbox',{name:'Local server port'})).toHaveValue('11434');
+  f.setProbe({port:11434,state:'unreachable',reason:'unreachable',model_ids:[],verified:false});
+  const start=f.requests.length;
+  await setup.getByRole('button',{name:'Test connection'}).click();
+  await expect(setup.getByRole('status').getByText('Could not reach a server on this port.')).toBeVisible();
+  await expect(runtime.getByText('Saved connection is not verified',{exact:true})).toBeVisible();
+  await expect(runtime.getByText('Could not reach a server on this port.')).toBeVisible();
+  await expect(runtime.getByText('fixture/chat')).toHaveCount(0);
+  expect(f.requests.slice(start).filter(request=>request.includes('/api/')).sort()).toEqual([
+    'GET /api/setup/status','GET /api/status','POST /api/setup/test-connection',
+  ]);
+  expect(f.setupPosts).toEqual([{path:'/api/setup/test-connection',body:{port:11434},marker:'1'}]);
+});
+
 test('can save an empty model list without marking onboarding as verified',async({page})=>{
   const f=await setupFixture(page);
   f.setProbe({port:11434,state:'reachable',reason:'no_models',model_ids:[],verified:false});
@@ -235,20 +277,27 @@ test('rechecks a missing engine without starting anything and registers only an 
   await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
   await expect(setup.getByRole('heading',{name:'Get a model'})).toHaveCount(0);
   await expect(setup.getByText(f.setup.engine_register_command,{exact:true})).toBeVisible();
-  f.setup.engine={state:'candidate',reason:'candidate_found',candidates:[{id:'approved-cpu',label:'llama.cpp CPU starter'}]};
+  const starter={id:'pinned',label:'llama.cpp CPU starter (b12359)'}, alternate={id:'system',label:'System llama.cpp package'};
+  f.setup.engine={state:'candidate',reason:'engine_candidate_found',candidates:[starter,alternate]};
   const start=f.requests.length;
   await setup.getByRole('button',{name:'Check again'}).click();
-  await expect(setup.getByText('llama.cpp CPU starter',{exact:true})).toBeVisible();
+  await expect(setup.getByText(starter.label,{exact:true})).toBeVisible();
   await expect.poll(()=>f.requests.slice(start)).toEqual(expect.arrayContaining(['POST /api/setup/recheck','GET /api/library']));
   const recheck={path:'/api/setup/recheck',body:{},marker:'1'};
   expect(f.setupPosts).toEqual([recheck]);
-  f.failEngine('This candidate is no longer executable.');
-  await setup.getByRole('button',{name:'Use this engine'}).click();
+  f.failEngine({state:'needs_input',reason:'engine_candidate_unexecutable',candidates:[alternate]});
+  const useEngine=(label:string)=>setup.getByRole('button',{name:'Use this engine',description:label});
+  await useEngine(starter.label).press('Enter');
   await expect(setup.getByRole('alert')).toContainText('This candidate is no longer executable.');
-  f.failEngine('');
-  await setup.getByRole('button',{name:'Use this engine'}).click();
+  await expect(setup.getByText('Engine check complete.',{exact:true})).toHaveCount(0);
+  await expect(setup.getByRole('button',{name:'Check again'})).toBeFocused();
+  await expect(useEngine(starter.label)).toHaveCount(0);
+  await expect(useEngine(alternate.label)).toBeEnabled();
+  f.failEngine(null);
+  await useEngine(alternate.label).press('Enter');
   await expect(setup.getByRole('button',{name:'Preview & launch'})).toBeVisible();
-  expect(f.setupPosts).toEqual([recheck,...Array(2).fill({path:'/api/setup/engine',body:{candidate_id:'approved-cpu'},marker:'1'})]);
+  await expect(setup.getByRole('status')).toHaveText('Engine check complete.');
+  expect(f.setupPosts).toEqual([recheck,...[starter,alternate].map(({id})=>({path:'/api/setup/engine',body:{candidate_id:id},marker:'1'}))]);
   expect(f.requests.filter(request=>/POST \/api\/(library\/scan|launch|stop|services\/)/.test(request))).toEqual([]);
 });
 
@@ -279,6 +328,13 @@ test('uses the real Add GGUF on mobile with an unchanged path containing spaces'
   await expect(page.getByRole('heading',{name:'Added GGUF'})).toBeVisible();
   await expect(page.getByRole('region',{name:'Launch configuration'})).toBeFocused();
   expect(f.libraryPosts).toEqual([{path:'/api/library/add',body:{path}}]);
+  await expect(resume(page)).toBeInViewport();
+  await resume(page).press('Enter');
+  await expect(setup.getByRole('heading',{name:'Run a model on this computer'})).toBeFocused();
+  await expect(setup.getByRole('heading',{name:'Model ready'})).toBeVisible();
+  await setup.getByRole('button',{name:'Skip for now'}).press('Space');
+  await expect(resume(page)).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Help',exact:true})).toBeFocused();
 });
 
 test('a partially added split GGUF reports its missing shard and cannot launch',async({page})=>{
@@ -331,15 +387,24 @@ test('ready local prerequisites open the real preview workspace without launchin
 });
 
 test('without a user service manager, copies an exact foreground command and connects observe-only',async({page,context})=>{
-  const f=await setupFixture(page,{model:true,engine:true});
+  const f=await setupFixture(page,{engine:true,root:'/test/models'});
   f.setup.supervisor={available:false,reason:'user_manager_unavailable'};
   const command="'/test/CPU Starter/llama-server' -m '/test/My Model.gguf' --host 127.0.0.1 --port 11434 -ngl 0";
   f.reviewCommand(command);
   await page.goto('/');
-  await openFromHelp(page);
+  await open(page);
   await local(page);
   const setup=guide(page);
   await expect(setup.getByText(/Managed Start\/Stop is unavailable/)).toBeVisible();
+  await setup.getByRole('button',{name:'Scan configured folder'}).press('Enter');
+  await expect(page.getByRole('button',{name:'Scan folder'})).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByText('Scan complete · 1 indexed')).toBeVisible();
+  expect(f.libraryPosts).toEqual([{path:'/api/library/scan',body:{}}]);
+  await expect(resume(page)).toBeVisible();
+  await resume(page).press('Enter');
+  await expect(setup.getByRole('heading',{name:'Run a model on this computer'})).toBeFocused();
+  await expect(setup.getByRole('heading',{name:'Model ready'})).toBeVisible();
   await expect(setup.getByText(command,{exact:true})).toHaveCount(0);
   expect(f.setupPosts).toEqual([]);
   await setup.getByRole('button',{name:'Check again'}).click();

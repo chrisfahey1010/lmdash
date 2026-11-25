@@ -26,7 +26,9 @@ function recoverable(run:Run|null){return run?.managed&&run.run_id&&run.state===
 export default function Dashboard(){
   const lib=useFeed<Catalog>('/library'),status=useFeed<Status>('/status',2500);
   const setup=useFeed<SetupStatus>('/setup/status');
-  const [showHelp,setShowHelp]=useState(false),[showSetup,setShowSetup]=useState(false),[skipped,setSkipped]=useState(setupWasSkipped);
+  const [showHelp,setShowHelp]=useState(false),[skipped,setSkipped]=useState(setupWasSkipped);
+  const [setupView,setSetupView]=useState<'closed'|'start'|'local'|'library'>('closed');
+  const showSetup=setupView==='start'||setupView==='local',resumeSetup=setupView==='library';
   const [setupFocus,setSetupFocus]=useState<SetupDestination|'help'|null>(null);
   const help=useRef<HTMLButtonElement>(null),libraryAdd=useRef<HTMLButtonElement>(null),libraryScan=useRef<HTMLButtonElement>(null),workspace=useRef<HTMLDivElement>(null);
   const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState('configure');
@@ -43,10 +45,14 @@ export default function Dashboard(){
   const setupData=setup.data?.version===1?setup.data:null;
   const invite=setupData&&!setupData.legacy&&!skipped&&!setupData.observation?.verified
     &&(setupData.engine.state!=='available'||setupData.model.state!=='available');
-  function openSetup(){setShowHelp(false);setShowSetup(true);if(showSetup)document.getElementById('setup-title')?.focus();}
+  function openSetup(){
+    setShowHelp(false);
+    if(showSetup)document.getElementById('setup-title')?.focus();
+    else setSetupView(resumeSetup?'local':'start');
+  }
   function skipSetup(){
     try{localStorage.setItem(SETUP_SKIP,'1');}catch{/* skip still works for this visit */}
-    setSetupFocus('help');setSkipped(true);setShowSetup(false);
+    setSetupFocus('help');setSkipped(true);setSetupView('closed');
   }
   useEffect(()=>{
     if(notice!==LAUNCH_NOTICE)return;
@@ -118,16 +124,20 @@ export default function Dashboard(){
       setChoices(current=>({...current,[checkpoint.id]:{engine:'llama.cpp',targets:{...current[checkpoint.id]?.targets,'llama.cpp':source.id}}}));
       chooseModel(source.id);
     }else setTab('library');
-    setShowSetup(false);setSetupFocus(destination);
+    setSetupView(destination==='preview'?'closed':'library');setSetupFocus(destination);
   }
   const refreshWorkspace=()=>Promise.all([lib.refresh(),status.refresh()]);
+  async function refreshObservation(){
+    await Promise.all([setup.refresh(),status.refresh()]);
+  }
   async function checkSetup(){
     await setup.load('/setup/recheck',{});
     await refreshWorkspace();
   }
   async function useSetupEngine(candidate_id:string){
-    await setup.load('/setup/engine',{candidate_id});
-    await refreshWorkspace();
+    const result=await setup.load('/setup/engine',{candidate_id});
+    if(result.engine.state==='available')await refreshWorkspace();
+    return result;
   }
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
   const previous=connected&&!controlIssue?recoverable(run):undefined;
@@ -159,9 +169,9 @@ export default function Dashboard(){
     });
   }
   return <div className={showSetup?'app setup-open':'app'}><a className="skip" href="#workspace">Skip to workspace</a><header className="masthead"><div className="brand"><img src="/mark.svg" alt=""/><h1>LMDash</h1><span className="brand-divider"/><span className="brand-descriptor">Inference console</span></div><div className="dashboard-tools"><span className={'connection '+(connected?'connected':'')}><i/>{connected?'Connected':status.error?'Disconnected':'Connecting'}</span><div className="dashboard-help" onKeyDown={e=>{if(e.key==='Escape'&&showHelp){setShowHelp(false);help.current?.focus();}}}><button ref={help} aria-expanded={showHelp} aria-controls="dashboard-help-options" onClick={()=>setShowHelp(v=>!v)}>Help</button><div id="dashboard-help-options" className="dashboard-help-options" hidden={!showHelp}><button aria-expanded={showSetup} onClick={openSetup}>Setup</button></div></div></div></header><main>
-    {showSetup?<Onboarding data={setupData} error={setup.error?`Could not check setup: ${setup.error}`:setup.data&&!setupData?'This version of the dashboard cannot read the setup status.':''} canScan={!!lib.data?.root} canPreview={canSetupPreview} locked={locked}
-      onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} onConnect={()=>Promise.all([setup.refresh(),status.refresh()])} onSkip={skipSetup}/>
-      :invite&&<div className="setup-panel setup-invite"><p>Set up a local model or connect a server you already run.</p><button className="primary" onClick={openSetup}>Get started</button></div>}
+    {showSetup?<Onboarding startLocal={setupView==='local'} data={setupData} error={setup.error?`Could not check setup: ${setup.error}`:setup.data&&!setupData?'This version of the dashboard cannot read the setup status.':''} canScan={!!lib.data?.root} canPreview={canSetupPreview} locked={locked}
+      onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} refreshObservation={refreshObservation} onSkip={skipSetup}/>
+      :(resumeSetup||invite)&&<div className={`setup-panel setup-invite${resumeSetup?' setup-resume':''}`}><p>{resumeSetup?'Return to the local model guide.':'Set up a local model or connect a server you already run.'}</p><button className="primary" onClick={openSetup}>{resumeSetup?'Resume setup':'Get started'}</button></div>}
     <Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run)setAction({kind:'stop',run});}}/>
     {(message||notice||status.error||previous)&&<div className="notifications">{status.error&&<Alert>Runtime status: {status.error}</Alert>}{message&&<Alert>{message}<button className="inline-close" aria-label="Dismiss error" onClick={()=>setMessage('')}><X/></button></Alert>}{notice&&<div role="status" className="notice"><Check/>{notice}<button className="inline-close" aria-label="Dismiss notification" onClick={()=>setNotice('')}><X/></button></div>}{run&&previous&&<div className="notice recovery"><span>Previous configuration: <strong>{previous.name}</strong></span><button disabled={locked} onClick={()=>setAction({kind:'restore',run,previous})}><RotateCcw/> Restore previous configuration</button></div>}</div>}
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon/>{name}</button>)}</nav>

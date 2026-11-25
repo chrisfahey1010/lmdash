@@ -8,12 +8,28 @@ import './onboarding.css';
 
 export type SetupDestination='add'|'scan'|'preview';
 type Props={
-  data:SetupStatus|null; error:string; canScan:boolean; canPreview:boolean; locked:boolean;
-  onConnect:()=>Promise<unknown>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<unknown>;
+  startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; canPreview:boolean; locked:boolean;
+  refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };
 
-function ConnectServer({saved,onConnect}:{saved:Observation|null;onConnect:()=>Promise<unknown>}){
+function engineRegistrationIssue(reason:string){
+  switch(reason){
+    case 'engine_candidate_missing':return 'This candidate is no longer installed.';
+    case 'engine_candidate_unexecutable':return 'This candidate is no longer executable.';
+    case 'engine_candidate_unsupported':return 'This candidate did not pass the llama.cpp compatibility check.';
+    case 'engine_candidate_not_trusted':return 'LMDash could not verify this candidate’s source. Review it before registering it from the terminal.';
+    case 'engine_probe_timed_out':return 'This candidate did not respond before the engine check timed out.';
+    case 'engine_candidate_changed':return 'This candidate changed during the check. Review it and try again.';
+    case 'config_busy':return 'LMDash configuration is busy. Try registering the engine again.';
+    case 'config_not_accessible':case 'config_not_editable':case 'config_not_writable':
+      return 'LMDash could not update its configuration to register this engine.';
+    case 'plan_stale':return 'Setup changed before this engine could be registered. Check again.';
+    default:return 'LMDash could not register this engine. Try another candidate or check again.';
+  }
+}
+
+function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refreshObservation:Props['refreshObservation']}){
   const [entered,setEntered]=useState<string|undefined>(),[tested,setTested]=useState<Observation|null>(null);
   const [busy,setBusy]=useState<'test-connection'|'connect'|null>(null),[error,setError]=useState('');
   const [confirmed,setConfirmed]=useState(false);
@@ -29,10 +45,8 @@ function ConnectServer({saved,onConnect}:{saved:Observation|null;onConnect:()=>P
     try{
       const result=await api<Observation>(`/setup/${action}`,{port});
       setTested(result);
-      if(action==='connect'){
-        await onConnect();
-        setConfirmed(result.state==='reachable');
-      }
+      await refreshObservation();
+      setConfirmed(action==='connect'&&result.state==='reachable');
     }catch(e){setError(errorText(e));}finally{setBusy(null);}
   }
   return <section className="setup-route" aria-labelledby="setup-server-title">
@@ -67,8 +81,11 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
     if(busy)return;
     setIssue('');setNotice('');setBusy(true);
     try{
-      if(candidate!==undefined){await onUseEngine(candidate);setNotice('Engine check complete.');}
-      else{await onCheck();setNotice('Setup and model library checked.');}
+      if(candidate!==undefined){
+        const {engine}=await onUseEngine(candidate);
+        if(engine.state==='available')setNotice('Engine check complete.');
+        else setIssue(engineRegistrationIssue(engine.reason));
+      }else{await onCheck();setNotice('Setup and model library checked.');}
     }catch(e){setIssue(errorText(e));}
     finally{setBusy(false);}
   }
@@ -80,7 +97,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
       <li>
         <h4>{engineReady?'Engine ready':'Get llama.cpp'}</h4>
         {engineReady?<p>LMDash can use llama.cpp.</p>:<>
-          {data.engine.state==='candidate'&&data.engine.candidates.length>0?<>
+          {data.engine.candidates.length>0?<>
             <p>LMDash found a possible engine. Choose one to check and register it.</p>
             <ul className="setup-candidates">{data.engine.candidates.map(({id,label})=><li key={id}>
               <span>{label}</span><button aria-disabled={busy} aria-description={label} onClick={()=>{if(!busy){recheck.current?.focus();void check(id);}}}>Use this engine</button>
@@ -125,10 +142,10 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
 }
 
 export default function Onboarding(props:Props){
-  const {data,onConnect,onSkip}=props;
+  const {startLocal,data,refreshObservation,onSkip}=props;
   const title=useRef<HTMLHeadingElement>(null);
-  const [route,setRoute]=useState<'connect'|'local'|null>(null);
-  useLayoutEffect(()=>{title.current?.focus();},[]);
+  const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
+  useLayoutEffect(()=>{if(!startLocal)title.current?.focus();},[startLocal]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
     <p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>
@@ -137,7 +154,7 @@ export default function Onboarding(props:Props){
       <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
       <button onClick={onSkip}>Skip for now</button>
     </div>
-    {route==='connect'&&<ConnectServer saved={data?.observation??null} onConnect={onConnect}/>}
+    {route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
     {route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
   </section>;
 }

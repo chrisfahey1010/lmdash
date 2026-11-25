@@ -8,7 +8,7 @@ Install from source below, open **LMDash** from the application menu, and choose
 
 ### Install from source
 
-Requirements for a source build: Linux, Python 3.12, `uv`, Node 22+ and npm. Desktop registration needs a working `systemd --user` session; LMDash-managed workloads also need a `systemd-run` that supports literal arguments (`--expand-environment=no`).
+Requirements for a source build: Linux, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session; LMDash-managed workloads also need a `systemd-run` that supports literal arguments (`--expand-environment=no`).
 
 ```sh
 ./install.sh
