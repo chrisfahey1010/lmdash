@@ -1,0 +1,139 @@
+import {useLayoutEffect,useRef,useState} from 'react';
+import {api,errorText,type Observation,type SetupStatus} from './api';
+import {Alert} from './components';
+import {ReportedModels} from './Observation';
+import {EngineRecipe,ModelRecipe} from './CpuStarter';
+import ExactCommand from './ExactCommand';
+import './onboarding.css';
+
+export type SetupDestination='add'|'scan'|'preview';
+type Props={
+  data:SetupStatus|null; error:string; canScan:boolean; canPreview:boolean; locked:boolean;
+  onConnect:()=>Promise<unknown>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<unknown>;
+  onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
+};
+
+function ConnectServer({saved,onConnect}:{saved:Observation|null;onConnect:()=>Promise<unknown>}){
+  const [entered,setEntered]=useState<string|undefined>(),[tested,setTested]=useState<Observation|null>(null);
+  const [busy,setBusy]=useState<'test-connection'|'connect'|null>(null),[error,setError]=useState('');
+  const input=useRef<HTMLInputElement>(null);
+  useLayoutEffect(()=>{input.current?.focus();},[]);
+  const value=entered??(saved?String(saved.port):'');
+  const port=Number(value);
+  const valid=/^\d{1,5}$/.test(value)&&port>0&&port<=65535;
+  const verified=tested?.port===port&&tested.verified&&tested.model_ids.length>0;
+  const connected=saved?.port===port&&saved.verified;
+  async function request(action:'test-connection'|'connect'){
+    if(busy||!valid||action==='connect'&&(!verified||connected))return;
+    setError('');setTested(null);setBusy(action);
+    try{
+      const result=await api<Observation>(`/setup/${action}`,{port});
+      setTested(result);
+      if(action==='connect')await onConnect();
+    }catch(e){setError(errorText(e));}finally{setBusy(null);}
+  }
+  return <section className="setup-route" aria-labelledby="setup-server-title">
+    <h3 id="setup-server-title">Connect a running server</h3>
+    <p>Use the port of an already running server on this computer (127.0.0.1). It must provide an OpenAI-compatible model list. LMDash can read that list but cannot start or stop the server.</p>
+    <form onSubmit={e=>{e.preventDefault();void request('test-connection');}}>
+      <label className="field setup-port">Local server port<input ref={input} type="text" inputMode="numeric" placeholder="e.g. 8080" value={value} aria-describedby="setup-port-help" onChange={e=>{setEntered(e.target.value);setTested(null);setError('');}} readOnly={!!busy}/></label>
+      <p id="setup-port-help" className="field-help">Enter a number from 1 to 65535, not a URL.</p>
+      <div className="setup-actions">
+        <button disabled={!!busy||!valid}>Test connection</button>
+        <button className="primary" type="button" disabled={!!busy||!valid||!verified||connected} onClick={()=>void request('connect')}>Connect (observe-only)</button>
+      </div>
+    </form>
+    {error&&<Alert>{error}</Alert>}
+    <div className="setup-result" role="status">
+      {busy?<p>{busy==='connect'?'Saving and checking the connection…':'Checking the model list…'}</p>:tested&&<>
+        {tested.verified&&<strong>{connected?'Connected (observe-only)':'Model list found. Connection not confirmed.'}</strong>}
+        <ReportedModels observation={tested}/>
+      </>}
+    </div>
+  </section>;
+}
+
+function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,onJump,onConnectRoute}:
+  Pick<Props,'data'|'error'|'canScan'|'canPreview'|'locked'|'onCheck'|'onUseEngine'|'onJump'>&{onConnectRoute:()=>void}){
+  const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
+  const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
+  useLayoutEffect(()=>{title.current?.focus();},[]);
+  const engineReady=data?.engine.state==='available',modelReady=data?.model.state==='available';
+
+  async function check(candidate?:string){
+    if(busy)return;
+    setIssue('');setNotice('');setBusy(true);
+    try{
+      if(candidate!==undefined){await onUseEngine(candidate);setNotice('Engine check complete.');}
+      else{await onCheck();setNotice('Setup and model library checked.');}
+    }catch(e){setIssue(errorText(e));}
+    finally{setBusy(false);}
+  }
+
+  return <section className="setup-route" aria-labelledby="setup-local-title">
+    <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
+    <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
+    {data&&<ol className="setup-steps">
+      <li>
+        <h4>{engineReady?'Engine ready':'Get llama.cpp'}</h4>
+        {engineReady?<p>LMDash can use llama.cpp.</p>:<>
+          {data.engine.state==='candidate'&&data.engine.candidates.length>0?<>
+            <p>LMDash found a possible engine. Choose one to check and register it.</p>
+            <ul className="setup-candidates">{data.engine.candidates.map(({id,label})=><li key={id}>
+              <span>{label}</span><button aria-disabled={busy} aria-description={label} onClick={()=>{if(!busy){recheck.current?.focus();void check(id);}}}>Use this engine</button>
+            </li>)}</ul>
+          </>:<>
+            {data.engine.state==='unsupported'&&<p>This engine cannot be used here. Check the build and platform before trying again.</p>}
+            {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
+            <EngineRecipe/>
+          </>}
+          {data.engine_register_command&&<><p>Already built llama.cpp yourself? Open a terminal in the LMDash checkout. Replace the example path with the absolute path to your own <code>llama-server</code>, run the command, then choose <strong>Check again</strong>.</p><ExactCommand title="Register your own llama.cpp build" command={data.engine_register_command}/></>}
+        </>}
+      </li>
+      <li>
+        <h4>{modelReady?'Model ready':'Get a model'}</h4>
+        {modelReady?<p>The library has a usable GGUF file.</p>:<>
+          <ModelRecipe/>
+          <div className="setup-actions">
+            <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
+            {canScan&&<button disabled={locked||busy} onClick={()=>onJump('scan')}>Scan configured folder</button>}
+          </div>
+        </>}
+      </li>
+      <li>
+        <h4>{data.supervisor.available?'Preview & launch':'Start the server in a terminal'}</h4>
+        {!data.supervisor.available&&<p>Managed Start/Stop is unavailable in this session. You can still start a server yourself and connect without giving LMDash control.</p>}
+        {!engineReady||!modelReady?<p>Add the engine and model file first, then choose <strong>Check again</strong>.</p>:data.supervisor.available?
+          <>
+            <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
+            <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>
+          </>:<>
+            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/></>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
+            <div className="setup-actions"><button onClick={onConnectRoute}>Connect the server from your terminal</button></div>
+          </>}
+      </li>
+    </ol>}
+    {!data&&!error&&<p role="status">Checking what is installed…</p>}
+    {(issue||error)&&<Alert>{issue||error}</Alert>}
+    <div className="setup-actions"><button ref={recheck} aria-disabled={busy} onClick={()=>void check()}>Check again</button></div>
+    <p className="setup-result" role="status">{busy?'Checking setup…':notice}</p>
+  </section>;
+}
+
+export default function Onboarding(props:Props){
+  const {data,onConnect,onSkip}=props;
+  const title=useRef<HTMLHeadingElement>(null);
+  const [route,setRoute]=useState<'connect'|'local'|null>(null);
+  useLayoutEffect(()=>{title.current?.focus();},[]);
+  return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
+    <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
+    <p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>
+    <div className="setup-actions">
+      <button aria-pressed={route==='connect'} onClick={()=>setRoute('connect')}>Connect a running server</button>
+      <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
+      <button onClick={onSkip}>Skip for now</button>
+    </div>
+    {route==='connect'&&<ConnectServer saved={data?.observation??null} onConnect={onConnect}/>}
+    {route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
+  </section>;
+}

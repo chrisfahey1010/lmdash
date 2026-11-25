@@ -1,0 +1,349 @@
+import {expect,test,type Page} from '@playwright/test';
+import {fixture,small} from './fixture';
+import type {Observation,SetupStatus} from '../src/api';
+
+const cpuPreset={id:'cpu',name:'CPU starter',options:{alias:'fixture-starter',context:2048,gpu_layers:'0',port:8222}};
+
+async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null}={}) {
+  const dashboard=await fixture(page);
+  const setup:SetupStatus={version:1,legacy,engine:{state:'not_configured',reason:'no_engine',candidates:[]},model:{state:'not_configured',reason:'no_model'},supervisor:{available:true,reason:null},observation:null};
+  const requests:string[]=[];
+  const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
+  const libraryPosts:{path:string;body:unknown}[]=[];
+  let engineError='';
+  let reviewedCommand:string|undefined;
+  let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
+  await page.route('**/*', async route=>{
+    const request=route.request(),url=new URL(request.url());
+    requests.push(`${request.method()} ${url.pathname}`);
+    if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
+    if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setup});
+    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services:dashboard.services,gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
+    if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
+    if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
+    if(url.pathname==='/api/library/add'&&!legacy){
+      const {path}=request.postDataJSON();
+      libraryPosts.push({path:url.pathname,body:{path}});
+      const error=path.includes('00001-of-00002')?'Example-00002-of-00002.gguf: No such file or directory.':'';
+      const added={...small,id:'added',name:'Added GGUF',path,available:!error,error};
+      dashboard.models.push(added);
+      if(added.available)setup.model={state:'available',reason:'usable_gguf'};
+      return route.fulfill({json:{model:added}});
+    }
+    if(url.pathname.startsWith('/api/setup/')&&request.method()==='POST'){
+      const body=request.postDataJSON();
+      setupPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
+      if(url.pathname==='/api/setup/test-connection')return route.fulfill({json:{...probe,port:body.port}});
+      if(url.pathname==='/api/setup/connect'){
+        setup.observation={...probe,port:body.port};
+        return route.fulfill({json:setup.observation});
+      }
+      if(url.pathname==='/api/setup/recheck')return route.fulfill({json:{...setup,manual_command:reviewedCommand??setup.manual_command}});
+      if(url.pathname==='/api/setup/engine'){
+        if(engineError)return route.fulfill({status:409,json:{detail:engineError}});
+        setup.engine={state:'available',reason:'usable_engine',candidates:[]};
+        dashboard.engine.available=true;
+        return route.fulfill({json:setup});
+      }
+    }
+    return route.fallback();
+  });
+  if(!legacy){
+    dashboard.models=model?[small]:[];dashboard.services=[];dashboard.engine.available=engine;
+    if(engine)setup.engine={state:'available',reason:'usable_engine',candidates:[]};
+    if(model)setup.model={state:'available',reason:'usable_gguf'};
+  }
+  return {dashboard,setup,requests,setupPosts,libraryPosts,failEngine:(error:string)=>{engineError=error;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
+}
+const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
+const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
+async function openFromHelp(page:Page){
+  await page.getByRole('button',{name:'Help',exact:true}).click({timeout:4000});
+  await page.getByRole('button',{name:'Setup',exact:true}).click({timeout:4000});
+}
+const local=(page:Page)=>guide(page).getByRole('button',{name:'Run a model on this computer'}).click({timeout:4000});
+
+test('a fresh dashboard offers both routes without scanning, probing or starting anything',async({page})=>{
+  const {requests}=await setupFixture(page);
+  await page.goto('/');
+  await open(page);
+  await expect(guide(page).getByRole('button',{name:'Connect a running server'})).toBeVisible();
+  await expect(guide(page).getByRole('button',{name:'Run a model on this computer'})).toBeVisible();
+  await expect.poll(()=>requests.filter(request=>request==='GET /api/status').length).toBeGreaterThan(1);
+  expect(requests.filter(request=>request.includes(' /api/')||request.startsWith('Network:')).filter(request=>
+    !['GET /api/setup/status','GET /api/status','GET /api/library','GET /api/logs'].includes(request))).toEqual([]);
+});
+
+test('existing users open Setup on demand and can skip and resume using the keyboard',async({page})=>{
+  await setupFixture(page,{legacy:true});
+  await page.goto('/');
+  await expect(page.getByRole('heading',{name:'Launch workspace'})).toBeVisible();
+  await expect(guide(page)).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  const help=page.getByRole('button',{name:'Help',exact:true});
+  await help.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button',{name:'Setup',exact:true})).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(guide(page).getByRole('heading',{name:'Get started'})).toBeFocused();
+  const skip=guide(page).getByRole('button',{name:'Skip for now'});
+  await skip.focus();
+  await page.keyboard.press('Space');
+  await expect(guide(page)).toHaveCount(0);
+  await expect(help).toBeFocused();
+  await page.reload();
+  await help.click();
+  await page.getByRole('button',{name:'Setup',exact:true}).click();
+  await expect(guide(page)).toBeVisible();
+});
+
+test('a fresh user who skips can resume even after a reload',async({page})=>{
+  await setupFixture(page);
+  await page.goto('/');
+  await open(page);
+  await guide(page).getByRole('button',{name:'Skip for now'}).click();
+  const checked=page.waitForResponse('**/api/setup/status');
+  await page.reload();
+  await checked;
+  await expect(page.getByRole('button',{name:'Get started',exact:true})).toHaveCount(0);
+  await page.getByRole('button',{name:'Help',exact:true}).click();
+  await page.getByRole('button',{name:'Setup',exact:true}).click();
+  await expect(guide(page)).toBeVisible();
+});
+
+test('tests a localhost port without saving, then explicitly connects without control or inference',async({page})=>{
+  const f=await setupFixture(page);
+  await page.goto('/');
+  await open(page);
+  const runtime=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByText('Not connected',{exact:true})).toBeVisible();
+  await guide(page).getByRole('button',{name:'Connect a running server'}).click();
+  const port=guide(page).getByRole('textbox',{name:'Local server port'});
+  await expect(port).toBeFocused();
+  const connect=guide(page).getByRole('button',{name:'Connect (observe-only)'});
+  await expect(connect).toBeDisabled();
+  await port.fill('11434');
+  await guide(page).getByRole('button',{name:'Test connection'}).click();
+  await expect(guide(page).getByText('fixture/chat')).toBeVisible();
+  await expect(guide(page).getByText(/has not generated a response/)).toBeVisible();
+  await expect(runtime.getByText('Not connected',{exact:true})).toBeVisible();
+  await port.fill('11435');
+  await expect(connect).toBeDisabled();
+  await guide(page).getByRole('button',{name:'Test connection'}).click();
+  await connect.click();
+  await expect(runtime.getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  await expect(runtime.getByText('127.0.0.1:11435')).toBeVisible();
+  await expect(runtime.getByText('fixture/chat')).toBeVisible();
+  await expect(runtime.getByText(/latest explicit check/i)).toBeVisible();
+  await expect(runtime.getByRole('button',{name:/start|stop/i})).toHaveCount(0);
+  expect(f.setupPosts).toEqual([
+    {path:'/api/setup/test-connection',body:{port:11434},marker:'1'},
+    {path:'/api/setup/test-connection',body:{port:11435},marker:'1'},
+    {path:'/api/setup/connect',body:{port:11435},marker:'1'},
+  ]);
+  expect(f.dashboard.posts).toEqual([]);
+  await page.reload();
+  await expect(runtime.getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Get started',exact:true})).toHaveCount(0);
+});
+
+test('reports connection failures and a saved connection whose last check failed',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.observation={port:11434,state:'unreachable',reason:'Could not reach the saved server.',model_ids:[],verified:false};
+  await page.goto('/');
+  const runtime=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByText('Saved connection is not verified',{exact:true})).toBeVisible();
+  await expect(runtime.getByText('Could not reach the saved server.')).toBeVisible();
+  await open(page);
+  await guide(page).getByRole('button',{name:'Connect a running server'}).click();
+  const port=guide(page).getByRole('textbox',{name:'Local server port'});
+  await expect(port).toHaveValue('11434');
+  const testConnection=guide(page).getByRole('button',{name:'Test connection'});
+  await port.fill('http://127.0.0.1:11434');
+  await expect(testConnection).toBeDisabled();
+  await port.fill('11434');
+  for(const [state,reason,copy] of [
+    ['unreachable','unreachable','Could not reach a server on this port.'],
+    ['wrong_api','wrong_api','The server did not return a compatible model list.'],
+    ['no_models','no_models','The server did not list any models.'],
+  ]){
+    f.setProbe({port:11434,state,reason,model_ids:[],verified:false});
+    await testConnection.click();
+    await expect(guide(page).getByRole('status').getByText(copy)).toBeVisible();
+    await expect(guide(page).getByRole('button',{name:'Connect (observe-only)'})).toBeDisabled();
+  }
+  expect(f.setupPosts.map(p=>p.path)).toEqual(Array(3).fill('/api/setup/test-connection'));
+});
+
+test('guides a missing engine and missing model independently, with pinned CPU starter links',async({page})=>{
+  const f=await setupFixture(page);
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const setup=guide(page);
+  await expect(setup.getByRole('heading',{name:'Run a model on this computer'})).toBeFocused();
+  await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
+  await expect(setup.getByRole('heading',{name:'Get a model'})).toBeVisible();
+  await expect(setup.getByText(/2 GiB and 4 GiB/)).toBeVisible();
+  await expect(setup.getByText(/not a whole-system RAM requirement/)).toBeVisible();
+  await expect(setup.getByRole('link',{name:'Download llama.cpp b12359'})).toHaveAttribute('href','https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz');
+  await expect(setup.getByRole('link',{name:'Download the starter GGUF'})).toHaveAttribute('href','https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true');
+  await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
+  await expect(setup.locator('pre:visible')).toContainText('0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e');
+  await expect(setup.locator('pre:visible')).toContainText('tar --no-same-owner -xzf');
+  await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
+  await setup.getByText('Check the model download',{exact:true}).click();
+  await expect(setup.locator('pre:visible')).toContainText('74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db');
+  await expect(setup.getByRole('button',{name:'Preview & launch'})).toHaveCount(0);
+  expect(f.setupPosts).toEqual([]);
+  expect(f.requests.filter(request=>request.startsWith('Network:'))).toEqual([]);
+});
+
+test('rechecks a missing engine without starting anything and registers only an explicit candidate',async({page})=>{
+  const f=await setupFixture(page,{model:true});
+  f.setup.engine_register_command=".venv/bin/python -B -m lmdash setup register-engine '/path with spaces/llama-server'";
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const setup=guide(page);
+  await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
+  await expect(setup.getByRole('heading',{name:'Get a model'})).toHaveCount(0);
+  await expect(setup.getByText(f.setup.engine_register_command,{exact:true})).toBeVisible();
+  f.setup.engine={state:'candidate',reason:'candidate_found',candidates:[{id:'approved-cpu',label:'llama.cpp CPU starter'}]};
+  const start=f.requests.length;
+  await setup.getByRole('button',{name:'Check again'}).click();
+  await expect(setup.getByText('llama.cpp CPU starter',{exact:true})).toBeVisible();
+  await expect.poll(()=>f.requests.slice(start)).toEqual(expect.arrayContaining(['POST /api/setup/recheck','GET /api/library']));
+  const recheck={path:'/api/setup/recheck',body:{},marker:'1'};
+  expect(f.setupPosts).toEqual([recheck]);
+  f.failEngine('This candidate is no longer executable.');
+  await setup.getByRole('button',{name:'Use this engine'}).click();
+  await expect(setup.getByRole('alert')).toContainText('This candidate is no longer executable.');
+  f.failEngine('');
+  await setup.getByRole('button',{name:'Use this engine'}).click();
+  await expect(setup.getByRole('button',{name:'Preview & launch'})).toBeVisible();
+  expect(f.setupPosts).toEqual([recheck,...Array(2).fill({path:'/api/setup/engine',body:{candidate_id:'approved-cpu'},marker:'1'})]);
+  expect(f.requests.filter(request=>/POST \/api\/(library\/scan|launch|stop|services\/)/.test(request))).toEqual([]);
+});
+
+test('uses the real Add GGUF on mobile with an unchanged path containing spaces',async({page})=>{
+  await page.setViewportSize({width:390,height:780});
+  const f=await setupFixture(page,{engine:true});
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const setup=guide(page);
+  await expect(setup.getByRole('heading',{name:'Get a model'})).toBeVisible();
+  await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toHaveCount(0);
+  await expect(setup.getByRole('button',{name:'Scan configured folder'})).toHaveCount(0);
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await setup.getByRole('button',{name:'Add a GGUF you already have'}).press('Enter');
+  await expect(setup).toHaveCount(0);
+  const add=page.getByRole('region',{name:'Model library'}).getByRole('button',{name:'Add GGUF'});
+  await expect(add).toBeFocused();
+  await page.keyboard.press('Enter');
+  const path='/home/test/My Models/Qwen Instruct.gguf';
+  const input=page.getByRole('textbox',{name:'GGUF path'});
+  await expect(input).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(add).toBeFocused();
+  await page.keyboard.press('Enter');
+  await input.fill(path);
+  await page.getByRole('button',{name:'Add to library'}).click();
+  await expect(page.getByRole('heading',{name:'Added GGUF'})).toBeVisible();
+  await expect(page.getByRole('region',{name:'Launch configuration'})).toBeFocused();
+  expect(f.libraryPosts).toEqual([{path:'/api/library/add',body:{path}}]);
+});
+
+test('a partially added split GGUF reports its missing shard and cannot launch',async({page})=>{
+  const f=await setupFixture(page,{engine:true});
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  await guide(page).getByRole('button',{name:'Add a GGUF you already have'}).click();
+  await page.keyboard.press('Enter');
+  const path='/home/test/Downloads/Example-00001-of-00002.gguf';
+  await page.getByRole('textbox',{name:'GGUF path'}).fill(path);
+  await page.getByRole('button',{name:'Add to library'}).click();
+  await expect(page.getByText(/Example-00002-of-00002\.gguf: No such file/)).toBeVisible();
+  await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  await openFromHelp(page);
+  await local(page);
+  await expect(guide(page).getByRole('heading',{name:'Get a model'})).toBeVisible();
+  expect(f.libraryPosts).toEqual([{path:'/api/library/add',body:{path}}]);
+});
+
+test('focuses the existing Scan folder control without scanning unless activated',async({page})=>{
+  await setupFixture(page,{engine:true,root:'/fixtures/models'});
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  await guide(page).getByRole('button',{name:'Scan configured folder'}).click();
+  await expect(page.getByRole('button',{name:'Scan folder'})).toBeFocused();
+  await expect(page.getByText('Scan complete')).toHaveCount(0);
+  await page.keyboard.press('Enter');
+  await expect(page.getByText(/Scan complete/)).toBeVisible();
+});
+
+test('ready local prerequisites open the real preview workspace without launching',async({page})=>{
+  const f=await setupFixture(page,{model:true,engine:true});
+  await page.goto('/');
+  await expect(page.getByRole('heading',{name:'Launch workspace'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Get started',exact:true})).toHaveCount(0);
+  await openFromHelp(page);
+  await local(page);
+  await expect(guide(page).getByRole('heading',{name:'Get llama.cpp'})).toHaveCount(0);
+  await expect(guide(page).getByRole('heading',{name:'Get a model'})).toHaveCount(0);
+  await guide(page).getByRole('button',{name:'Preview & launch'}).click();
+  await expect(page.getByRole('region',{name:'Launch configuration'})).toBeFocused();
+  await expect(page.getByRole('button',{name:'Launch model'})).toBeEnabled();
+  await expect(page.getByRole('combobox',{name:'Saved preset'})).toHaveValue('cpu');
+  await expect(page.getByRole('spinbutton',{name:'Context length'})).toHaveValue('2048');
+  await expect(page.getByRole('textbox',{name:'GPU layers'})).toHaveValue('0');
+  await expect(page.getByRole('heading',{name:'Exact command'})).toBeVisible();
+  expect(f.requests.filter(request=>request.startsWith('POST /api/launch'))).toEqual([]);
+});
+
+test('without a user service manager, copies an exact foreground command and connects observe-only',async({page,context})=>{
+  const f=await setupFixture(page,{model:true,engine:true});
+  f.setup.supervisor={available:false,reason:'user_manager_unavailable'};
+  const command="'/test/CPU Starter/llama-server' -m '/test/My Model.gguf' --host 127.0.0.1 --port 11434 -ngl 0";
+  f.reviewCommand(command);
+  await page.goto('/');
+  await openFromHelp(page);
+  await local(page);
+  const setup=guide(page);
+  await expect(setup.getByText(/Managed Start\/Stop is unavailable/)).toBeVisible();
+  await expect(setup.getByText(command,{exact:true})).toHaveCount(0);
+  expect(f.setupPosts).toEqual([]);
+  await setup.getByRole('button',{name:'Check again'}).click();
+  await expect(setup.getByText(command,{exact:true})).toBeVisible();
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  await setup.getByRole('button',{name:'Copy command',exact:true}).click();
+  await expect(setup.getByRole('button',{name:'Copied',exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe(command);
+  await expect(setup.getByRole('button',{name:'Preview & launch'})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  await setup.getByRole('button',{name:'Connect the server from your terminal'}).click();
+  const port=setup.getByRole('textbox',{name:'Local server port'});
+  await expect(port).toBeFocused();
+  await port.fill('11434');
+  await setup.getByRole('button',{name:'Test connection'}).click();
+  await setup.getByRole('button',{name:'Connect (observe-only)'}).click();
+  await expect(page.getByRole('region',{name:'Running server connection'}).getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  expect(f.requests.filter(request=>/POST \/api\/(launch|stop|services\/)/.test(request))).toEqual([]);
+});
+
+test('the separately observed port cannot be used as a managed launch target',async({page})=>{
+  const f=await setupFixture(page,{engine:true,model:true});
+  f.setup.observation={port:8222,state:'reachable',reason:'model_list_verified',model_ids:['separate/model'],verified:true};
+  await page.goto('/');
+  await expect(page.getByRole('heading',{name:'No managed model running'})).toBeVisible();
+  const launch=page.getByRole('button',{name:'Launch model'});
+  await expect(launch).toBeDisabled();
+  await expect(page.getByText(/This port is reserved for an observe-only connection/)).toBeVisible();
+  await page.getByRole('spinbutton',{name:'Port',exact:true}).fill('8223');
+  await expect(launch).toBeEnabled();
+  expect(f.requests.filter(request=>request.startsWith('POST /api/launch'))).toEqual([]);
+});

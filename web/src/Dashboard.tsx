@@ -1,6 +1,6 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type Status,type StrataModel} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
@@ -10,30 +10,51 @@ import StrataEditor,{type StrataDraft} from './StrataEditor';
 import MayaEditor,{type MayaDraft} from './MayaEditor';
 import Monitor,{serviceActions} from './Monitor';
 import Runtime from './Runtime';
+import Onboarding,{type SetupDestination} from './Onboarding';
 import {prepareLaunch,runtimeIssue,type LaunchRequest,type LaunchTarget} from './launch';
 import './engines.css';
 
 type Action={kind:'switch';run:Run;target:LaunchTarget}|{kind:'stop';run:Run}|{kind:'service';service:Service;verb:string}|{kind:'restore';run:Run;previous:PreviousRun};
 const RUN_CHANGED='The active run changed. Review the runtime before trying again.';
 const LAUNCH_NOTICE='Launch request submitted.';
+const SETUP_SKIP='lmdash.setup-skipped.v1';
+function setupWasSkipped(){try{return localStorage.getItem(SETUP_SKIP)==='1';}catch{return false;}}
 type EngineChoice={engine:EngineId;targets?:Partial<Record<EngineId,string>>};
 const tabs=[{id:'library',name:'Library',Icon:Folder},{id:'configure',name:'Configure',Icon:SlidersHorizontal},{id:'monitor',name:'Monitor',Icon:Activity}];
 function sameRun(before:Run,now:Run){return before.run_id===now.run_id&&before.managed===now.managed;}
 function recoverable(run:Run|null){return run?.managed&&run.run_id&&run.state==='failed'?run.previous:undefined;}
 export default function Dashboard(){
   const lib=useFeed<Catalog>('/library'),status=useFeed<Status>('/status',2500);
+  const setup=useFeed<SetupStatus>('/setup/status');
+  const [showHelp,setShowHelp]=useState(false),[showSetup,setShowSetup]=useState(false),[skipped,setSkipped]=useState(setupWasSkipped);
+  const [setupFocus,setSetupFocus]=useState<SetupDestination|'help'|null>(null);
+  const help=useRef<HTMLButtonElement>(null),libraryAdd=useRef<HTMLButtonElement>(null),libraryScan=useRef<HTMLButtonElement>(null),workspace=useRef<HTMLDivElement>(null);
   const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState('configure');
   const [choices,setChoices]=useState<Record<string,EngineChoice>>({});
   const llamaDrafts=useRef(new Map<string,LlamaDraft>());
   const strataDrafts=useRef(new Map<string,StrataDraft>());
   const mayaDrafts=useRef(new Map<string,MayaDraft>());
   const [action,setAction]=useState<Action|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[notice,setNotice]=useState('');const guard=useRef(false);
+  useLayoutEffect(()=>{
+    if(showSetup||!setupFocus)return;
+    const destination=setupFocus==='help'?help.current:setupFocus==='add'?libraryAdd.current:setupFocus==='scan'?libraryScan.current:workspace.current?.querySelector<HTMLElement>('.editor[tabindex="-1"]');
+    (destination??workspace.current)?.focus();setSetupFocus(null);
+  },[showSetup,setupFocus]);
+  const setupData=setup.data?.version===1?setup.data:null;
+  const invite=setupData&&!setupData.legacy&&!skipped&&!setupData.observation?.verified
+    &&(setupData.engine.state!=='available'||setupData.model.state!=='available');
+  function openSetup(){setShowHelp(false);setShowSetup(true);if(showSetup)document.getElementById('setup-title')?.focus();}
+  function skipSetup(){
+    try{localStorage.setItem(SETUP_SKIP,'1');}catch{/* skip still works for this visit */}
+    setSetupFocus('help');setSkipped(true);setShowSetup(false);
+  }
   useEffect(()=>{
     if(notice!==LAUNCH_NOTICE)return;
     const timer=setTimeout(()=>setNotice(current=>current===LAUNCH_NOTICE?'':current),5000);
     return()=>clearTimeout(timer);
   },[notice]);
   const run=status.data?.run??null;
+  const observedPort=status.data?.observation?.port;
   const controlIssue=supervisorIssue(status.data?.supervisor);
   const sources=lib.data?.models??[],entries=catalogEntries(lib.data);
   const defaultSource=choose(sources,null);
@@ -64,9 +85,9 @@ export default function Dashboard(){
     setMessage('');setNotice('');
   };
   async function checkedRun(old:Run,target:LaunchTarget){
-    const {run:current,supervisor}=await status.refresh();
+    const {run:current,supervisor,observation}=await status.refresh();
     if(!sameRun(old,current))throw new Error(RUN_CHANGED);
-    const block=supervisorIssue(supervisor)||runtimeIssue(current,target.port,target.request.engine);
+    const block=supervisorIssue(supervisor)||runtimeIssue(current,target.port,target.request.engine,observation?.port);
     if(block)throw new Error(block);
     return current;
   }
@@ -86,6 +107,28 @@ export default function Dashboard(){
     });
   }
   const connected=!!status.data&&!status.error;const locked=busy||!!action;
+  const setupTarget=sources.filter(isLlamaModel).filter(source=>source.available).map(source=>({source,entry:entries.find(e=>e.targets['llama.cpp']?.includes(source.id)&&!e.incompatible?.['llama.cpp'])}));
+  const setupModel=setupTarget.find(item=>item.entry&&item.source.id===model?.id)??setupTarget.find(item=>item.entry);
+  const canSetupPreview=!!setupModel&&!!lookup('llama.cpp')?.available&&connected&&!lib.error&&!controlIssue;
+  function jumpFromSetup(destination:SetupDestination){
+    if(locked)return;
+    if(destination==='preview'){
+      if(!canSetupPreview||!setupModel?.entry)return;
+      const {source,entry:checkpoint}=setupModel;
+      setChoices(current=>({...current,[checkpoint.id]:{engine:'llama.cpp',targets:{...current[checkpoint.id]?.targets,'llama.cpp':source.id}}}));
+      chooseModel(source.id);
+    }else setTab('library');
+    setShowSetup(false);setSetupFocus(destination);
+  }
+  const refreshWorkspace=()=>Promise.all([lib.refresh(),status.refresh()]);
+  async function checkSetup(){
+    await setup.load('/setup/recheck',{});
+    await refreshWorkspace();
+  }
+  async function useSetupEngine(candidate_id:string){
+    await setup.load('/setup/engine',{candidate_id});
+    await refreshWorkspace();
+  }
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
   const previous=connected&&!controlIssue?recoverable(run):undefined;
   function confirm(){
@@ -115,14 +158,18 @@ export default function Dashboard(){
       setAction(null);await status.refresh();setNotice(notice);
     });
   }
-  return <div className="app"><a className="skip" href="#workspace">Skip to workspace</a><header className="masthead"><div className="brand"><img src="/mark.svg" alt=""/><h1>LMDash</h1><span className="brand-divider"/><span className="brand-descriptor">Inference console</span></div><span className={'connection '+(connected?'connected':'')}><i/>{connected?'Connected':status.error?'Disconnected':'Connecting'}</span></header><main><Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run)setAction({kind:'stop',run});}}/>
+  return <div className={showSetup?'app setup-open':'app'}><a className="skip" href="#workspace">Skip to workspace</a><header className="masthead"><div className="brand"><img src="/mark.svg" alt=""/><h1>LMDash</h1><span className="brand-divider"/><span className="brand-descriptor">Inference console</span></div><div className="dashboard-tools"><span className={'connection '+(connected?'connected':'')}><i/>{connected?'Connected':status.error?'Disconnected':'Connecting'}</span><div className="dashboard-help" onKeyDown={e=>{if(e.key==='Escape'&&showHelp){setShowHelp(false);help.current?.focus();}}}><button ref={help} aria-expanded={showHelp} aria-controls="dashboard-help-options" onClick={()=>setShowHelp(v=>!v)}>Help</button><div id="dashboard-help-options" className="dashboard-help-options" hidden={!showHelp}><button aria-expanded={showSetup} onClick={openSetup}>Setup</button></div></div></div></header><main>
+    {showSetup?<Onboarding data={setupData} error={setup.error?`Could not check setup: ${setup.error}`:setup.data&&!setupData?'This version of the dashboard cannot read the setup status.':''} canScan={!!lib.data?.root} canPreview={canSetupPreview} locked={locked}
+      onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} onConnect={()=>Promise.all([setup.refresh(),status.refresh()])} onSkip={skipSetup}/>
+      :invite&&<div className="setup-panel setup-invite"><p>Set up a local model or connect a server you already run.</p><button className="primary" onClick={openSetup}>Get started</button></div>}
+    <Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run)setAction({kind:'stop',run});}}/>
     {(message||notice||status.error||previous)&&<div className="notifications">{status.error&&<Alert>Runtime status: {status.error}</Alert>}{message&&<Alert>{message}<button className="inline-close" aria-label="Dismiss error" onClick={()=>setMessage('')}><X/></button></Alert>}{notice&&<div role="status" className="notice"><Check/>{notice}<button className="inline-close" aria-label="Dismiss notification" onClick={()=>setNotice('')}><X/></button></div>}{run&&previous&&<div className="notice recovery"><span>Previous configuration: <strong>{previous.name}</strong></span><button disabled={locked} onClick={()=>setAction({kind:'restore',run,previous})}><RotateCcw/> Restore previous configuration</button></div>}</div>}
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>setTab(id)}><Icon/>{name}</button>)}</nav>
-    <div className="workspace" id="workspace" tabIndex={-1} data-panel={tab}>
-      <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} locked={locked}/>
-      {entry&&isLlamaModel(model)&&engine&&(status.data||status.error)&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
-      {entry&&model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
-      {entry&&model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
+    <div className="workspace" ref={workspace} id="workspace" tabIndex={-1} data-panel={tab}>
+      <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} onAdded={id=>{chooseModel(id);setSetupFocus('preview');}} locked={locked} addButton={libraryAdd} scanButton={libraryScan} onCatalogChange={()=>{void setup.refresh().catch(()=>{});}}/>
+      {entry&&isLlamaModel(model)&&engine&&(status.data||status.error)&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} observedPort={observedPort} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='strata'&&(status.data||status.error)&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
+      {entry&&model?.engine==='maya'&&(status.data||status.error)&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
       {entry&&!model&&(status.data||status.error)&&<SetupLaunch key={`${entry.id}:${engineId}`} entry={entry} engine={engineId} status={engine} choice={engineChoice} run={run} locked={locked} refresh={lib.refresh}/>}
       {(!entry||!(status.data||status.error))&&<NoModel loaded={!!lib.data&&!entry} canScan={!!lib.data?.root} strata={!!lib.data?.engines?.strata} openLibrary={lib.data?.engines?.strata||lib.data?.engines?.maya?()=>setTab('library'):undefined}/>}
       <Monitor services={status.data?.services} run={run} stale={!connected} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})}/>

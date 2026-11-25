@@ -1,7 +1,7 @@
 export type EngineId = 'llama.cpp'|'strata'|'maya';
 export const engineIds:readonly EngineId[]=['llama.cpp','strata','maya'];
 export const engineLabel:Record<EngineId,string>={'llama.cpp':'llama.cpp',strata:'Strata',maya:'Maya'};
-export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
+export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; error?:string; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
 export type StrataModel = { engine:'strata'; id:string; name:string; profile:string; revision:string|null; available:boolean; error?:string };
 export type MayaModel = {engine:'maya';id:string;name:string;revision:string|null;available:boolean;error?:string;profiles:Partial<Record<MayaProfile,MayaSettings>>};
 export type Model = LlamaModel|StrataModel|MayaModel;
@@ -20,7 +20,18 @@ export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Part
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
-export type Status = {run:Run;services:Service[];supervisor?:Supervisor;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type SetupStatus = {
+  version:1;
+  legacy:boolean;
+  engine:{state:'not_configured'|'candidate'|'available'|'needs_input'|'unsupported';reason:string;candidates:{id:string;label:string}[]};
+  model:{state:'not_configured'|'available';reason:string};
+  supervisor:{available:boolean;reason:string|null};
+  observation:Observation|null;
+  manual_command?:string|null;
+  engine_register_command?:string;
+};
+export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
+export type Status = {run:Run;services:Service[];supervisor?:Supervisor;observation?:Observation|null;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · '+(supervisor.reason==='literal_argv_unsupported'?'systemd-run lacks literal argument support.':'no working systemd user manager.');

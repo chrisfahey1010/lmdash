@@ -7,8 +7,9 @@ export type LaunchRequest={model_id:string;name:string}&(
 );
 export type LaunchTarget={request:LaunchRequest;port:number|'';servedAs:string};
 
-export function runtimeIssue(run:Run|null,port:number|'',engine:EngineId='llama.cpp'){
+export function runtimeIssue(run:Run|null,port:number|'',engine:EngineId='llama.cpp',observedPort?:number){
   if(!run||run.state==='unknown')return 'Runtime status is unavailable. Wait for a successful status check.';
+  if(port===observedPort)return 'This port is reserved for an observe-only connection. Choose another port to launch a separate model.';
   if(engine==='maya'&&run.state==='external'&&run.engine==='maya')return 'Standalone Maya is using the GPU or can reload on demand. Stop it outside LMDash before launching Maya.';
   if(['external','conflict'].includes(run.state)){
     if(!run.managed&&run.port&&port&&run.port!==port)return '';

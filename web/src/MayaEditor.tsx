@@ -65,8 +65,8 @@ function useMayaPreview(model:MayaModel,request:string,delay:number){
   return request&&result?.model===model&&result.request===request?result:undefined;
 }
 
-type Props={model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
-export default function MayaEditor({model,modelName,engine,libraryError,run,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
+export default function MayaEditor({model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [initialRun]=useState(()=>run?.managed&&run.engine==='maya'&&run.configuration?.model_id===model.id?run.configuration:undefined);
   const [draft,setDraft]=useState<MayaDraft|null>(rememberedDraft??null);
@@ -99,7 +99,7 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,lock
   const previewIssue=localIssue||current?.error;
   const base=presets?.find(p=>p.id===draft?.presetId),presetId=base?.id??'';
   const dirty=!!validation||!sameMayaOverrides(overrides,base?.options??{});
-  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'maya'):'');
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'maya',observedPort):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='maya'&&run.state!=='failed'&&configuration?.model_id===model.id&&!!options
     &&configuration.options.revision===options.revision&&run.port===preview?.port&&presetId===(configuration.preset_id??'')

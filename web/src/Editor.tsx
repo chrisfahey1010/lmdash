@@ -12,8 +12,8 @@ function launchPreset(config:LaunchConfiguration, fallback:Options, presets:Pres
   return preferred(presets.filter(p=>sameOptions({...fallback,...p.options},initial)))??preferred(presets);
 }
 export type LlamaDraft={options:Options;presetId:string};
-type Props={model:LlamaModel;modelName:string;engine:Engine;run:Run|null;locked:boolean;controlIssue:string;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void;engineChoice:ReactNode;rememberedDraft?:LlamaDraft;onDraft:(draft:LlamaDraft)=>void};
-export default function Editor({model,modelName,engine,run,locked,controlIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft}:Props){
+type Props={model:LlamaModel;modelName:string;engine:Engine;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void;engineChoice:ReactNode;rememberedDraft?:LlamaDraft;onDraft:(draft:LlamaDraft)=>void};
+export default function Editor({model,modelName,engine,run,observedPort,locked,controlIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft}:Props){
   const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId();
   const [initialLaunch]=useState(()=>(run?.engine??'llama.cpp')==='llama.cpp'&&run?.configuration?.model_id===model.id?run.configuration:undefined);
   const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[saveAs,setSaveAs]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
@@ -28,7 +28,7 @@ export default function Editor({model,modelName,engine,run,locked,controlIssue,l
     &&sameOptions(options,{...fallback,...configuration.options});
   const edit=(delta:Partial<Options>)=>setOptions(o=>o?{...o,...delta}:o);
   const issue=options?optionIssue(options,model,engine):'';
-  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file and scan again.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'');
+  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file, then add it again or scan the configured folder.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'','llama.cpp',observedPort);
   const saveBlock=issue||(!model.available?'This model file is unavailable.':!engine.available?'llama-server is unavailable.':'');
   const mtpSupport=model.mtp==='present'&&engine.mtp;
   const effort=model.reasoning_effort;
@@ -47,7 +47,8 @@ export default function Editor({model,modelName,engine,run,locked,controlIssue,l
       setPresets(items);setPresetId(p.id);setSaveAs(false);
     }catch(e){setSaveError(errorText(e));}finally{setSaving(false);}
   }
-  return <section className="panel editor" aria-label="Launch configuration"><div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">llama.cpp</span></div><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
+  return <section className="panel editor" aria-label="Launch configuration" tabIndex={-1}><div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">llama.cpp</span></div><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
+    {!model.available&&model.error&&<Alert>{model.error} Restore all model parts in the same folder, then add the file again or scan the configured folder.</Alert>}
     {problem&&<><Alert>{problem}</Alert><button onClick={()=>setRetry(v=>v+1)}>Retry presets</button></>}{!options&&!problem&&<p className="muted">Loading presets…</p>}{options&&
     <div className="form-group"><div className="group-heading"><h3>Launch preset</h3>{dirty&&<span className="modified">Modified</span>}</div>
       <div className="preset-row">
