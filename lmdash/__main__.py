@@ -30,10 +30,11 @@ def assemble(settings: Settings):
     settings.initialize()
     for path in (settings.data, settings.state):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lib = Library(settings.data / "library.sqlite3", settings.root)
+    llama_policy = {"basic": not settings.legacy, "default_port": settings.inference_port}
+    lib = Library(settings.data / "library.sqlite3", settings.root, **llama_policy)
     if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.models():
         lib.scan()
-    engines: list[Engine] = [LlamaCpp(lib, settings.binary)]
+    engines: list[Engine] = [LlamaCpp(lib, settings.binary, **llama_policy)]
     if settings.strata_binary is not None:
         engines.append(Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"))
     if settings.maya_root is not None:

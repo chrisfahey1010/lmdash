@@ -7,6 +7,8 @@ import stat
 import subprocess
 from typing import Any
 
+STARTER_VERSION = 'version: 1.0.0-dev (build 12359, commit b1b770d90)'
+
 
 @lru_cache(maxsize=16)
 def _probe(path, fingerprint):
@@ -153,6 +155,7 @@ def _model_options(model, o, caps, *, basic):
 
 def _basic_argv(executable, model, o, caps):
     argv, flags = [executable], set(caps['flags'])
+    pinned = caps.get('version') == STARTER_VERSION
 
     def add(feature, value, *names, required=True):
         for name in names:
@@ -175,13 +178,20 @@ def _basic_argv(executable, model, o, caps):
     add('context length', o['context'], '-c', '--ctx-size')
     add('GPU layers', o['gpu_layers'], '-ngl', '--gpu-layers', '--n-gpu-layers')
 
-    # Best-effort starter defaults. Older builds may rely on their own slot,
-    # thread and UI defaults; without --offline we still pass only local files.
+    # The tested prebuilt CPU release promises explicit CPU and offline flags.
+    # Other builds can use documented core flags, but may retain their own
+    # device, networking, slot, thread, and UI defaults.
+    if o['gpu_layers'] == '0':
+        add('disable device offload', 'none', '--device', '-dev', required=pinned)
+        add('disable KV offload', None, '--no-kv-offload', '-nkvo', required=pinned)
+        add('disable operation offload', None, '--no-op-offload', required=pinned)
+    if pinned and not o['projector']:
+        add('text-only mode', None, '--no-mmproj')
     add('parallel slots', 1, '-np', '--parallel', required=False)
     add('inference threads', 4, '-t', '--threads', required=False)
     add('batch threads', 4, '-tb', '--threads-batch', required=False)
     add('HTTP threads', 2, '--threads-http', required=False)
-    add('offline mode', None, '--offline', required=False)
+    add('offline mode', None, '--offline', required=pinned)
     add('disable bundled web UI', None, '--no-webui', '--no-ui', required=False)
 
     for key, label, *names in (

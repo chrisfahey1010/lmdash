@@ -164,6 +164,27 @@ def test_blank_assembly_stays_fresh_when_reopened(tmp_path, monkeypatch):
         assert backend.services() == []
 
 
+def test_fresh_assembly_uses_cpu_preset_and_configured_inference_port(tmp_path, monkeypatch):
+    from lmdash.__main__ import assemble
+    from lmdash.settings import Settings
+
+    env = private_profile(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    model_path = Path(env['HOME']) / 'model folder' / 'Starter model.gguf'
+    gguf(model_path)
+    port = spare_port()
+    backend = assemble(replace(Settings.load(), inference_port=port))
+    model = backend.library.add(str(model_path))
+    [preset] = backend.library.presets(model['id'])
+    assert preset['name'] == 'CPU starter'
+    assert {key: preset['options'][key] for key in ('context', 'gpu_layers', 'port')} == {
+        'context': 2048, 'gpu_layers': '0', 'port': port,
+    }
+    engine, = backend.engines.engines.values()
+    assert engine.basic and engine.default_port == port and engine.binary is None
+
+
 @built_assets
 def test_foreground_dashboard_observes_without_user_manager(tmp_path):
     env = private_profile(tmp_path)  # No systemctl on PATH and no user session bus.

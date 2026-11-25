@@ -85,6 +85,23 @@ def test_basic_launch_uses_known_advertised_aliases(inputs):
     ]
 
 
+@pytest.mark.parametrize('missing', [None, '--offline', '--device', '--no-kv-offload', '--no-op-offload'])
+def test_pinned_cpu_build_requires_explicit_cpu_and_offline_flags(inputs, missing):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    pinned = ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj']
+    fake_build(binary, [flag for flag in [*CORE_FLAGS, *STARTER_FLAGS, *pinned] if flag != missing])
+    binary.write_text(binary.read_text().replace('test (build 1)', '1.0.0-dev (build 12359, commit b1b770d90)'))
+    if missing:
+        with pytest.raises(ValueError, match=f'Unsupported.*{missing}'):
+            build_argv(binary, model, BASIC, basic=True)
+        return
+    argv = build_argv(binary, model, BASIC, basic=True)
+    assert argv[argv.index('--device') + 1] == 'none'
+    assert {'--offline', '--no-kv-offload', '--no-op-offload', '--no-mmproj'} <= set(argv)
+
+
 def test_basic_launch_never_drops_required_cpu_offload_setting(inputs):
     from lmdash.engine import build_argv
 
