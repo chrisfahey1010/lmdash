@@ -1,6 +1,7 @@
 """Explicit, observe-only access to selected loopback inference servers.
 
-This module never discovers, adopts, starts, or stops a listener.
+This module only inspects an explicitly selected port; it never adopts,
+starts, or stops a listener.
 """
 
 from __future__ import annotations
@@ -10,10 +11,13 @@ from enum import StrEnum
 from http.client import HTTPException, HTTPResponse
 import io
 import json
+from pathlib import Path
 import re
 import socket
 from time import monotonic
 from typing import BinaryIO, cast
+
+from . import _listener_metadata
 
 
 _MAX_MODELS = 128
@@ -21,6 +25,7 @@ _MAX_ID_CHARS = 256
 _TIMEOUT_SECONDS = 1.0
 _MAX_BODY_BYTES = 64 * 1024
 _MAX_WIRE_BYTES = 80 * 1024
+_PROC_LOOKUP_SECONDS = 0.5  # each procfs phase; systemd IPC has separate timeouts
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +46,35 @@ class ListenerKind(StrEnum):
     SOCKET_ACTIVATED = "socket_activated"
     UNIDENTIFIED = "unidentified"
     NOT_LISTENING = "not_listening"
+
+
+def classify_listener(endpoint: LoopbackEndpoint, *, registered_binary: Path | None = None) -> ListenerKind:
+    """Classify a selected port from local metadata, without connecting to it.
+
+    Only pass an absolute executable path from trusted local registration,
+    never from the endpoint request. Missing evidence for any matching inode,
+    visible foreign holders, or incomplete inspection fail closed. A genuinely
+    absent systemd manager does not prevent identifying a foreground server.
+
+    This is a snapshot, not authentication or ownership: procfs can hide
+    other processes sharing a descriptor, and the service can change before
+    a subsequent connect. Treat basename matching as a single-user heuristic.
+    """
+    if type(endpoint) is not LoopbackEndpoint:
+        raise TypeError("Expected a validated LoopbackEndpoint.")
+    try:
+        inodes = _listener_metadata.listener_inodes(endpoint.port, monotonic() + _PROC_LOOKUP_SECONDS)
+        if not inodes:
+            return ListenerKind.NOT_LISTENING
+        if _listener_metadata.socket_activated(endpoint.port):
+            return ListenerKind.SOCKET_ACTIVATED
+        if _listener_metadata.identified_holders(
+            endpoint.port, inodes, registered_binary, monotonic() + _PROC_LOOKUP_SECONDS
+        ):
+            return ListenerKind.RUNNING_SERVER
+    except (OSError, ValueError):
+        pass
+    return ListenerKind.UNIDENTIFIED
 
 
 class ProbeState(StrEnum):
