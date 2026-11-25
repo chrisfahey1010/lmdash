@@ -10,8 +10,11 @@
   overflow-wrap: anywhere;
 }
 .setup-panel p { line-height: 1.5; }
+.setup-panel p a { color: var(--green); text-underline-offset: .16em; }
 .setup-actions, .dashboard-tools { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; }
 .setup-actions > * { max-width: 100%; }
+.setup-actions button[aria-disabled=true] { opacity: .58; cursor: default; }
+.integration-tools { padding: .55rem var(--pad); }
 .setup-invite { display: flex; flex-wrap: wrap; align-items: center; }
 .setup-invite p { margin-right: auto; }
 @media (max-width: 700px) {
@@ -23,7 +26,7 @@
   z-index: 5;
   top: calc(100% + .25rem);
   right: 0;
-  min-width: 7rem;
+  width: max-content;
   padding: .25rem;
   border: 1px solid var(--line);
   background: var(--paper);
@@ -55,13 +58,33 @@
 .setup-steps > li { margin-block: 0 1rem; padding-inline-start: .25rem; }
 .setup-steps h4 { margin: 0 0 .35rem; font-size: 1rem; }
 .setup-steps p { margin-block: .35rem; }
-.setup-steps a { color: var(--green); text-underline-offset: .16em; }
+
 .setup-steps .setup-actions { margin-top: .55rem; }
 .setup-instructions { margin: .45rem 0; }
 .setup-instructions summary { width: fit-content; color: var(--green); font-weight: 650; cursor: pointer; }
 .setup-candidates { list-style: none; margin: .4rem 0; padding: 0; }
 .setup-candidates li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .35rem 0; }
-.setup-panel [tabindex="-1"]:focus-visible, .editor[tabindex="-1"]:focus-visible, .setup-instructions summary:focus-visible {
+.setup-panel [tabindex="-1"]:focus-visible, .workspace .panel[tabindex="-1"]:focus-visible, .setup-instructions summary:focus-visible {
   outline: .17rem solid #168063;
   outline-offset: .14rem;
+}
+.tour-stop {
+  margin: .45rem var(--pad) .65rem;
+  padding: .65rem;
+  display: grid;
+  gap: .4rem;
+  text-align: start;
+  font-size: .82rem;
+  line-height: 1.4;
+  background: #eff4ed;
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+}
+.tour-progress {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
 }

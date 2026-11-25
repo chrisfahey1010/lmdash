@@ -18,7 +18,7 @@ export function includesTarget(entry:ModelEntry,id:string|null|undefined){return
 export type PreviousRun = {name:string;port:number;engine?:EngineId};
 export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
-export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string};
+export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
 export type SetupStatus = {
   version:1;

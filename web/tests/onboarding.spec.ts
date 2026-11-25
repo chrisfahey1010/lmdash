@@ -1,8 +1,9 @@
 import {expect,test,type Page} from '@playwright/test';
 import {fixture,small} from './fixture';
-import type {Observation,SetupStatus} from '../src/api';
+import type {Observation,Service,SetupStatus} from '../src/api';
 
 const cpuPreset={id:'cpu',name:'CPU starter',options:{alias:'fixture-starter',context:2048,gpu_layers:'0',port:8222}};
+type IntegrationRow=Service&{mode:'observed'|'managed'|'not_connected';port:number};
 
 async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null}={}) {
   const dashboard=await fixture(page);
@@ -13,12 +14,14 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   let engineFailure:SetupStatus['engine']|null=null;
   let reviewedCommand:string|undefined;
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
+  const integrations=new Map<string,IntegrationRow>();
+  let integrationCheck:((id:string,port:number,action:string)=>IntegrationRow)|undefined;
   await page.route('**/*', async route=>{
     const request=route.request(),url=new URL(request.url());
     requests.push(`${request.method()} ${url.pathname}`);
     if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
     if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setup});
-    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services:dashboard.services,gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
+    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
     if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
     if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
     if(url.pathname==='/api/library/scan'&&request.method()==='POST'&&root&&!legacy){
@@ -39,6 +42,14 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.pathname.startsWith('/api/setup/')&&request.method()==='POST'){
       const body=request.postDataJSON();
       setupPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
+      const selected=url.pathname.match(/^\/api\/setup\/integrations\/(comfyui|kokoro|parakeet)\/(test|connect)$/);
+      if(selected&&integrationCheck){
+        const [,id,action]=selected;
+        const row=integrationCheck(id,body.port,action);
+        if(action==='connect'&&row.state==='running')integrations.set(id,row);
+        else if(action==='test'&&integrations.get(id)?.mode==='observed'&&integrations.get(id)?.port===body.port)integrations.set(id,{...row,mode:'observed'});
+        return route.fulfill({json:row});
+      }
       if(url.pathname==='/api/setup/test-connection'){
         const observation={...probe,port:body.port};
         if(setup.observation?.port===body.port)setup.observation=observation;
@@ -66,7 +77,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'usable_engine',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,integrations,setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
@@ -436,4 +447,229 @@ test('the separately observed port cannot be used as a managed launch target',as
   await page.getByRole('spinbutton',{name:'Port',exact:true}).fill('8223');
   await expect(launch).toBeEnabled();
   expect(f.requests.filter(request=>request.startsWith('POST /api/launch'))).toEqual([]);
+});
+
+test('optional integration guidance is inert and can be declined',async({page})=>{
+  const f=await setupFixture(page);
+  await page.goto('/');
+  const help=page.getByRole('button',{name:'Help',exact:true});
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  await expect(optional).toHaveCount(0);
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  await expect(monitor.getByText('No integrations connected.')).toBeVisible();
+  await help.click();
+  await page.getByRole('button',{name:'Optional integrations',exact:true}).press('Enter',{timeout:4000});
+  await expect(optional.getByRole('heading',{name:'Optional integrations'})).toBeFocused();
+  const service=optional.getByRole('combobox',{name:'Integration'});
+  await expect(service.getByRole('option')).toHaveText(['ComfyUI','Kokoro','Parakeet']);
+  await expect(optional.getByRole('link',{name:'ComfyUI installation docs'})).toHaveAttribute('href','https://docs.comfy.org/installation/manual_install');
+  await service.selectOption('kokoro');
+  await expect(optional.getByText(/compatible local wrapper/i)).toBeVisible();
+  await expect(optional.getByRole('link',{name:'Kokoro-FastAPI project'})).toHaveAttribute('href','https://github.com/remsky/Kokoro-FastAPI');
+  await service.selectOption('parakeet');
+  await expect(optional.getByText(/model, not an HTTP service/i)).toBeVisible();
+  await expect(optional.getByRole('link',{name:'NVIDIA Parakeet model docs'})).toHaveAttribute('href','https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3');
+  await expect(optional.locator('pre, code')).toHaveCount(0);
+  await optional.getByRole('button',{name:'Skip integrations'}).press('Space');
+  await expect(optional).toHaveCount(0);
+  await expect(help).toBeFocused();
+  await expect(monitor.getByText('No integrations connected.')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect.poll(()=>f.requests.filter(request=>request==='GET /api/status').length).toBeGreaterThan(1);
+  expect(f.requests.filter(request=>request.includes(' /api/')||request.startsWith('Network:')).filter(request=>
+    !['GET /api/setup/status','GET /api/status','GET /api/library','GET /api/logs'].includes(request))).toEqual([]);
+});
+
+test('connects only a tested integration port and rechecks that saved port without control',async({page})=>{
+  const f=await setupFixture(page);
+  let ready=true;
+  f.setIntegrationCheck((id,port)=>({id,port,name:'ComfyUI',kind:'Image',state:ready?'running':'stopped',
+    label:ready?'Running':'Not reachable',detail:ready?'Verified read-only metadata on localhost.':'Nothing is listening on this localhost port.',
+    mode:ready?'observed':'not_connected',actions:ready?['start','stop']:[],url:`http://127.0.0.1:${port}/`}));
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await page.getByRole('button',{name:'Help',exact:true}).click();
+  await page.getByRole('button',{name:'Optional integrations',exact:true}).click();
+  const setup=page.getByRole('region',{name:'Optional integrations'});
+  const port=setup.getByRole('textbox',{name:'Local service port'});
+  const check=setup.getByRole('button',{name:'Test connection'});
+  const connect=setup.getByRole('button',{name:'Connect (observe-only)'});
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  const link=monitor.getByRole('link',{name:'Open ComfyUI'});
+  for(const invalid of ['http://127.0.0.1:8188','1023','1e4','65536']){
+    await port.fill(invalid,{timeout:4000});
+    await expect(check).toBeDisabled();
+  }
+  await port.fill('18381');
+  await expect(connect).toBeDisabled();
+  await check.press('Enter');
+  await expect(setup.getByRole('status')).toContainText('Select Connect to save');
+  await expect(monitor.getByText('No integrations connected.')).toBeVisible();
+  await port.fill('18382');
+  await expect(connect).toBeDisabled();
+  await check.click();
+  await setup.getByRole('combobox',{name:'Integration'}).selectOption('kokoro');
+  await expect(connect).toBeDisabled();
+  await setup.getByRole('combobox',{name:'Integration'}).selectOption('comfyui');
+  await port.fill('18382');
+  await check.click();
+  await expect(connect).toBeEnabled();
+  await connect.press('Enter');
+  await expect(link).toHaveAttribute('href','http://127.0.0.1:18382/');
+  await expect(monitor.getByText('Observed',{exact:true})).toBeVisible();
+  await expect(monitor.getByRole('button',{name:/start|stop/i})).toHaveCount(0);
+  await expect(setup.getByRole('status')).toContainText('Connected (observe-only)');
+  await setup.getByRole('button',{name:'Done'}).click();
+  await monitor.getByRole('button',{name:'Set up integrations'}).click();
+  await expect(port).toHaveValue('18382');
+  ready=false;
+  await check.press('Space');
+  await expect(setup.getByRole('status')).toContainText('Nothing is listening on this localhost port.');
+  await expect(setup.getByRole('status')).toContainText('check the port and try again');
+  await expect(monitor.getByText('Needs attention',{exact:true})).toBeVisible();
+  await expect(link).toHaveCount(0);
+  await expect(connect).toBeDisabled();
+  await expect(setup.getByRole('alert')).toHaveCount(0);
+  expect(f.setupPosts).toEqual([[18381,'test'],[18382,'test'],[18382,'test'],[18382,'connect'],[18382,'test']].map(([port,action])=>
+    ({path:`/api/setup/integrations/comfyui/${action}`,body:{port},marker:'1'})));
+  expect(f.requests.filter(request=>request.startsWith('Network:'))).toEqual([]);
+  expect(f.dashboard.posts).toEqual([]);
+});
+
+test('a tested managed integration is not offered as a new observe-only connection',async({page})=>{
+  const f=await setupFixture(page);
+  const managed:IntegrationRow={id:'comfyui',name:'ComfyUI',kind:'Image',mode:'managed',port:18383,state:'running',label:'Running',detail:'Healthy.',actions:['stop']};
+  f.integrations.set(managed.id,managed);
+  f.setIntegrationCheck((id,port)=>({...managed,id,port,mode:'observed',actions:[]}));
+  await page.goto('/');
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  const openIntegrations=monitor.getByRole('button',{name:'Set up integrations'});
+  await expect(monitor.getByRole('button',{name:'Stop ComfyUI'})).toBeEnabled();
+  await openIntegrations.click();
+  const setup=page.getByRole('region',{name:'Optional integrations'});
+  await expect(setup.getByRole('textbox',{name:'Local service port'})).toHaveValue('18383');
+  await setup.getByRole('button',{name:'Test connection'}).click();
+  await expect(setup.getByRole('status')).toContainText('already managed',{timeout:4000});
+  await expect(setup.getByRole('button',{name:'Connect (observe-only)'})).toBeDisabled();
+  await setup.getByRole('button',{name:'Done'}).press('Enter');
+  await expect(openIntegrations).toBeFocused();
+  expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/comfyui/test',body:{port:18383},marker:'1'}]);
+});
+
+for(const [device,width,height] of [['desktop',1180,820],['mobile',390,780]] as const){
+  test(`keyboard tour follows the real workspace panels on ${device}`,async({page})=>{
+    await page.setViewportSize({width,height});
+    const f=await setupFixture(page,device==='desktop'?{legacy:true}:{});
+    await page.goto('/');
+    if(device==='desktop')await expect(page.getByRole('region',{name:'Launch configuration'}).locator('pre')).toContainText('llama-server');
+    const tour=page.getByRole('region',{name:'Workspace tour'});
+    const announcement=page.getByRole('status',{name:'Tour progress'});
+    const help=page.getByRole('button',{name:'Help',exact:true});
+    const pane=(name:string)=>page.getByRole('region',{name,exact:true});
+    await expect(tour).toHaveCount(0);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.locator('body')).toBeFocused();
+    const start=f.requests.length;
+    await help.focus();
+    await page.keyboard.press('Enter');
+    for(const name of ['Setup','Optional integrations','Replay tour']){
+      await page.keyboard.press('Tab');
+      await expect(page.getByRole('button',{name,exact:true})).toBeFocused({timeout:4000});
+    }
+    await page.keyboard.press('Space');
+    await expect(pane('Model library')).toBeFocused();
+    await expect(pane('Model library')).toBeInViewport();
+    await expect(announcement).toHaveText('Step 1 of 3: Model library');
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Next'})).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(pane('Launch configuration')).toBeFocused();
+    await expect(pane('Launch configuration')).toBeInViewport();
+    await expect(announcement).toHaveText('Step 2 of 3: Launch preview');
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Back'})).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(pane('Model library')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Next'})).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(pane('Integrations')).toBeFocused();
+    await expect(pane('Integrations')).toBeInViewport();
+    await expect(announcement).toHaveText('Step 3 of 3: Runtime & integrations');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+    await expect(tour.getByRole('button',{name:'Finish tour'})).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(tour).toHaveCount(0);
+    await expect(help).toBeFocused();
+    await expect(pane('Launch configuration')).toBeVisible();
+    if(device==='mobile')await expect(pane('Integrations')).toHaveCount(0);
+    expect(f.requests.slice(start).filter(request=>request.startsWith('POST ')||request.startsWith('Network:'))).toEqual([]);
+  });
+}
+
+async function replay(page:Page){
+  await page.getByRole('button',{name:'Help',exact:true}).click();
+  await page.getByRole('button',{name:'Replay tour'}).press('Enter');
+}
+
+test('persists only the versioned tour dismissal or completion flag, never the current stop',async({page})=>{
+  await setupFixture(page);
+  await page.goto('/');
+  const invite=page.getByRole('button',{name:'Take a tour'});
+  const tour=page.getByRole('region',{name:'Workspace tour'});
+  const stored=()=>page.evaluate(()=>Object.entries(localStorage));
+  await expect(invite).toBeVisible({timeout:4000});
+  await expect(tour).toHaveCount(0);
+  await invite.click();
+  await tour.getByRole('button',{name:'Next'}).click();
+  expect(await stored()).toEqual([]);
+  await page.reload();
+  await expect(invite).toBeVisible();
+  await expect(tour).toHaveCount(0);
+  await invite.click();
+  await tour.getByRole('button',{name:'Dismiss tour'}).press('Space');
+  await expect(page.getByRole('button',{name:'Help',exact:true})).toBeFocused();
+  expect(await stored()).toEqual([['lmdash.tour.v1','1']]);
+  await page.reload();
+  await expect(page.getByRole('button',{name:'Get started',exact:true})).toBeVisible();
+  await expect(invite).toHaveCount(0);
+  await expect(tour).toHaveCount(0);
+  await replay(page);
+  await expect(tour).toContainText('Step 1 of 3: Model library');
+  await page.evaluate(()=>localStorage.removeItem('lmdash.tour.v1'));
+  await tour.getByRole('button',{name:'Next'}).click();
+  await tour.getByRole('button',{name:'Next'}).click();
+  await tour.getByRole('button',{name:'Finish tour'}).press('Enter');
+  expect(await stored()).toEqual([['lmdash.tour.v1','1']]);
+  await page.reload();
+  await expect(page.getByRole('button',{name:'Get started',exact:true})).toBeVisible();
+  await expect(invite).toHaveCount(0);
+  await expect(tour).toHaveCount(0);
+});
+
+test('can dismiss and replay the tour when browser storage is blocked',async({page})=>{
+  await page.addInitScript(()=>Object.defineProperty(window,'localStorage',{get(){throw new DOMException('Blocked','SecurityError');}}));
+  await setupFixture(page);
+  await page.goto('/');
+  const invite=page.getByRole('button',{name:'Take a tour'});
+  const tour=page.getByRole('region',{name:'Workspace tour'});
+  await expect(invite).toBeVisible({timeout:4000});
+  await expect(tour).toHaveCount(0);
+  await replay(page);
+  await tour.getByRole('button',{name:'Dismiss tour'}).press('Enter');
+  await expect(invite).toHaveCount(0);
+  await expect(tour).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Help',exact:true})).toBeFocused();
+  await replay(page);
+  await expect(tour).toContainText('Step 1 of 3: Model library');
+  await page.reload();
+  await expect(invite).toBeVisible();
+  await expect(tour).toHaveCount(0);
+  await replay(page);
+  await expect(tour).toContainText('Step 1 of 3: Model library');
 });

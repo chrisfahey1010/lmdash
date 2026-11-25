@@ -1,4 +1,5 @@
 import {useRef,useState,type Ref} from 'react';
+import {TourStop} from './WorkspaceTour';
 import {Folder,FolderSearch,Plus,ScanLine,Search,Box,Check,RefreshCw} from 'lucide-react';
 import {api,errorText,gib,isLlamaModel,type Library as Data,type ModelEntry} from './api';
 import {Alert,Modal} from './components';
@@ -33,7 +34,7 @@ export default function Library({data,entries,error,refresh,selected,onSelect,on
       onCatalogChange();
     }catch(e){setIssue(errorText(e));}finally{setWorking(null);}
   }
-  return <section className="panel library" aria-label="Model library"><div className="panel-top"><span className="kicker"><Folder/> Catalog</span><h2>Model library <span className="count">{data?entries.length:'—'}</span></h2></div><div className="library-tools"><label className="search"><Search/><input aria-label="Search models" placeholder="Search models…" type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label><div className="tools"><button ref={addButton} disabled={busy||locked} onClick={()=>{setIssue('');setAdd(true);}}><Plus/> Add GGUF</button><button ref={scanButton} disabled={!canScan||busy||locked} onClick={()=>void update('scan')}><ScanLine/>{working==='scan'?'Working…':'Scan folder'}</button></div>
+  return <section className="panel library" aria-label="Model library" tabIndex={-1}><div className="panel-top"><span className="kicker"><Folder/> Catalog</span><h2>Model library <span className="count">{data?entries.length:'—'}</span></h2></div><TourStop pane="library"/><div className="library-tools"><label className="search"><Search/><input aria-label="Search models" placeholder="Search models…" type="search" value={query} onChange={e=>setQuery(e.target.value)}/></label><div className="tools"><button ref={addButton} disabled={busy||locked} onClick={()=>{setIssue('');setAdd(true);}}><Plus/> Add GGUF</button><button ref={scanButton} disabled={!canScan||busy||locked} onClick={()=>void update('scan')}><ScanLine/>{working==='scan'?'Working…':'Scan folder'}</button></div>
     <div className="library-refresh"><button disabled={busy||locked} aria-busy={working==='refresh'} onClick={()=>void update('refresh')}><RefreshCw/> Refresh library</button></div></div><div className="list-label"><span>Installed models</span></div>
     {error&&<div className="inset"><Alert>{error}</Alert><button onClick={()=>void update('retry')}><RefreshCw/> Retry library</button></div>}{issue&&!add&&<div className="inset"><Alert>{issue}</Alert></div>}
     <div className="model-list">{filtered.map(entry=>{

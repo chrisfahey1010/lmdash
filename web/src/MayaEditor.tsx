@@ -1,4 +1,5 @@
 import {useEffect,useId,useState,type ReactNode} from 'react';
+import {TourStop} from './WorkspaceTour';
 import {Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,sameMayaOverrides,type Engine,type MayaModel,type MayaOptions,type MayaOverrides,type MayaPreset,type MayaPreview,type MayaSettings,type Run} from './api';
 import {Alert,Modal} from './components';
@@ -140,8 +141,9 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,obse
   function choiceField<K extends keyof typeof choices>(key:K,label:string){
     return <label className="field">{label}<select aria-describedby={helpId} value={fields[key]??''} disabled={disableFields} onChange={e=>edit({[key]:e.target.value||undefined})}><option value="">{native(settings?.[key])}</option>{choices[key].map(value=><option key={value}>{value}</option>)}</select></label>;
   }
-  return <section className="panel editor" aria-label="Launch configuration">
+  return <section className="panel editor" aria-label="Launch configuration" tabIndex={-1}>
     <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">Maya</span></div>
+    <TourStop pane="configure"/>
     <div className="editor-scroll">
       <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3></div></div>
       <div className="form-group">
