@@ -53,6 +53,7 @@ def _row(service_id, state, label, detail, actions=()):
 def integration_issue(service: PublicService, port: int, reason: str, *, mode='not_connected') -> dict:
     state, label, detail = {
         'port_conflicts_with_config': ('conflict', 'Port reserved', 'This port is reserved for another local service.'),
+        'config_busy': ('conflict', 'Local operation in progress', 'Refresh status and try again after it finishes.'),
         'not_listening': ('stopped', 'Not reachable', 'Nothing is listening on this localhost port.'),
         'unidentified_listener': ('conflict', 'Unverified listener', 'The listener could not be identified as this integration; no request was sent.'),
         'socket_activated': ('conflict', 'Socket activation', 'The endpoint may start a worker on contact; no request was sent.'),
@@ -61,7 +62,8 @@ def integration_issue(service: PublicService, port: int, reason: str, *, mode='n
         'response_too_large': ('unknown', 'Metadata unverified', 'The metadata response exceeded the check limit.'),
         'connection_failed': ('unknown', 'Not reachable', 'The localhost connection did not succeed.'),
         'endpoint_configured_not_checked': ('unknown', 'Not checked', 'This port is saved. Use Test connection to check it.'),
-        'managed_port_change': ('conflict', 'Managed port', 'Change the locally managed port in the private configuration.'),
+        'managed_port_change': ('conflict', 'Managed configuration preserved', 'Manage this integration in the local LMDash config.toml.'),
+        'legacy_integration_preserved': ('conflict', 'Existing controls preserved', 'To switch to observe-only, follow the local config.toml instructions in SETUP.md.'),
     }.get(reason, ('unknown', 'Not saved', 'The local configuration could not be verified or saved. Review it and try again.'))
     return dict(_row(service, state, label, detail), port=port, mode=mode, reason=reason)
 
@@ -147,7 +149,10 @@ def _probe_integration(service: PublicService, endpoint: LoopbackEndpoint, liste
 
 
 _UNIT_PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'Job', 'NeedDaemonReload',
-                    'TriggeredBy', 'Triggers', 'Sockets', 'KillMode', 'ControlGroup', 'InvocationID')
+                    'TriggeredBy', 'Triggers', 'Sockets', 'KillMode', 'ControlGroup', 'InvocationID',
+                    'FragmentPath', 'DropInPaths', 'ActiveEnterTimestampMonotonic',
+                    'ActiveExitTimestampMonotonic', 'InactiveEnterTimestampMonotonic',
+                    'InactiveExitTimestampMonotonic')
 
 
 def _local_unit(unit: str) -> dict[str, str]:
@@ -158,6 +163,11 @@ def _local_unit(unit: str) -> dict[str, str]:
             or not {'Job', 'ActiveState', 'SubState', 'TriggeredBy'} <= props.keys()):
         raise RuntimeError('The configured user unit is not available or has pending changes.')
     return props
+
+
+def _has_invocation(props: dict) -> bool:
+    invocation = props.get('InvocationID', '')
+    return bool(re.fullmatch(r'[0-9a-f]{32}', invocation) and invocation != '0' * 32)
 
 
 def _unit_member(pid: Path, group: str) -> bool:
@@ -189,25 +199,29 @@ def _managed_check(port: int, unit: str, *, probe: bool) -> tuple[dict, dict[str
         if not inodes and state == 'failed':
             return row('failed', 'Unit failed', 'Review the configured unit locally before restarting.'), props
         group = props.get('ControlGroup', '')
-        if (not inodes or state != 'active' or pid <= 1 or not group.startswith('/')
-                or not re.fullmatch(r'[0-9a-f]{32}', props.get('InvocationID', ''))
-                or not metadata.identified_holders(port, inodes, None, monotonic() + 0.5,
+        if not inodes or state != 'active' or pid <= 1 or not group.startswith('/') or not _has_invocation(props):
+            return integration_issue('comfyui', port, 'unidentified_listener', mode='managed'), props
+        process = Path('/proc') / str(pid)
+        identity = metadata._process_identity(process)
+        if (not metadata.identified_holders(port, inodes, None, monotonic() + 0.5,
                     identify=lambda candidate, _: candidate.name == str(pid) and _unit_member(candidate, group))
+                or metadata._process_identity(process) != identity
                 or _local_unit(unit) != props):
             return integration_issue('comfyui', port, 'unidentified_listener', mode='managed'), props
+        evidence = {**props, 'listener_inodes': ','.join(sorted(inodes)), 'listener_process': repr(identity)}
         if not probe:
-            return row('running', 'Listener verified', 'The configured user unit owns the listener.', ['stop']), props
+            return row('running', 'Listener verified', 'The configured user unit owns the listener.', ['stop']), evidence
         checked = _probe_integration('comfyui', LoopbackEndpoint(port), ListenerKind.RUNNING_SERVER)
-        return dict(checked, actions=['stop'], mode='managed'), props
+        return dict(checked, actions=['stop'], mode='managed'), evidence
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return row('unknown', 'Unit unverified', 'The configured user unit and port could not be verified.'), {}
 
 
-def managed_comfyui(port: int, unit: str, *, available: bool) -> dict:
+def managed_comfyui(port: int, unit: str, *, available: bool) -> tuple[dict, dict]:
     if not available:
         return dict(_row('comfyui', 'unknown', 'Controls unavailable', 'Start/Stop requires a working user manager.'),
-                    mode='managed', port=port)
-    return _managed_check(port, unit, probe=True)[0]
+                    mode='managed', port=port), {}
+    return _managed_check(port, unit, probe=True)
 
 
 def _local_action(action: str, *units: str) -> None:
@@ -233,13 +247,14 @@ def integration_control_lock(state: Path, service: str):
         raise RuntimeError('The private integration control state is unavailable.') from exc
 
 
-def control_managed_comfyui(port: int, unit: str, action: str) -> dict:
+def control_managed_comfyui(port: int, unit: str, action: str, authorize) -> dict:
     row, props = _managed_check(port, unit, probe=False)
     if action not in row['actions']:
         raise RuntimeError(row['detail'])
     current, current_props = _managed_check(port, unit, probe=False)
     if action not in current['actions'] or current_props != props:
         raise RuntimeError('The configured user unit or listener changed. No action was taken.')
+    authorize(current_props)
     _local_action(action, unit)
     row, props = _managed_check(port, unit, probe=action == 'start')
     if (action == 'start' and (props.get('ActiveState') not in ('active', 'activating') or row['state'] == 'conflict')
@@ -259,13 +274,18 @@ def _private_socket_status(mapping: PrivateSocket, available: bool) -> tuple[dic
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return row('unknown', 'Unavailable', 'The private socket and worker are not available.'), None
     pair = socket, worker
-    if (socket.get('Triggers', '').split() != [mapping.worker]
-            or worker['TriggeredBy'].split() != [mapping.socket]):
-        return row('conflict', 'Mapping unverified', 'The local socket and worker are not paired exclusively.'), pair
     s, w = socket['ActiveState'], worker['ActiveState']
+    reverse = worker['TriggeredBy'].split()
+    # systemd may omit the reverse edge once both units are inactive. Require
+    # exact forward metadata in all states and an affirmative reverse edge for Stop.
+    if (socket.get('Triggers', '').split() != [mapping.worker]
+            or (reverse != [mapping.socket] and not (s == w == 'inactive' and not reverse))):
+        return row('conflict', 'Mapping unverified', 'The local socket and worker are not paired exclusively.'), pair
     if (socket['Job'] or worker['Job'] or s not in ('active', 'inactive', 'failed')
             or w not in ('active', 'inactive', 'failed')):
         return row('loading', 'Transitioning', 'The private socket or worker has not settled.'), pair
+    if any(props['ActiveState'] == 'active' and not _has_invocation(props) for props in pair):
+        return row('unknown', 'Unit unverified', 'The current socket or worker invocation is unavailable.'), pair
     if 'failed' in (s, w):
         return row('failed', 'Unit failed', 'Review the local socket and worker before starting.',
                    ['stop'] if 'active' in (s, w) else []), pair
@@ -278,17 +298,19 @@ def _private_socket_status(mapping: PrivateSocket, available: bool) -> tuple[dic
     return row('unknown', 'Not ready', 'The private socket is not listening.'), pair
 
 
-def private_socket_row(mapping: PrivateSocket, *, available: bool) -> dict:
-    return _private_socket_status(mapping, available)[0]
+def private_socket_row(mapping: PrivateSocket, *, available: bool) -> tuple[dict, tuple[dict, dict] | None]:
+    return _private_socket_status(mapping, available)
 
 
-def control_private_socket(mapping: PrivateSocket, action: str) -> dict:
+def control_private_socket(mapping: PrivateSocket, action: str, authorize) -> dict:
     row, pair = _private_socket_status(mapping, True)
     if action not in row['actions'] or pair is None:
         raise RuntimeError(row['detail'])
-    if _private_socket_status(mapping, True)[1] != pair:
+    current, current_pair = _private_socket_status(mapping, True)
+    if action not in current['actions'] or current_pair != pair:
         raise RuntimeError('The local socket or worker changed. No action was taken.')
     units = (mapping.socket,) if action == 'start' else (mapping.socket, mapping.worker)
+    authorize(current_pair)
     _local_action(action, *units)
     row, _ = _private_socket_status(mapping, True)
     if row['state'] not in (('ready', 'running') if action == 'start' else ('stopped',)):
@@ -441,10 +463,8 @@ def _pid_state(spec, record):
     fields = _process_stat(pid)
     if fields is None:
         return "dead"
-    if _worker_matches(spec, pid):
-        return "worker"
-    # The wrappers write the file after spawning. A mismatched task born later
-    # than that record is a recycled PID, not a worker with unverified argv.
+    # The wrappers write the file after spawning. A task born later than that
+    # record is not the recorded worker, even if its argv is identical.
     # btime is rounded down to seconds, so compare against the earliest start.
     with Path("/proc/stat").open() as proc:
         for line in proc:
@@ -454,7 +474,7 @@ def _pid_state(spec, record):
                 start_ns = boot_seconds * 10**9 + start_ticks * 10**9 // os.sysconf("SC_CLK_TCK")
                 if written_ns < start_ns:
                     return "reused"
-                break
+                return "worker" if _worker_matches(spec, pid) else "unverified"
     return "unverified"
 
 
@@ -510,6 +530,8 @@ def _speech(spec):
                 "Unverified listener",
                 f"Port {spec.port} is occupied; observe only.",
             )
+        if not metadata.socket_activation_excluded(spec.port):
+            return row("conflict", "Socket activation unverified", "No health check sent.")
         data = _json_get(spec.port, "/health")
         if spec.id == "parakeet":
             ok = (
@@ -565,6 +587,8 @@ def _comfyui():
             if listeners:
                 if not _owns_listeners(pid, listeners):
                     return row("conflict", "Unverified listener", f"Port {_COMFY_PORT} is not owned by the ComfyUI service.")
+                if not metadata.socket_activation_excluded(_COMFY_PORT):
+                    return row("conflict", "Socket activation unverified", "No health check sent.")
                 stats = _json_get(_COMFY_PORT, "/system_stats")
                 if isinstance(stats.get("system"), dict) and isinstance(stats.get("devices"), list):
                     return dict(row("running", "Running", "ComfyUI is serving on localhost.", ["stop"]),
@@ -591,12 +615,18 @@ def services(*, exclude=()) -> list[dict]:
     return [_inspect(i) for i in _NAMES if i not in exclude]
 
 
-def control(service_id: str, action: str, *, state_dir: Path | None = None) -> dict:
+def control(service_id: str, action: str, *, state_dir: Path | None = None, port_reserved=None) -> dict:
     if service_id not in _NAMES or action not in ("start", "stop"):
         raise ValueError("Unknown service or action")
+
+    def require_unreserved(port):
+        if action == 'start' and port_reserved is not None and port_reserved(port):
+            raise RuntimeError('This port is reserved for another local service.')
+
     if service_id == "higgs":
         return _higgs_control(action)
     if service_id == "comfyui":
+        require_unreserved(_COMFY_PORT)
         row = _comfyui()
         if action not in row["actions"]:
             raise RuntimeError(row["detail"])
@@ -623,6 +653,7 @@ def control(service_id: str, action: str, *, state_dir: Path | None = None) -> d
                 "A speech control operation is already in progress."
             ) from exc
         spec = _spec(service_id)
+        require_unreserved(spec.port)
         row = _speech(spec)
         if action not in row["actions"]:
             raise RuntimeError(row["detail"])

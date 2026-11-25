@@ -244,6 +244,23 @@ def test_user_manager_query_cannot_fall_back_to_session_bus(tmp_path, monkeypatc
     assert not metadata.socket_activated(PORT)
 
 
+@pytest.mark.parametrize('existing_marker', [False, True])
+def test_overlong_private_bus_address_still_requires_absent_manager(tmp_path, monkeypatch, existing_marker):
+    runtime = tmp_path / ('nested' * 20)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime))
+    if existing_marker:
+        (runtime / 'systemd').mkdir(parents=True)
+        (runtime / 'systemd/private').touch()
+
+    def systemctl(argv, **kwargs):
+        if '--user' in argv:
+            return CompletedProcess(argv, 1, b'', b'Failed to connect to bus: Argument list too long\n')
+        return CompletedProcess(argv, 0, b'', b'')
+
+    monkeypatch.setattr('subprocess.run', systemctl)
+    assert metadata.socket_activation_excluded(PORT) is not existing_marker
+
+
 @pytest.mark.parametrize("change", ["exe-inode", "pid-start", "fd"])
 def test_process_identity_change_after_socket_resnapshot_fails_closed(proc, tmp_path, monkeypatch, change):
     _write_tcp(proc, 101)

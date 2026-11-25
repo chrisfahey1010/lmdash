@@ -128,7 +128,8 @@ def test_selected_api_is_observed_and_never_takes_ownership(profile):
         original_config = 'version = 1\n# keep this comment\nunknown = "keep this setting"\n'
         settings.config_path.write_text(original_config)
         owner = settings.state / 'run.json'
-        original_owner = b'{"owner":"untouched","argv":["another server"]}\n'
+        original_owner = json.dumps({'id': 'a' * 32, 'owner': 'b' * 32, 'name': 'another server',
+                                     'argv': ['/fixture'], 'port': 1}).encode() + b'\n'
         owner.write_bytes(original_owner)
         classified = []
 

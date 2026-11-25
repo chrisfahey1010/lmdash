@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import os
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import sys
 from subprocess import CompletedProcess, TimeoutExpired
+from threading import Barrier
 
 import pytest
 
@@ -123,32 +125,73 @@ def test_comfyui_opted_in_unit_checks_ownership_and_never_retries_pending_start(
         _, client = integration_client()
         with client:
             status = lambda: client.get('/api/status').json()['services'][0]
-            start = lambda: client.post('/api/services/comfyui/start', json={})
-            stop = lambda: client.post('/api/services/comfyui/stop', json={})
-            assert status()['mode'] == 'managed' and status()['actions'] == ['start']
+            def act(verb, token=None):
+                return client.post(f'/api/services/comfyui/{verb}',
+                                   json={'expected_action_token': token} if token else {})
+
+            first = status()
+            assert first['mode'] == 'managed' and first['actions'] == ['start']
+            token = first.get('action_token')
+            assert isinstance(token, str) and token and unit not in token
+            assert status()['action_token'] == token
+            assert act('start').status_code == 409
+            assert act('stop', token).status_code == 409
+            assert not commands
             with integration_control_lock(settings.state, 'comfyui'):
-                assert start().status_code == 409
+                assert act('start', token).status_code == 409
             props['TriggeredBy'] = 'fixture.socket'
-            assert status()['actions'] == [] and start().status_code == 409
+            blocked = status()
+            assert blocked['actions'] == [] and 'action_token' not in blocked
+            assert act('start', token).status_code == 409
             assert not commands
             props['TriggeredBy'] = ''
-            assert start().status_code == 409
-            assert start().status_code == 409 and commands == ['start']
+            settings.config_path.write_bytes(settings.config_path.read_bytes() + b'# new revision\n')
+            assert act('start', token).status_code == 409 and not commands
+            token = status()['action_token']
+
+            # An on-disk config replacement during the last unit snapshot
+            # is not a cooperating writer and cannot be stopped by flock.
+            inspections = 0
+
+            def change_directory_before_dispatch(argv, *, timeout):
+                nonlocal inspections
+                if 'show' in argv:
+                    inspections += 1
+                    if inspections == 2:
+                        parent = settings.config_path.parent
+                        old = settings.config_path.read_bytes()
+                        parent.rename(parent.with_name('old-profile'))
+                        parent.mkdir(mode=0o700)
+                        settings.config_path.write_bytes(old + b'# moved config directory\n')
+                        settings.config_path.chmod(0o600)
+                return systemctl(argv, timeout=timeout)
+
+            with monkeypatch.context() as race:
+                race.setattr(_listener_metadata, 'user_systemctl', change_directory_before_dispatch)
+                assert act('start', token).status_code == 409 and not commands
+            token = status()['action_token']
+            assert act('start', token).status_code == 409
+            assert act('start', token).status_code == 409 and commands == ['start']
             assert status()['actions'] == []
             props.update(ActiveState='inactive', SubState='dead', Job='')
             times_out = False
-            assert start().json()['state'] == 'loading'
+            assert act('start', status()['action_token']).json()['state'] == 'loading'
 
             settings.config_path.write_text(f'version = 1\ncomfyui_port = {serving}\ncomfyui_unit = "{unit}"\n')
             props.update(ActiveState='active', SubState='running', Job='', MainPID='1', InvocationID='1' * 32,
                          ControlGroup=Path('/proc/self/cgroup').read_text().split('0::', 1)[1].strip())
-            assert status()['actions'] == [] and stop().status_code == 409
+            assert status()['actions'] == [] and act('stop').status_code == 409
             assert not requests and commands == ['start', 'start']
             props['MainPID'] = str(os.getpid())
-            assert status()['state'] == 'running' and status()['actions'] == ['stop']
+            running = status()
+            assert running['state'] == 'running' and running['actions'] == ['stop']
+            props['InvocationID'] = '2' * 32  # same service, port, listener and PID
+            assert act('stop', running['action_token']).status_code == 409
+            assert commands == ['start', 'start']
             # No second HTTP request at the control authorization boundary.
+            token = status()['action_token']
             n = len(requests)
-            assert stop().json()['state'] == 'stopped'
+            assert act('stop', token).json()['state'] == 'stopped'
             assert commands == ['start', 'start', 'stop'] and len(requests) == n
 
 
@@ -249,9 +292,10 @@ def test_private_socket_mapping_rehearses_ready_on_demand_without_contact(integr
     monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
     socket_unit, worker_unit = 'fixture-private.socket', 'fixture-private.service'
     socket_state = dict(Id=socket_unit, LoadState='loaded', NeedDaemonReload='no',
-                        ActiveState='active', SubState='listening', Job='', Triggers=worker_unit, TriggeredBy='')
+                        ActiveState='active', SubState='listening', Job='', Triggers=worker_unit, TriggeredBy='',
+                        InvocationID='1' * 32)
     worker_state = dict(Id=worker_unit, LoadState='loaded', NeedDaemonReload='no',
-                        ActiveState='inactive', SubState='dead', Job='', TriggeredBy=socket_unit)
+                        ActiveState='inactive', SubState='dead', Job='', TriggeredBy=socket_unit, InvocationID='')
     units = {socket_unit: socket_state, worker_unit: worker_state}
     calls = []
 
@@ -262,10 +306,12 @@ def test_private_socket_mapping_rehearses_ready_on_demand_without_contact(integr
         verb, *names = args[1:]
         calls.append((verb, names))
         if verb == 'stop':
-            socket_state.update(ActiveState='inactive', SubState='dead')
+            socket_state.update(ActiveState='inactive', SubState='dead', InvocationID='')
+            worker_state['TriggeredBy'] = ''  # Ubuntu 24.04 omits the reverse edge once both are inactive.
         elif verb == 'start':
             assert names == [socket_unit]
-            socket_state.update(ActiveState='active', SubState='listening')
+            socket_state.update(ActiveState='active', SubState='listening', InvocationID='3' * 32)
+            worker_state['TriggeredBy'] = socket_unit
         return CompletedProcess(args, 0, '', '')
 
     monkeypatch.setattr(_listener_metadata, 'user_systemctl', systemctl)
@@ -278,16 +324,64 @@ def test_private_socket_mapping_rehearses_ready_on_demand_without_contact(integr
         controls = '/api/services/private_socket/'
         assert len(status()) == 1 and (row := status()[0])['id'] == 'private_socket'
         assert row['label'] == 'Ready on demand' and row['actions'] == ['stop'] and row['mode'] == 'managed'
+        assert isinstance(row.get('action_token'), str) and row['action_token']
+        assert client.post(controls + 'stop', json={}).status_code == 409
         assert not calls and socket_unit not in json.dumps(row) and worker_unit not in json.dumps(row)
         assert client.post('/api/setup/integrations/private_socket/test', json={'port': port}).status_code == 422
+        worker_state['TriggeredBy'] = ''
+        assert status()[0]['actions'] == []  # An active socket still needs the exact reverse edge.
+        worker_state['TriggeredBy'] = socket_unit
         worker_state['TriggeredBy'] += ' another.socket'
         assert status()[0]['actions'] == [] and client.post(controls + 'stop', json={}).status_code == 409
         assert not calls
         worker_state['TriggeredBy'] = socket_unit
-        assert client.post(controls + 'stop', json={}).json()['state'] == 'stopped'
-        assert client.post(controls + 'start', json={}).json()['label'] == 'Ready on demand'
+        socket_state['InvocationID'] = '2' * 32
+        assert client.post(controls + 'stop', json={'expected_action_token': row['action_token']}).status_code == 409
+        assert not calls
+        assert client.post(controls + 'stop', json={'expected_action_token': status()[0]['action_token']}).json()['state'] == 'stopped'
+        worker_state['TriggeredBy'] = 'another.socket'
+        assert status()[0]['actions'] == []
+        worker_state['TriggeredBy'] = ''
+        assert client.post(controls + 'start', json={'expected_action_token': status()[0]['action_token']}).json()['label'] == 'Ready on demand'
         assert calls == [('stop', [socket_unit, worker_unit]), ('start', [socket_unit])]
         assert not select([sock], [], [], 0)[0]
+
+
+@pytest.mark.parametrize('metadata_unknown', [False, True], ids=['socket-activated', 'unknown'])
+def test_compatibility_health_paths_do_not_contact_a_socket(integration_profile, monkeypatch, metadata_unknown):
+    from lmdash import _listener_metadata, runs, services
+
+    monkeypatch.setenv('PATH', os.defpath)
+    with model_api({'status': 'ok', 'voice_default': 'fixture', 'system': {}, 'devices': []}) as (port, hits):
+        def socket_activated(selected):
+            assert selected == port
+            if metadata_unknown:
+                raise ValueError('Incomplete listing')
+            return True
+
+        monkeypatch.setattr(_listener_metadata, 'socket_activated', socket_activated)
+        assert runs._unmanaged(port, legacy_probe=True)['state'] == 'conflict'
+        supervisor = runs.Runs(integration_profile / 'runs', default_port=port)
+        monkeypatch.setattr(supervisor, '_describe', lambda _:
+                            {'ActiveState': 'active', 'MainPID': str(os.getpid())})
+        record = {'id': 'fixture', 'name': 'fixture', 'port': port, 'argv': ['/fixture']}
+        assert not hits, 'unmanaged compatibility observation contacted the socket'
+        assert supervisor._status(record)['state'] == 'conflict'
+
+        monkeypatch.setattr(services, '_COMFY_PORT', port)
+        monkeypatch.setattr(services, '_show', lambda _:
+                            {'LoadState': 'loaded', 'ActiveState': 'active', 'MainPID': str(os.getpid())})
+        assert services._comfyui()['actions'] == []
+
+        launcher = integration_profile / 'fixture-launcher'
+        launcher.touch(mode=0o700)
+        spec = services.Spec('kokoro', launcher, port, launcher.with_suffix('.pid'))
+        monkeypatch.setattr(services.Spec, 'worker_argv', lambda _: [str(launcher), str(launcher)])
+        monkeypatch.setattr(services, '_verbs', lambda *args: {'start', 'stop', 'status'})
+        monkeypatch.setattr(services, '_pid_record', lambda _: (os.getpid(), 0))
+        monkeypatch.setattr(services, '_pid_state', lambda *args: 'worker')
+        assert services._speech(spec)['state'] == 'conflict'
+        assert not hits, 'a compatibility path contacted the socket'
 
 
 def test_comfyui_cli_plan_apply_and_doctor_check_only_selected_recognized_server(integration_profile, monkeypatch, capsys):
@@ -316,6 +410,94 @@ def test_comfyui_cli_plan_apply_and_doctor_check_only_selected_recognized_server
         check = json.loads(output)['checks']['comfyui_port']
         assert (check['status'], check['reason']) == ('reachable', 'metadata_verified')
         assert 'fixture' not in output and hits.readline().strip() == '/system_stats'
+
+
+@pytest.mark.parametrize('legacy_port', [None, 24123])
+def test_legacy_comfyui_cannot_be_replaced_by_browser_or_cli(integration_profile, monkeypatch, legacy_port):
+    from lmdash import services
+    from lmdash import __main__ as entrypoint
+    from lmdash.settings import Settings
+    from lmdash.setup import SetupChoices, plan
+    from lmdash.supervisor import Supervisor
+
+    original = '# saved before optional integrations\n'
+    if legacy_port is not None:
+        original += f'comfyui_port = {legacy_port}\n'
+    path = Settings.load().config_path
+    Settings.load().initialize()
+    path.write_text(original)
+    monkeypatch.setattr(entrypoint, 'LEGACY_OBSERVED_PORTS', ())
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    props = dict(LoadState='loaded', ActiveState='inactive', SubState='dead', MainPID='0')
+    monkeypatch.setattr(services, '_show', lambda _: props)
+    legacy_control_port = spare_port()
+    monkeypatch.setattr(services, '_COMFY_PORT', legacy_control_port)
+    calls = []
+
+    def systemctl(argv, *, timeout):
+        calls.append(argv)
+        props.update(ActiveState='active', SubState='running')
+        return CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(services, '_command', systemctl)
+    settings, client = integration_client()
+    with client, listener() as (sock, port):
+        row = client.post('/api/setup/integrations/comfyui/connect', json={'port': port}).json()
+        assert row['reason'] == 'legacy_integration_preserved' and 'config.toml' in row['detail']
+        assert plan(SetupChoices(comfyui_port=port)).checks['comfyui_port'].reason == 'legacy_integration_preserved'
+        row = next(row for row in client.get('/api/status').json()['services'] if row['id'] == 'comfyui')
+        assert row['actions'] == ['start'] and 'action_token' not in row
+        ownership = settings.state / 'run.json'
+        ownership.write_text(json.dumps({'id': 'a' * 32, 'owner': 'b' * 32, 'name': 'Fixture',
+                                         'argv': ['/fixture'], 'port': legacy_control_port}))
+        assert client.post('/api/services/comfyui/start', json={}).status_code == 409 and not calls
+        ownership.unlink()
+        assert client.post('/api/services/comfyui/start', json={}).json()['state'] == 'loading'
+        assert calls == [['systemctl', '--user', 'start', 'comfyui.service']]
+        assert not select([sock], [], [], 0)[0] and path.read_text() == original
+
+
+def test_managed_comfyui_blocks_observe_only_connect_and_cli_even_at_same_port(integration_profile, monkeypatch):
+    from lmdash import _listener_metadata
+    from lmdash.settings import Settings
+    from lmdash.setup import SetupChoices, plan
+
+    with listener() as (sock, port):
+        path = Settings.load().config_path
+        Settings.load().initialize()
+        original = f'version = 1\ncomfyui_port = {port}\ncomfyui_unit = "fixture.service"\n'
+        path.write_text(original)
+        _, client = integration_client()
+        inspected = []
+        monkeypatch.setattr(_listener_metadata, 'socket_activated', inspected.append)
+        with client:
+            for candidate in (port, spare_port()):
+                row = client.post('/api/setup/integrations/comfyui/connect', json={'port': candidate}).json()
+                assert row['reason'] == 'managed_port_change'
+                assert plan(SetupChoices(comfyui_port=candidate)).checks['comfyui_port'].reason == 'managed_port_change'
+        assert not inspected and not select([sock], [], [], 0)[0] and path.read_text() == original
+
+
+def test_legacy_comfyui_can_explicitly_migrate_in_local_toml(integration_profile, monkeypatch):
+    from lmdash import __main__ as entrypoint, services
+    from lmdash.settings import Settings
+    from lmdash.setup import SetupChoices, apply, plan
+
+    path = Settings.load().config_path
+    Settings.load().initialize()
+    port = spare_port()
+    path.write_text(f'comfyui_port = {port}\ncomfyui_observe_only = true\n')
+    monkeypatch.setattr(entrypoint, 'LEGACY_OBSERVED_PORTS', ())
+    monkeypatch.setattr(services, '_show', lambda _: {'LoadState': 'not-found'})
+    _, client = integration_client()
+    with client:
+        row = next(row for row in client.get('/api/status').json()['services'] if row['id'] == 'comfyui')
+        assert row['mode'] == 'observed' and not row['actions']
+        assert client.post('/api/services/comfyui/start', json={}).status_code == 409
+    new_port = spare_port()
+    receipt = plan(SetupChoices(comfyui_port=new_port))
+    assert receipt.plan_id is not None and apply(receipt.plan_id).status == 'ok'
+    assert Settings.load().legacy and Settings.load().comfyui_port == new_port
 
 
 def test_integration_never_checks_reserved_ports_from_browser_or_cli(integration_profile, monkeypatch):
@@ -365,9 +547,113 @@ def test_setup_does_not_check_a_nondefault_port_claimed_by_a_run(integration_pro
         assert Settings.load().comfyui_port is None
 
 
+@pytest.mark.parametrize('operation', ['launch', 'restore'])
+def test_run_publication_excludes_connect_and_cli_apply(integration_profile, monkeypatch, operation):
+    from lmdash import _listener_metadata, runs
+    from lmdash.__main__ import assemble
+    from lmdash.adapters import LaunchSpec
+    from lmdash.api import create_app
+    from lmdash.settings import Settings
+    from lmdash.setup import SetupChoices, apply, plan
+    from lmdash.supervisor import Supervisor
+
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    settings = Settings.load()
+    settings.initialize()
+    with listener() as (_, dashboard), listener() as (_, inference), listener() as (_, port):
+        settings.config_path.write_text(f'version = 1\nport = {dashboard}\ninference_port = {inference}\n')
+    settings = Settings.load()
+    backend = assemble(settings)
+    runner = backend.runs
+    receipt = plan(SetupChoices(comfyui_port=port))
+    assert receipt.plan_id is not None
+    original = settings.config_path.read_bytes()
+    argv = [sys.executable, '-c', 'raise SystemExit("synthetic only")']
+    old_id = 'a' * 32
+    if operation == 'restore':
+        runner._write({'id': old_id, 'owner': 'b' * 32, 'name': 'Failed', 'argv': argv,
+                       'port': spare_port(), 'failure': 'synthetic',
+                       'previous': {'configuration': {}, 'name': 'Fixture', 'port': port}})
+
+    command_calls = []
+    running = False
+    job = ''
+
+    def describe(record):
+        if record['id'] != old_id and running:
+            return {'ActiveState': 'active', 'LoadState': 'loaded', 'MainPID': '0', 'Job': job}
+        return {'ActiveState': 'inactive', 'LoadState': 'not-found', 'Job': ''}
+
+    def command(args, *, timeout=3):
+        nonlocal running
+        if args == ['systemd-run', '--help']:
+            return CompletedProcess(args, 0, '--expand-environment=', '')
+        command_calls.append(args[0])
+        running = args[0] == 'systemd-run'
+        return CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(runner, '_describe', describe)
+    monkeypatch.setattr(runs, '_command', command)
+    inspected = []
+    monkeypatch.setattr(_listener_metadata, 'socket_activated', inspected.append)
+    before_write, after_attempts = Barrier(2, timeout=5), Barrier(2, timeout=5)
+    write = runner._write
+    halted = False
+
+    def publish(record):
+        nonlocal halted
+        if record['port'] == port and not halted:
+            halted = True
+            before_write.wait()
+            after_attempts.wait()
+        write(record)
+
+    monkeypatch.setattr(runner, '_write', publish)
+    app = create_app(backend=backend, port=settings.port, setup=backend.setup)
+    with TestClient(app, base_url=f'http://127.0.0.1:{settings.port}', headers={'X-LMDash-Request': '1'}) as client, \
+            ThreadPoolExecutor() as pool:
+        if operation == 'launch':
+            submitted = pool.submit(runner.launch, argv, 'Fixture', port)
+        else:
+            submitted = pool.submit(runner.restore, old_id, lambda *_: LaunchSpec('llama.cpp', argv, 'Fixture', port))
+        before_write.wait()
+        try:
+            # A foreign listener only exists during the contested window. Do not even inspect it.
+            with socket.socket() as foreign:
+                foreign.bind(('127.0.0.1', port))
+                foreign.listen()
+                busy = client.post('/api/setup/integrations/comfyui/connect', json={'port': port}).json()
+                assert busy['reason'] == 'config_busy'
+                cli = subprocess.run([sys.executable, '-B', '-m', 'lmdash', 'setup', 'apply',
+                                      receipt.plan_id, '--json'], capture_output=True, text=True, timeout=3)
+                assert cli.returncode == 2 and json.loads(cli.stdout)['checks']['config']['reason'] == 'config_busy'
+                assert not inspected and not select([foreign], [], [], 0)[0]
+                assert settings.config_path.read_bytes() == original
+        finally:
+            after_attempts.wait()
+        run = submitted.result(timeout=5)
+        assert command_calls == ['systemd-run'] and run['managed']
+        assert apply(receipt.plan_id).checks['comfyui_port'].reason == 'port_conflicts_with_config'
+        assert client.post('/api/setup/integrations/comfyui/connect', json={'port': port}).json()['reason'] == 'port_conflicts_with_config'
+        with pytest.raises(RuntimeError):
+            runner.stop('not-the-run')
+        job = '81'
+        with pytest.raises(RuntimeError, match='unconfirmed'):
+            runner.stop(run['run_id'])
+        assert apply(receipt.plan_id).status == 'blocked'
+        job = ''
+        assert runner.stop(run['run_id'])['state'] == 'idle'
+        assert apply(receipt.plan_id).status == 'ok'
+        assert Settings.load().comfyui_port == port and command_calls == ['systemd-run', 'systemctl']
+        with pytest.raises(ValueError, match='reserved'):
+            runner.launch(argv, 'Fixture', port)
+        assert not inspected
+
+
 @pytest.mark.parametrize('config', (
     'kokoro_port = true', 'parakeet_port = "8765"', 'comfyui_port = 65536',
     'comfyui_unit = "example.service"', 'comfyui_port = 8188\ncomfyui_unit = "--foo.service"',
+    'comfyui_observe_only = "true"', 'comfyui_observe_only = true',
     '[private_socket]\nsocket = "fixture.socket"\nworker = "lmdash.service"',
     '[private_socket]\nsocket = "fixture.socket"\nworker = "fixture.service"\nport = 10000',
 ))
@@ -581,7 +867,16 @@ else:
     row = speech.control(service_id, "start")
     assert row["actions"] == ["stop"] and row["state"] == "ready"
     assert int(pidfile.read_text()) != os.getpid()
-    assert speech.control(service_id, "stop")["state"] == "stopped"
+    actual = pidfile.stat()
+    try:
+        # A recycled PID can have the exact same argv and own the listener.
+        os.utime(pidfile, (0, 0))
+        assert speech._speech(spec)["actions"] == []
+        with pytest.raises(RuntimeError):
+            speech.control(service_id, "stop")
+    finally:
+        os.utime(pidfile, ns=(actual.st_atime_ns, actual.st_mtime_ns))
+        assert speech.control(service_id, "stop")["state"] == "stopped"
     assert not pidfile.exists()  # The real wrapper must not later act on a stale PID.
     with socket.socket() as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -628,7 +923,8 @@ def speech_lock_profile(tmp_path, monkeypatch):
     config = tmp_path / 'config/lmdash/config.toml'
     config.parent.mkdir(parents=True)
     config.write_text('')  # An existing legacy profile enables compatibility controls.
-    monkeypatch.setattr(services, '_spec', lambda service: service)
+    monkeypatch.setattr(services, '_spec', lambda service:
+                        services.Spec(service, tmp_path / 'launcher', spare_port(), tmp_path / 'pid'))
     monkeypatch.setattr(services, '_speech', lambda _: {'actions': [], 'detail': 'fixture stopped control'})
     return services
 

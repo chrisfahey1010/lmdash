@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import hmac
+import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import stat
 from threading import Lock
-from typing import Callable, Protocol, TypedDict
+from typing import Callable, Protocol, TypedDict, cast
 
 from . import endpoints
 from .adapters import LlamaCpp
@@ -19,8 +22,9 @@ from .library import Library
 from .services import (PRIVATE_SOCKET_ID, check_integration, control as legacy_control, control_managed_comfyui,
                        control_private_socket, integration_control_lock, integration_issue, managed_comfyui,
                        private_socket_row, services)
-from .settings import (PUBLIC_SERVICES, ProfilePaths, PublicService, Settings, UnsafeProfile, locked_config,
-                       merge_config, publish_private, read_config_file, validate_port)
+from .settings import (PUBLIC_SERVICES, FileSnapshot, ProfilePaths, PublicService, ReservationBusy, Settings,
+                       UnsafeProfile, locked_config, locked_reservations, merge_config, publish_private,
+                       read_config_file, validate_port)
 from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, _raw, _snapshot, apply, engine_candidates, plan,
                     plan_engine_candidate)
 from .supervisor import Supervisor
@@ -109,6 +113,7 @@ class SetupDashboard:
         self._verified_engine: tuple | None = None
         self._manual: _ManualPreview | None = None
         self._transaction = Lock()
+        self._action_key = secrets.token_bytes(32)
 
     def _profile(self) -> tuple[Settings, Path | None]:
         settings = Settings.parse(self.paths, _raw(_snapshot(self.paths)))
@@ -120,14 +125,16 @@ class SetupDashboard:
         return self._profile()[0]
 
     def _reserved(self, port: int, settings: Settings) -> bool:
-        return port in (self.port, settings.port, *settings.integration_ports())
+        return port in (self.port, settings.port, *settings.integration_ports(legacy_defaults=True))
 
     def integration_port_reserved(self, port: int) -> bool:
         try:
             settings = self._settings()
-        except (OSError, RuntimeError, ValueError):
-            settings = self._boot_settings
-        return settings is not None and port in settings.integration_ports()
+        except (OSError, RuntimeError, ValueError) as exc:
+            settings = self._legacy_fallback(exc)
+            if settings is None or not settings.legacy:
+                raise RuntimeError('The local port reservations could not be verified.') from exc
+        return port in (*settings.integration_ports(legacy_defaults=True), settings.observe_llm_port)
 
     def _integration_reserved(self, service: PublicService, port: int, settings: Settings) -> bool:
         if port in (self.port, self.llama.default_port, *settings.integration_conflicts(service)):
@@ -151,21 +158,42 @@ class SetupDashboard:
 
     @staticmethod
     def _legacy_excluded(settings: Settings) -> set[str]:
-        excluded = {service for service in PUBLIC_SERVICES if settings.integration_port(service) is not None}
+        excluded = {service for service in PUBLIC_SERVICES if not settings.uses_legacy_integration(service)}
         return {*excluded, 'higgs'} if settings.private_socket is not None else set(excluded)
+
+    def _action_token(self, snapshot: FileSnapshot, service: str, action: str, port: int | None, evidence) -> str:
+        context = json.dumps((snapshot.identity, service, action, port, evidence), sort_keys=True).encode()
+        return hmac.new(self._action_key, context + b'\0' + snapshot.raw, 'sha256').hexdigest()
+
+    def _action_row(self, row: dict, snapshot: FileSnapshot | None, evidence) -> dict:
+        if snapshot is not None and len(row['actions']) == 1:
+            row['action_token'] = self._action_token(snapshot, row['id'], row['actions'][0], row.get('port'), evidence)
+        return row
 
     def service_rows(self) -> list[dict]:
         try:
-            settings = self._settings()
+            with locked_reservations(self.paths.state):
+                return self._service_rows()
+        except (OSError, ReservationBusy):
+            # Do not authorize controls or probe from an in-flight snapshot.
+            return []
+
+    def _service_rows(self) -> list[dict]:
+        try:
+            snapshot = _snapshot(self.paths)
+            settings = Settings.parse(self.paths, _raw(snapshot))
+            self._read_safe_profile = True
         except (OSError, ValueError, RuntimeError) as exc:
             if (boot := self._legacy_fallback(exc)) is not None and boot.legacy:
                 return services(exclude=self._legacy_excluded(boot))
             return []
         selected: dict[PublicService, int] = {service: port for service in PUBLIC_SERVICES
-                                             if (port := settings.integration_port(service)) is not None}
+                                             if (port := settings.integration_port(service)) is not None
+                                             and not (self._legacy(settings) and settings.uses_legacy_integration(service))}
         rows = services(exclude=self._legacy_excluded(settings)) if self._legacy(settings) else []
         if settings.private_socket is not None:
-            rows.append(private_socket_row(settings.private_socket, available=self.supervisor.available))
+            row, evidence = private_socket_row(settings.private_socket, available=self.supervisor.available)
+            rows.append(self._action_row(row, snapshot, evidence))
         checks = self._integration_checks
         for service, port in selected.items():
             unit = settings.comfyui_unit if service == 'comfyui' else None
@@ -173,39 +201,67 @@ class SetupDashboard:
                 rows.append(integration_issue(service, port, 'port_conflicts_with_config',
                                               mode='managed' if unit else 'observed'))
             elif unit is not None:
-                rows.append(managed_comfyui(port, unit, available=self.supervisor.available))
+                row, evidence = managed_comfyui(port, unit, available=self.supervisor.available)
+                rows.append(self._action_row(row, snapshot, evidence))
             elif (checked := checks.get(service)) is not None and checked['port'] == port:
                 rows.append(dict(checked))
             else:
                 rows.append(integration_issue(service, port, 'endpoint_configured_not_checked', mode='observed'))
         return rows
 
-    def service_control(self, service: str, action: str) -> dict:
+    def service_control(self, service: str, action: str, expected_action_token: str | None = None) -> dict:
         if action not in ('start', 'stop') or service not in ('higgs', PRIVATE_SOCKET_ID, *PUBLIC_SERVICES):
             raise ValueError('Unknown service or action')
+        with locked_reservations(self.paths.state):
+            return self._service_control(service, action, expected_action_token)
+
+    def _service_control(self, service: str, action: str, expected_action_token: str | None) -> dict:
+        changed = 'The integration changed. Refresh status before confirming again.'
+
+        def compatibility_control(settings):
+            return legacy_control(service, action, state_dir=self.paths.state,
+                                  port_reserved=lambda port: self._integration_reserved(cast(PublicService, service), port, settings))
+
+        def authorize(snapshot, port, evidence):
+            # The locked descriptor protects cooperating writers. Reopen the
+            # current pathname too, in case a manual edit replaced the directory.
+            if (not hmac.compare_digest(self._action_token(snapshot, service, action, port, evidence).encode(),
+                                        (expected_action_token or '').encode())
+                    or _snapshot(self.paths) != snapshot):
+                raise RuntimeError(changed)
+
         try:
             settings = self._settings()
         except (OSError, ValueError, RuntimeError) as exc:
-            if ((boot := self._legacy_fallback(exc)) is not None and boot.legacy and service != PRIVATE_SOCKET_ID
+            if (expected_action_token is None and (boot := self._legacy_fallback(exc)) is not None
+                    and boot.legacy and service != PRIVATE_SOCKET_ID
                     and service not in self._legacy_excluded(boot)):
-                return legacy_control(service, action, state_dir=self.paths.state)
+                return compatibility_control(boot)
             raise RuntimeError('The local integration configuration could not be verified.') from exc
         if service == 'comfyui' and settings.comfyui_unit is not None:
             self.supervisor.require()
-            with integration_control_lock(self.paths.state, service), locked_config(self.paths):
-                settings = self._settings()
+            if expected_action_token is None:
+                raise RuntimeError(changed)
+            with integration_control_lock(self.paths.state, service), locked_config(self.paths) as directory:
+                snapshot = read_config_file(self.paths.config_path.name, directory=directory)
+                settings = Settings.parse(self.paths, _raw(snapshot))
                 port, unit = settings.comfyui_port, settings.comfyui_unit
-                if unit is None or port is None or self._integration_reserved('comfyui', port, settings):
+                if snapshot is None or unit is None or port is None or self._integration_reserved('comfyui', port, settings):
                     raise RuntimeError('The managed integration or its port is not available.')
-                return control_managed_comfyui(port, unit, action)
+                return control_managed_comfyui(port, unit, action, lambda evidence: authorize(snapshot, port, evidence))
         if service == PRIVATE_SOCKET_ID and settings.private_socket is not None:
             self.supervisor.require()
-            with integration_control_lock(self.paths.state, service), locked_config(self.paths):
-                if (mapping := self._settings().private_socket) is None:
+            if expected_action_token is None:
+                raise RuntimeError(changed)
+            with integration_control_lock(self.paths.state, service), locked_config(self.paths) as directory:
+                snapshot = read_config_file(self.paths.config_path.name, directory=directory)
+                if snapshot is None or (mapping := Settings.parse(self.paths, _raw(snapshot)).private_socket) is None:
                     raise RuntimeError('The private socket integration is not configured.')
-                return control_private_socket(mapping, action)
+                return control_private_socket(mapping, action, lambda evidence: authorize(snapshot, None, evidence))
+        if expected_action_token is not None:
+            raise RuntimeError(changed)
         if (self._legacy(settings) and service != PRIVATE_SOCKET_ID and service not in self._legacy_excluded(settings)):
-            return legacy_control(service, action, state_dir=self.paths.state)
+            return compatibility_control(settings)
         raise RuntimeError('This integration does not have managed controls.')
 
     def integration(self, service: PublicService, port: int, *, save: bool) -> dict:
@@ -213,16 +269,15 @@ class SetupDashboard:
             raise ValueError('Choose a supported integration.')
         validate_port(port)
         try:
-            with self._transaction:
+            with self._transaction, locked_reservations(self.paths.state):
                 before = _snapshot(self.paths)
                 raw = _raw(before)
                 settings = Settings.parse(self.paths, raw)
                 self._read_safe_profile = True
+                if save and (issue := settings.observe_integration_issue(service)):
+                    return integration_issue(service, port, issue)
                 if self._integration_reserved(service, port, settings):
                     return integration_issue(service, port, 'port_conflicts_with_config')
-                if (save and service == 'comfyui' and settings.comfyui_unit is not None
-                        and settings.comfyui_port != port):
-                    return integration_issue(service, port, 'managed_port_change')
                 row = check_integration(service, port)
                 saved = settings.integration_port(service) == port
                 if save and row['state'] == 'running':
@@ -244,6 +299,8 @@ class SetupDashboard:
                 if saved:
                     self._integration_checks[service] = dict(row, mode='observed')
                 return row
+        except (ReservationBusy, BlockingIOError):
+            return integration_issue(service, port, 'config_busy')
         except (OSError, ValueError, RuntimeError):
             return integration_issue(service, port, 'config_not_accessible')
 
@@ -265,13 +322,21 @@ class SetupDashboard:
             return None
 
     def test_connection(self, port: int) -> Observation:
-        with self._transaction:
-            return self._test_connection(port)
+        try:
+            with self._transaction, locked_reservations(self.paths.state):
+                return self._test_connection(port)
+        except ReservationBusy:
+            return _unverified(port, 'conflict', 'config_busy')
 
     def _test_connection(self, port: int) -> Observation:
         endpoint = LoopbackEndpoint(port)
         settings, registered = self._profile()
         if self._reserved(port, settings):
+            return _unverified(port, 'conflict', 'port_conflicts_with_config')
+        try:
+            if self._run_port_claimed is not None and self._run_port_claimed(port):
+                return _unverified(port, 'conflict', 'port_conflicts_with_config')
+        except RuntimeError:
             return _unverified(port, 'conflict', 'port_conflicts_with_config')
         # The Linux classifier is an independent adapter; missing evidence
         # (including builds that omit the classifier) never permits probing.
@@ -290,7 +355,11 @@ class SetupDashboard:
 
     def connect(self, port: int) -> Observation:
         with self._transaction:
-            observed = self._test_connection(port)
+            try:
+                with locked_reservations(self.paths.state):
+                    observed = self._test_connection(port)
+            except ReservationBusy:
+                return _unverified(port, 'conflict', 'config_busy')
             # An empty, valid OpenAI model list is connected but not verified.
             if observed['state'] != ProbeState.REACHABLE:
                 return observed

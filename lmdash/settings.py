@@ -140,6 +140,10 @@ class ConfigChanged(RuntimeError):
     """Another writer changed the config while a transaction was in flight."""
 
 
+class ReservationBusy(RuntimeError):
+    """Another operation is making a port or ownership decision for this profile."""
+
+
 @contextmanager
 def profile_directory(path: Path, *, create: bool = False, private: bool = False):
     """Anchor writes with directory descriptors; no symlink component is followed."""
@@ -223,6 +227,18 @@ def locked_config(paths: ProfilePaths, *, create: bool = False):
         yield directory
 
 
+@contextmanager
+def locked_reservations(state: Path):
+    # Lock order: state directory, then config directory or a per-run/service lock.
+    # No code holding a child lock may reacquire the state directory lock.
+    with profile_directory(state) as directory:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ReservationBusy('Another local operation is reserving a port. Refresh and try again.') from exc
+        yield
+
+
 def _rename_noreplace(directory: int, source: str, destination: str) -> None:
     """Atomically move one directory entry without replacing any existing name."""
     try:
@@ -300,6 +316,7 @@ class Settings:
     kokoro_port: int | None = None
     parakeet_port: int | None = None
     private_socket: PrivateSocket | None = None
+    comfyui_observe_only: bool = False
 
     @property
     def legacy(self):
@@ -308,6 +325,21 @@ class Settings:
     def integration_port(self, service: PublicService) -> int | None:
         return getattr(self, f'{service}_port')
 
+    def uses_legacy_integration(self, service: PublicService) -> bool:
+        if not self.legacy:
+            return False
+        if service == 'comfyui':
+            # `comfyui_port` predated Slice C and did not replace the legacy unit.
+            return self.comfyui_unit is None and not self.comfyui_observe_only
+        return self.integration_port(service) is None
+
+    def observe_integration_issue(self, service: PublicService) -> str | None:
+        if service == 'comfyui' and self.comfyui_unit is not None:
+            return 'managed_port_change'
+        if self.uses_legacy_integration(service):
+            return 'legacy_integration_preserved'
+        return None
+
     def integration_ports(self, *, excluding: PublicService | None = None,
                           legacy_defaults: bool = False) -> tuple[int, ...]:
         ports = []
@@ -315,14 +347,14 @@ class Settings:
             if service == excluding:
                 continue
             port = self.integration_port(service)
-            if port is None and self.legacy and legacy_defaults:
-                try:
-                    port = legacy_integration_port(service)
-                except ValueError:
-                    continue  # An invalid legacy env override disables its adapter.
             if port is not None:
                 ports.append(port)
-        return tuple(ports)
+            if legacy_defaults and self.uses_legacy_integration(service):
+                try:
+                    ports.append(legacy_integration_port(service))
+                except ValueError:
+                    continue  # An invalid legacy env override disables its adapter.
+        return tuple(dict.fromkeys(ports))
 
     def integration_conflicts(self, service: PublicService, *, dashboard: int | None = None,
                               observed: int | None = None) -> tuple[int | None, ...]:
@@ -395,6 +427,10 @@ class Settings:
         comfyui_port = optional_port('comfyui_port')
         if comfyui_unit is not None and comfyui_port is None:
             raise ValueError('ComfyUI unit control requires an explicit comfyui_port.')
+        comfyui_observe_only = cfg.get('comfyui_observe_only', False)
+        if (type(comfyui_observe_only) is not bool
+                or comfyui_observe_only and (comfyui_port is None or comfyui_unit is not None)):
+            raise ValueError('ComfyUI observe-only mode requires an explicit port and no managed unit.')
         private_socket = PrivateSocket.parse(cfg['private_socket']) if 'private_socket' in cfg else None
         if private_socket is not None and private_socket.worker == comfyui_unit:
             raise ValueError('A user unit may belong to only one configured integration.')
@@ -416,6 +452,7 @@ class Settings:
             kokoro_port=optional_port('kokoro_port'),
             parakeet_port=optional_port('parakeet_port'),
             private_socket=private_socket,
+            comfyui_observe_only=comfyui_observe_only,
         )
 
 

@@ -22,8 +22,9 @@ from pathlib import Path
 from typing import Callable, Literal, cast
 
 from .engine import supports_basic_cpu_launch
-from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, Settings,
-                       locked_config, merge_config, profile_directory, publish_private,
+from .runs import run_port_claimed
+from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, ReservationBusy, Settings,
+                       locked_config, locked_reservations, merge_config, profile_directory, publish_private,
                        read_config_file, validate_port)
 
 SCHEMA_VERSION = 1
@@ -349,10 +350,13 @@ def _check_choices(choices: SetupChoices, settings: Settings) -> dict[str, Check
     comfyui = choices.comfyui_port or settings.comfyui_port
     if choices.observe_llm_port is not None:
         checks['observe_llm_port'] = _check_port(choices.observe_llm_port, conflicts=(
-            settings.port, comfyui, *settings.integration_ports(excluding='comfyui')))
+            settings.port, comfyui, *settings.integration_ports(legacy_defaults=True)))
     if choices.comfyui_port is not None:
-        checks['comfyui_port'] = _check_port(
-            choices.comfyui_port, conflicts=settings.integration_conflicts('comfyui', observed=observed))
+        if issue := settings.observe_integration_issue('comfyui'):
+            checks['comfyui_port'] = Check('conflict', issue, 'edit_local_lmdash_config_toml')
+        else:
+            checks['comfyui_port'] = _check_port(
+                choices.comfyui_port, conflicts=settings.integration_conflicts('comfyui', observed=observed))
     return checks
 
 
@@ -523,12 +527,24 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
     snapshot = read_config_file(paths.config_path.name, directory=directory)
     raw = _raw(snapshot)
     current = _digest(raw)
+    settings = Settings.parse(paths, raw)
+    if choices.comfyui_port is not None and (issue := settings.observe_integration_issue('comfyui')):
+        return _issue('apply', 'comfyui_port', 'conflict', issue, 'edit_local_lmdash_config_toml')
+    for key in ('comfyui_port', 'observe_llm_port'):
+        candidate = getattr(choices, key)
+        if candidate is None:
+            continue
+        try:
+            claimed = run_port_claimed(paths.state, candidate)
+        except RuntimeError:
+            claimed = True
+        if claimed:
+            return _issue('apply', key, 'conflict', 'port_conflicts_with_config', 'select_different_port')
     if current == receipt['after'] and choices.llama_binary is None:
         os.fsync(directory)
         return Result('apply', checks={'plan': Check('available', 'already_applied')})
     if current not in (receipt['before'], receipt['after']):
         return _stale()
-    settings = Settings.parse(paths, raw)
     if settings.legacy != receipt['legacy']:
         return _stale()
     checks = _check_choices(choices, settings)
@@ -582,11 +598,11 @@ def apply(plan_id: str, *, paths: ProfilePaths | None = None, local_cli: bool = 
     if choices.llama_binary is not None and receipt['candidate_id'] is None and not local_cli:
         return _issue('apply', 'llama_binary', 'unsupported', 'engine_candidate_not_trusted', 'choose_engine_candidate')
     try:
-        with locked_config(paths, create=receipt['before'] is None) as directory:
+        with locked_reservations(paths.state), locked_config(paths, create=receipt['before'] is None) as directory:
             return _apply_locked(paths, directory, plan_id, receipt, choices)
     except (ConfigChanged, FileNotFoundError):
         return _stale()
-    except BlockingIOError:
+    except (ReservationBusy, BlockingIOError):
         return _issue('apply', 'config', 'conflict', 'config_busy', 'retry_apply')
     except (OSError, ValueError, RuntimeError):
         return _issue('apply', 'config', 'unsupported', 'config_not_writable', 'review_config', error=True)

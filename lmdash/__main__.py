@@ -21,7 +21,7 @@ def assemble(settings: Settings):
     from .adapters import Engine, EngineCatalog, LlamaCpp
     from .library import Library
     from .maya import Maya
-    from .runs import Runs
+    from .runs import Runs, run_port_claimed
     from .setup_dashboard import SetupDashboard
     from .strata import Strata
     from .supervisor import Supervisor
@@ -40,14 +40,15 @@ def assemble(settings: Settings):
     if settings.maya_root is not None:
         engines.append(Maya(settings.maya_root, config_dir=settings.state / "maya-configs"))
     supervisor = Supervisor.detect()
-    runs = Runs(settings.state, default_port=settings.inference_port,
-                observed_ports=LEGACY_OBSERVED_PORTS if settings.legacy else (),
-                legacy_observation=settings.legacy, supervisor=supervisor)
     setup = SetupDashboard(
         paths=ProfilePaths(settings.config_path, settings.data, settings.state),
         port=settings.port, library=lib, llama=llama, supervisor=supervisor, boot_settings=settings,
-        run_port_claimed=runs.port_claimed,
+        run_port_claimed=lambda port: run_port_claimed(settings.state, port),
     )
+    runs = Runs(settings.state, default_port=settings.inference_port,
+                observed_ports=LEGACY_OBSERVED_PORTS if settings.legacy else (),
+                legacy_observation=settings.legacy, supervisor=supervisor,
+                reservation_check=setup.integration_port_reserved)
     return SimpleNamespace(
         root=settings.root,
         library=lib,

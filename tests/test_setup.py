@@ -522,13 +522,13 @@ def test_apply_preserves_legacy_without_config_when_catalog_exists(profile):
     catalog.write_bytes(b'private legacy catalog fixture')
     before = Settings.load()
     assert before.legacy and not before.config_path.exists()
-    planned = cli('setup', 'plan', '--json', '--comfyui-port', 24012)
+    planned = cli('setup', 'plan', '--json', '--observe-llm-port', 24012)
     assert planned.returncode == 0, planned.stdout + planned.stderr
     assert not before.config_path.exists()
     applied = cli('setup', 'apply', '--json', json.loads(planned.stdout)['plan_id'])
     assert applied.returncode == 0, applied.stdout + applied.stderr
     after = Settings.load()
-    assert after.legacy and after.comfyui_port == 24012
+    assert after.legacy and after.observe_llm_port == 24012
     assert (after.root, after.binary, after.strata_binary, after.maya_root) == (
         before.root, before.binary, before.strata_binary, before.maya_root)
     assert catalog.read_bytes() == b'private legacy catalog fixture'

@@ -62,6 +62,10 @@ class SetupEngine(Input):
     candidate_id: str = Field(min_length=1, max_length=32)
 
 
+class ServiceAction(Input):
+    expected_action_token: str | None = Field(None, min_length=1, max_length=128)
+
+
 def create_app(*, backend, port: int, static_dir: Path | None = None,
                setup: 'SetupDashboard | None' = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
@@ -335,10 +339,14 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         return result
 
     @app.post("/api/services/{service_id}/{action}")
-    def service_action(service_id: str, action: str):
+    def service_action(service_id: str, action: str, data: ServiceAction):
         require_supervision()
         if backend.control is None:
             raise HTTPException(404, "No service controls configured.")
+        if setup is not None:
+            return setup.service_control(service_id, action, data.expected_action_token)
+        if data.expected_action_token is not None:
+            raise RuntimeError('The integration changed. Refresh status before confirming again.')
         return backend.control(service_id, action)
 
     if static_dir is not None:

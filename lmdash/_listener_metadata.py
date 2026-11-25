@@ -170,7 +170,11 @@ def socket_activated(port: int) -> bool:
                 raise
             if result.returncode:
                 last_line = result.stderr.rstrip().rpartition(b"\n")[2]
-                if _BUS_ABSENT.fullmatch(last_line) and _manager_absent(marker):
+                # Older clients report E2BIG for a Unix path that cannot fit
+                # in sun_path (108 bytes including the terminator on Linux).
+                overlong = (scope == '--user' and len(os.fsencode(marker)) >= 108
+                            and last_line == b'Failed to connect to bus: Argument list too long')
+                if (_BUS_ABSENT.fullmatch(last_line) or overlong) and _manager_absent(marker):
                     continue
                 incomplete = True
             elif matches_socket_listing(result.stdout, port):
@@ -180,6 +184,14 @@ def socket_activated(port: int) -> bool:
     if incomplete:
         raise ValueError("Socket activation could not be ruled out")
     return False
+
+
+def socket_activation_excluded(port: int) -> bool:
+    """Compatibility probes must not treat incomplete metadata as permission."""
+    try:
+        return not socket_activated(port)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
 
 
 @dataclass(frozen=True, slots=True)

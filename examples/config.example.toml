@@ -17,11 +17,13 @@ version = 1
 # ComfyUI is observe-only unless a dedicated user unit is also authorized here.
 # comfyui_port = 8188
 # comfyui_unit = "example-comfyui.service"
+# For a local legacy migration to observation, see SETUP.md (comfyui_observe_only).
 # kokoro_port = 8766
 # parakeet_port = 8765
 
 # Advanced: optional private socket/worker pair, inspected without network I/O.
 # This is not selectable in public setup and does not install either unit.
+# Use a Unix socket or a separate TCP port; this mapping does not reserve a port.
 # [private_socket]
 # socket = "example-local.socket"
 # worker = "example-local.service"
