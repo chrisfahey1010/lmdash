@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -111,7 +112,12 @@ def open_dashboard(url, browser):
 
 
 def main():
+    if sys.argv[1:2] and sys.argv[1] in {'setup', 'doctor'}:
+        from .setup import cli
+
+        raise SystemExit(cli(sys.argv[1:]))
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.epilog = 'Use lmdash setup --help or lmdash doctor --help for onboarding.'
     parser.add_argument(
         "command", choices=("serve", "open", "url"), nargs="?", default="serve"
     )
