@@ -88,6 +88,10 @@ class Scope:
     def record(self):
         return {name: str(getattr(self, name)) for name in ('home', 'config', 'data', 'state')}
 
+    def environment(self):
+        return {'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.config),
+                'XDG_DATA_HOME': str(self.data), 'XDG_STATE_HOME': str(self.state)}
+
     def profile_paths(self):
         config, data, state = (base / 'lmdash' for base in (self.config, self.data, self.state))
         return (config, data, state, config / 'config.toml', config / 'config.lock',
@@ -100,18 +104,35 @@ class Scope:
         home = absolute(os.environ.get('HOME') or Path.home())
         scope = cls(home, xdg(home, 'XDG_CONFIG_HOME', '.config'),
                     xdg(home, 'XDG_DATA_HOME', '.local/share'), xdg(home, 'XDG_STATE_HOME', '.local/state'))
-        directory(home, owned=True)
-        for path in (scope.app, scope.cli):
-            if overlaps(path, source) and not (action != 'install' and source == scope.app and path == scope.app):
+        scope.validate(source, action)
+        return scope
+
+    @classmethod
+    def from_install(cls, app):
+        receipt = json_object(regular(app / RECEIPT, owned=True))
+        record = receipt.get('scope')
+        names = ('home', 'config', 'data', 'state')
+        if (not isinstance(record, dict) or set(record) != set(names)
+                or not all(isinstance(record[name], str) for name in names)):
+            raise Refusal('The installation scope is unverified.')
+        scope = cls(*(absolute(record[name]) for name in names))
+        if scope.app != app:
+            raise Refusal('The desktop launcher needs the original installation scope.')
+        scope.validate(app, 'open')
+        return scope
+
+    def validate(self, source, action):
+        directory(self.home, owned=True)
+        for path in (self.app, self.cli):
+            if overlaps(path, source) and not (action != 'install' and source == self.app and path == self.app):
                 raise Refusal(f'Installation destination overlaps the bundle or checkout: {path}')
-        if overlaps(scope.app, scope.cli):
+        if overlaps(self.app, self.cli):
             raise Refusal('Application and CLI destinations overlap.')
-        for profile in scope.profile_paths():
+        for profile in self.profile_paths():
             physical = resolved(profile)
             if any(overlaps(candidate, path) for candidate in (profile, physical)
-                   for path in (scope.app, scope.cli, source)):
+                   for path in (self.app, self.cli, source)):
                 raise Refusal(f'Profile overlaps the application, CLI or bundle: {profile}')
-        return scope
 
 
 def info(path):
@@ -402,8 +423,7 @@ def desktop_files(scope):
         return text
 
     app, cli = safe(scope.app), safe(scope.cli)
-    scopes = ''.join(f'Environment="{name}={safe(path)}"\n' for name, path in (
-        ('HOME', scope.home), ('XDG_CONFIG_HOME', scope.config), ('XDG_DATA_HOME', scope.data), ('XDG_STATE_HOME', scope.state)))
+    scopes = ''.join(f'Environment="{name}={safe(path)}"\n' for name, path in scope.environment().items())
     service = f'''{marker}
 [Unit]
 Description=LMDash local model dashboard
@@ -461,6 +481,29 @@ def registration(scope):
     return files
 
 
+def uninstall_registration(scope):
+    if info(scope.app / DESKTOP_RECEIPT) is not None:
+        return registration(scope)
+    # App-only installs do not own these names and never need the manager.
+    # An interrupted registration can leave our own files without a receipt;
+    # refuse to strand those launchers instead of treating them as unrelated.
+    for path in (scope.unit, scope.desktop):
+        target = resolved(path)
+        st = info(target)
+        if target.is_relative_to(scope.app) or target == scope.cli:
+            raise Refusal(f'Unverified desktop entry references this installation: {path}')
+        if st is not None and stat.S_ISREG(st.st_mode):
+            # Read only; do not rename, unlink, or try to resolve the other
+            # installation's effective manager state.
+            raw = regular(target)
+            end = rb'''(?:$|[\s"'])'''
+            app = re.escape(os.fsencode(scope.app))
+            cli = re.escape(os.fsencode(scope.cli))
+            if re.search(app + rb'(?:/|' + end + rb')', raw) or re.search(cli + end, raw):
+                raise Refusal(f'Unverified desktop entry references this installation: {path}')
+    return None
+
+
 def need_manager():
     manager = Manager.find()
     if manager is None:
@@ -504,9 +547,7 @@ def open_desktop(app, argv):
     parser = argparse.ArgumentParser(prog='lmdash open', description='Open the verified release desktop service.')
     parser.add_argument('--no-browser', action='store_true', help='Print the dashboard URL without opening a tab.')
     args = parser.parse_args(argv)
-    scope = Scope.load(app, 'open')
-    if scope.app != app:
-        raise Refusal('The desktop launcher needs the original installation scope.')
+    scope = Scope.from_install(app)
     with directory_lock(scope.cli.parent):
         installed(scope)
         if registration(scope) is None:
@@ -516,7 +557,8 @@ def open_desktop(app, argv):
         require_owned_unit(scope, props)
         python = app / '.venv/bin/python'
         result = subprocess.run([python, '-BEs', '-m', 'lmdash', 'url'], cwd=app, check=True,
-                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+                                env={**os.environ, **scope.environment()}, capture_output=True,
+                                text=True, stdin=subprocess.DEVNULL, timeout=10)
         url = result.stdout.strip()
         match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]{1,5})', url)
         if match is None or not 1024 <= (port := int(match[1])) <= 65535:
@@ -564,7 +606,7 @@ def uninstall(scope):
     with directory_lock(scope.cli.parent):
         installed(scope)
         with directory_lock(scope.app):
-            files = registration(scope)
+            files = uninstall_registration(scope)
             if files:
                 manager = need_manager()
                 props = manager.unit()
@@ -586,8 +628,6 @@ def uninstall(scope):
                         if info(path) is None:
                             publish(path, files[path])
                     raise
-            elif (manager := Manager.find()) is not None:
-                require_absent(manager.unit())
             scope.cli.unlink()
             shutil.rmtree(scope.app)
             if info(scope.cli) is not None or info(scope.app) is not None:

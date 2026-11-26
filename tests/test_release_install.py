@@ -33,11 +33,14 @@ def release(tmp_path):
         'SETUP.md': b'fixture setup documentation\n',
         'examples/config.example.toml': b'version = 1\n',
         'lmdash/__init__.py': b'',
-        'lmdash/__main__.py': b'''import os, sys, time
+        'lmdash/__main__.py': b'''import json, os, sys, time
 if os.environ.get('INSTALL_TEST_WAIT') == '1' and sys.argv[1:] == ['serve']:
     print('fixture ready', flush=True)
     time.sleep(15)
 else:
+    if sys.argv[1:] == ['url'] and (path := os.environ.get('INSTALL_TEST_SCOPE_LOG')):
+        with open(path, 'w') as log:
+            json.dump({k: os.environ.get(k) for k in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME')}, log)
     print(sys.argv[1:])
 ''',
         'packaging/lmdash.svg': b'<svg/>',
@@ -282,12 +285,17 @@ else:
 ''')
         fake.chmod(0o700)
 
-        def managed_run(*args):
+        def managed_run(*args, from_menu=False):
             # Exercise the public CLI, replacing only the executable used for IPC.
             code = ('from runpy import run_path; import sys; '
                     'main=run_path(sys.argv[1])["main"]; main.__globals__["SYSTEMCTL"]=sys.argv[2]; main(sys.argv[3:])')
-            return subprocess.run([PYTHON, '-B', '-c', code, str(bundle / 'install.py'), str(fake), *args],
-                                  env=env, cwd=bundle.parent, text=True, capture_output=True, timeout=15)
+            script, call_env = bundle / 'install.py', env
+            if from_menu:
+                script = app / 'install.py'
+                call_env = {key: value for key, value in env.items() if key not in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME')}
+                call_env['INSTALL_TEST_SCOPE_LOG'] = str(runtime / 'menu-scope.json')
+            return subprocess.run([PYTHON, '-B', '-c', code, str(script), str(fake), *args],
+                                  env=call_env, cwd=bundle.parent, text=True, capture_output=True, timeout=15)
 
         sock.bind(str(marker))
         assert run('install', '--uv', str(uv)).returncode == 0
@@ -335,6 +343,46 @@ def test_desktop_refuses_to_shadow_foreign_unit(manager):
     assert run('desktop').returncode != 0
     assert not unit.exists() and not entry.exists()
     assert (runtime / 'calls').read_text().splitlines() == ['show']
+
+
+def test_app_only_uninstall_preserves_other_installations_without_manager_contact(manager):
+    run, runtime, unit, entry, app, cli = manager
+    unit.parent.mkdir(parents=True)
+    entry.parent.mkdir()
+    foreign = {unit: b'[Service]\nExecStart=/opt/contributor/venv/bin/python -m lmdash serve\n',
+               entry: b'[Desktop Entry]\nExec="' + os.fsencode(cli) + b'-other" open\n'}
+    for path, content in foreign.items():
+        path.write_bytes(content)
+    (runtime / 'mode').write_text('foreign')
+    result = run('uninstall')
+    assert result.returncode == 0, result.stderr
+    assert not (runtime / 'calls').exists()
+    assert not app.exists() and not cli.exists()
+    assert all(path.read_bytes() == content for path, content in foreign.items())
+
+
+def test_missing_desktop_receipt_refuses_to_delete_app_referenced_by_unit(manager):
+    run, runtime, unit, entry, app, cli = manager
+    assert run('desktop').returncode == 0
+    (app / '.lmdash-desktop.json').unlink()
+    previous = (runtime / 'calls').read_bytes()
+    result = run('uninstall')
+    assert result.returncode != 0
+    assert all(path.exists() for path in (unit, entry, app, cli))
+    assert (runtime / 'calls').read_bytes() == previous
+
+
+def test_failed_desktop_open_uses_the_recorded_scope_from_a_gui_environment(manager):
+    run, runtime, unit, _, app, cli = manager
+    assert run('desktop').returncode == 0
+    result = run('_run', 'open', '--no-browser', from_menu=True)
+    assert result.returncode != 0 and 'not a supported loopback address' in result.stderr, result.stderr
+    # The fixture deliberately reports no URL; inspect the subprocess environment
+    # so no actual Start is needed to establish which profile the menu targets.
+    assert json.loads((runtime / 'menu-scope.json').read_text()) == {
+        'HOME': str(cli.parents[2]), 'XDG_CONFIG_HOME': str(unit.parents[2]),
+        'XDG_DATA_HOME': str(app.parent), 'XDG_STATE_HOME': str(cli.parents[2] / 'custom state'),
+    }
 
 
 def test_cli_open_requires_a_verified_release_desktop_registration(release):
