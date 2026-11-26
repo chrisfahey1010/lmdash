@@ -77,6 +77,7 @@ def test_end_to_end_api_contract():
         assert {key: value for key, value in status.items() if key != "ram"} == {
             "run": {"state": "idle"},
             "services": [],
+            "services_status": "ready",
             "gpu": None,
         }
         assert c.get("/api/logs").json()["lines"] == ["line"]

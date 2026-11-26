@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
-from .settings import PublicService
+from .settings import PublicService, ReservationBusy
 from .strata import STRATA
 from .telemetry import ram_info
 
@@ -323,10 +323,19 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.get("/api/status")
     def status():
-        rows = backend.services()
+        try:
+            rows = backend.services()
+        except ReservationBusy:
+            rows, services_status = None, 'busy'
+        except OSError:
+            rows, services_status = None, 'unavailable'
+        else:
+            services_status = 'unavailable' if rows is None else 'ready'
+        rows = rows or []
         result = {
             "run": backend.runs.status(),
             "services": rows,
+            "services_status": services_status,
             "gpu": backend.gpu(),
             "ram": ram_info(),
         }

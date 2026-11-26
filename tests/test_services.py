@@ -83,6 +83,41 @@ def test_comfyui_test_and_connect_persist_only_after_verified_probe(integration_
             assert requests == ['/system_stats', '/system_stats']
 
 
+def test_integration_status_distinguishes_reservation_contention_from_empty(integration_profile):
+    from lmdash.settings import locked_reservations
+
+    with model_api({'system': {}, 'devices': []}) as (port, requests):
+        settings, client = integration_client()
+        settings.config_path.write_text('version = 1\n')
+        with client:
+            # Change the configured rows while a real reservation is held.
+            with locked_reservations(settings.state):
+                settings.config_path.write_text(f'version = 1\ncomfyui_port = {port}\n')
+                busy = client.get('/api/status')
+                assert busy.status_code == 200, busy.text
+                assert busy.json()['services_status'] == 'busy'
+                assert busy.json()['services'] == []
+                assert not requests
+            ready = client.get('/api/status').json()
+            assert ready['services_status'] == 'ready'
+            assert [(row['id'], row['port'], row['actions']) for row in ready['services']] == [('comfyui', port, [])]
+            settings.config_path.write_text('version = 1\n')
+            empty = client.get('/api/status').json()
+            assert empty['services_status'] == 'ready'
+            assert empty['services'] == []
+            assert not requests
+
+
+def test_invalid_config_does_not_report_integration_status_as_empty(integration_profile):
+    settings, client = integration_client()
+    settings.config_path.write_text('version = [invalid]\n')
+    with client:
+        response = client.get('/api/status')
+    assert response.status_code == 200, response.text
+    assert response.json()['services_status'] == 'unavailable'
+    assert response.json()['services'] == []
+
+
 def test_comfyui_opted_in_unit_checks_ownership_and_never_retries_pending_start(integration_profile, monkeypatch):
     from lmdash import _listener_metadata
     from lmdash.services import integration_control_lock
@@ -588,6 +623,13 @@ def test_run_publication_excludes_connect_and_cli_apply(integration_profile, mon
         nonlocal running
         if args == ['systemd-run', '--help']:
             return CompletedProcess(args, 0, '--expand-environment=', '')
+        if args[:3] == ['systemctl', '--user', 'show']:
+            # Port claims inspect the unit from the persisted record, not the
+            # in-process runner. Metadata reads must not stop the fake unit.
+            record = runner._read()
+            assert args[-1] == runner._unit(record)
+            props = dict(Id=args[-1], Transient='yes', Description='LMDash ' + record['owner'], **describe(record))
+            return CompletedProcess(args, 0, '\n'.join(f'{key}={value}' for key, value in props.items()), '')
         command_calls.append(args[0])
         running = args[0] == 'systemd-run'
         return CompletedProcess(args, 0, '', '')

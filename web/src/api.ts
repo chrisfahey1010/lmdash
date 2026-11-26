@@ -31,7 +31,7 @@ export type SetupStatus = {
   engine_register_command?:string;
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
-export type Status = {run:Run;services:Service[];supervisor?:Supervisor;observation?:Observation|null;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · '+(supervisor.reason==='literal_argv_unsupported'?'systemd-run lacks literal argument support.':'no working systemd user manager.');

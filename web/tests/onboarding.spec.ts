@@ -16,12 +16,13 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
   const integrations=new Map<string,Service>();
   let integrationCheck:((id:string,port:number,action:string)=>IntegrationRow)|undefined;
+  let servicesBusy=false;
   await page.route('**/*', async route=>{
     const request=route.request(),url=new URL(request.url());
     requests.push(`${request.method()} ${url.pathname}`);
     if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
     if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setup});
-    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
+    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
     if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
     if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
     if(url.pathname==='/api/library/scan'&&request.method()==='POST'&&root&&!legacy){
@@ -77,7 +78,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'usable_engine',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,integrations,setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
@@ -600,6 +601,82 @@ test('an observed row opens its own saved port for explicit recheck without prob
   expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/kokoro/test',body:{port:18384},marker:'1'}]);
 });
 
+test('reopening an observed row resets edited service, port and test result',async({page})=>{
+  const f=await setupFixture(page);
+  const kokoro:IntegrationRow={id:'kokoro',name:'Kokoro',kind:'TTS',port:18384,state:'running',label:'Running',detail:'Metadata matched.',mode:'observed',actions:[]};
+  f.integrations.set(kokoro.id,kokoro);
+  f.setIntegrationCheck((id,port)=>({...kokoro,id,port}));
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  const recheck=page.getByRole('button',{name:'Recheck connection for Kokoro'});
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  const service=optional.getByRole('combobox',{name:'Integration'});
+  const input=optional.getByRole('textbox',{name:'Local service port'});
+  const testConnection=optional.getByRole('button',{name:'Test connection'});
+  const connect=optional.getByRole('button',{name:'Connect (observe-only)'});
+  await recheck.press('Enter');
+  await service.selectOption('parakeet');
+  await input.fill('18385');
+  await testConnection.press('Enter');
+  await expect(connect).toBeEnabled();
+  await recheck.press('Enter');
+  await expect(optional.getByRole('heading')).toBeFocused();
+  await expect(service).toHaveValue('kokoro');
+  await expect(input).toHaveValue('18384');
+  await expect(optional.getByRole('status',{includeHidden:true})).toBeEmpty();
+  await expect(connect).toBeDisabled();
+  expect(f.setupPosts).toHaveLength(1);
+  await testConnection.press('Enter');
+  await expect(optional.getByRole('status')).toContainText('This port is already saved');
+  expect(f.setupPosts).toEqual([
+    {path:'/api/setup/integrations/parakeet/test',body:{port:18385},marker:'1'},
+    {path:'/api/setup/integrations/kokoro/test',body:{port:18384},marker:'1'},
+  ]);
+});
+
+test('reopening the same row supersedes a pending saved-port response',async({page})=>{
+  const f=await setupFixture(page);
+  const kokoro:IntegrationRow={id:'kokoro',name:'Kokoro',kind:'TTS',port:18384,state:'running',label:'Running',detail:'Current check.',mode:'observed',actions:[]};
+  f.integrations.set(kokoro.id,kokoro);
+  f.setIntegrationCheck((id,port)=>({...kokoro,id,port}));
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  let release!:()=>void;
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  let received!:()=>void;
+  const pending=new Promise<void>(resolve=>{received=resolve;});
+  const path='/api/setup/integrations/kokoro/test';
+  await page.route(`**${path}`,async route=>{
+    received();
+    await hold;
+    await route.fulfill({json:{...kokoro,detail:'Superseded check.'}});
+  },{times:1});
+  try{
+    await page.goto('/');
+    const recheck=page.getByRole('button',{name:'Recheck connection for Kokoro'});
+    const optional=page.getByRole('region',{name:'Optional integrations'});
+    const result=optional.getByRole('status',{includeHidden:true});
+    const check=optional.getByRole('button',{name:'Test connection'});
+    const statusPolls=()=>f.requests.filter(request=>request==='GET /api/status').length;
+    await recheck.press('Enter');
+    await check.press('Enter');
+    await pending;
+    await expect(result).toContainText('Checking read-only');
+    await recheck.press('Enter');
+    await expect(check).toBeEnabled();
+    await expect(result).toBeEmpty();
+    const superseded=page.waitForResponse(response=>response.url().endsWith(path));
+    const before=statusPolls();
+    release();
+    await (await superseded).finished();
+    await check.press('Enter');
+    await expect(result).toContainText('Current check.');
+    expect(statusPolls()).toBe(before+1);
+    expect(f.setupPosts).toEqual([{path,body:{port:18384},marker:'1'}]);
+  }finally{release();}
+});
+
 test('a legacy integration keeps its controls but cannot be replaced by an observe-only connection',async({page})=>{
   const f=await setupFixture(page,{legacy:true});
   const legacy:Service={id:'comfyui',name:'ComfyUI',kind:'Image',port:8188,state:'running',label:'Running',detail:'Healthy.',actions:['stop']};
@@ -617,6 +694,87 @@ test('a legacy integration keeps its controls but cannot be replaced by an obser
   await expect(connect).toBeDisabled();
   await connect.press('Enter');
   expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/comfyui/test',body:{port:18383},marker:'1'}]);
+});
+
+test('a busy integration poll keeps the last rows and legacy guard but disables actions',async({page})=>{
+  const f=await setupFixture(page);
+  const legacy:Service={id:'comfyui',name:'ComfyUI',kind:'Image',port:8188,state:'running',label:'Running',detail:'Healthy.',actions:['stop'],url:'http://127.0.0.1:8188/'};
+  const kokoro:IntegrationRow={id:'kokoro',name:'Kokoro',kind:'TTS',port:18384,state:'running',label:'Running',detail:'Metadata matched.',mode:'observed',actions:[]};
+  f.integrations.set(legacy.id,legacy);
+  f.integrations.set(kokoro.id,kokoro);
+  f.setIntegrationCheck((id,port)=>({...legacy,id,port,mode:'observed',actions:[]}));
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  const stop=monitor.getByRole('button',{name:'Stop ComfyUI'});
+  const recheck=monitor.getByRole('button',{name:'Recheck connection for Kokoro'});
+  const link=monitor.getByRole('link',{name:'Open ComfyUI'});
+  const busy=monitor.getByText('Integration status is busy.',{exact:false});
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  const check=optional.getByRole('button',{name:'Test connection'});
+  const connect=optional.getByRole('button',{name:'Connect (observe-only)'});
+  const service=optional.getByRole('combobox',{name:'Integration'});
+  const port=optional.getByRole('textbox',{name:'Local service port'});
+  await expect(stop).toBeEnabled();
+  await expect(recheck).toBeEnabled();
+  await expect(link).toBeVisible();
+  await monitor.getByRole('button',{name:'Set up integrations'}).click();
+  const legacyGuard=optional.getByText(/existing legacy integration cannot be replaced/);
+  await expect(legacyGuard).toBeVisible();
+  await expect(connect).toBeDisabled();
+  await service.selectOption('parakeet');
+  await port.fill('18383');
+  await check.press('Enter');
+  await expect(connect).toBeEnabled();
+
+  // Responses change only at controlled clock ticks. No test or save is needed to recover.
+  f.setServicesBusy(true);
+  await page.clock.runFor(2500);
+  await expect(busy).toBeVisible();
+  await expect(monitor.getByText('No integrations connected.')).toHaveCount(0);
+  await expect(monitor.getByText('127.0.0.1:18384')).toBeVisible();
+  await expect(stop).toBeDisabled();
+  await expect(recheck).toBeDisabled();
+  await expect(link).toHaveCount(0);
+  await expect(check).toBeDisabled();
+  await expect(connect).toBeDisabled();
+  await connect.press('Enter');
+  await check.press('Enter');
+  await service.selectOption('comfyui');
+  await expect(legacyGuard).toBeVisible();
+  await expect(port).toHaveValue('8188');
+
+  f.integrations.set(kokoro.id,{...kokoro,port:18386});
+  f.setServicesBusy(false);
+  await page.clock.runFor(2500);
+  await expect(monitor.getByText('127.0.0.1:18386')).toBeVisible();
+  await expect(busy).toHaveCount(0);
+  await expect(stop).toBeEnabled();
+  await expect(recheck).toBeEnabled();
+  await expect(link).toBeVisible();
+  await expect(check).toBeEnabled();
+  await expect(connect).toBeDisabled();
+  await recheck.press('Enter');
+  await expect(port).toHaveValue('18386');
+  expect(f.setupPosts).toEqual([{path:'/api/setup/integrations/parakeet/test',body:{port:18383},marker:'1'}]);
+  expect(f.dashboard.posts).toEqual([]);
+});
+
+test('an initial busy poll is not treated as a confirmed empty integration list',async({page})=>{
+  const f=await setupFixture(page);
+  f.setServicesBusy(true);
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  const empty=monitor.getByText('No integrations connected.');
+  await expect(monitor.getByText('Integration status is busy.',{exact:false})).toBeVisible();
+  await expect(empty).toHaveCount(0);
+  f.setServicesBusy(false);
+  await page.clock.runFor(2500);
+  await expect(empty).toBeVisible();
+  expect(f.setupPosts).toEqual([]);
 });
 
 test('a tested managed integration is not offered as a new observe-only connection',async({page})=>{

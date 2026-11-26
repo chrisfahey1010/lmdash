@@ -170,15 +170,12 @@ class SetupDashboard:
             row['action_token'] = self._action_token(snapshot, row['id'], row['actions'][0], row.get('port'), evidence)
         return row
 
-    def service_rows(self) -> list[dict]:
-        try:
-            with locked_reservations(self.paths.state):
-                return self._service_rows()
-        except (OSError, ReservationBusy):
-            # Do not authorize controls or probe from an in-flight snapshot.
-            return []
+    def service_rows(self) -> list[dict] | None:
+        # Let status distinguish reservations in flight from a confirmed empty list.
+        with locked_reservations(self.paths.state):
+            return self._service_rows()
 
-    def _service_rows(self) -> list[dict]:
+    def _service_rows(self) -> list[dict] | None:
         try:
             snapshot = _snapshot(self.paths)
             settings = Settings.parse(self.paths, _raw(snapshot))
@@ -186,7 +183,7 @@ class SetupDashboard:
         except (OSError, ValueError, RuntimeError) as exc:
             if (boot := self._legacy_fallback(exc)) is not None and boot.legacy:
                 return services(exclude=self._legacy_excluded(boot))
-            return []
+            return None
         selected: dict[PublicService, int] = {service: port for service in PUBLIC_SERVICES
                                              if (port := settings.integration_port(service)) is not None
                                              and not (self._legacy(settings) and settings.uses_legacy_integration(service))}
