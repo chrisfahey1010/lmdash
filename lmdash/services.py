@@ -24,14 +24,21 @@ from .runs import _bindable, _command, _json_get, _listeners, _owns_listeners, _
 from .settings import (PrivateSocket, PublicService, legacy_integration_port, profile_directory,
                        require_outside_checkout, xdg)
 
+# The release allowlist deliberately omits the workstation compatibility module.
+try:
+    from ._legacy_higgs import SERVICE_ID as LEGACY_SOCKET_ID
+    from ._legacy_higgs import control as _legacy_socket_control, status as _legacy_socket_status
+except ModuleNotFoundError as exc:
+    if exc.name != f'{__package__}._legacy_higgs':
+        raise
+    LEGACY_SOCKET_ID = _legacy_socket_control = _legacy_socket_status = None
+
 _NAMES = {
-    "higgs": ("Higgs TTS 3", "TTS"),
     "parakeet": ("Parakeet", "STT"),
     "kokoro": ("Kokoro", "TTS"),
     "comfyui": ("ComfyUI", "Image"),
 }
-_SOCKET = "higgs-tts3.socket"
-_WORKER = "higgs-tts3.service"
+LEGACY_SERVICE_IDS = ((LEGACY_SOCKET_ID,) if LEGACY_SOCKET_ID is not None else ()) + tuple(_NAMES)
 PRIVATE_SOCKET_ID = 'private_socket'
 _COMFY_UNIT = "comfyui.service"
 _COMFY_PORT = legacy_integration_port('comfyui')
@@ -318,56 +325,6 @@ def control_private_socket(mapping: PrivateSocket, action: str, authorize) -> di
     return row
 
 
-def _higgs():
-    # Never connect to this socket: even a health request activates the worker.
-    try:
-        sock, worker = _show(_SOCKET), _show(_WORKER)
-    except RuntimeError as exc:
-        return _row("higgs", "unknown", "Unknown", str(exc))
-    if sock["LoadState"] != "loaded" or worker["LoadState"] != "loaded":
-        return _row(
-            "higgs",
-            "unknown",
-            "Unavailable",
-            "Higgs socket or worker unit is not installed or not loadable.",
-        )
-    s, w = sock["ActiveState"], worker["ActiveState"]
-    if "failed" in (s, w):
-        return _row(
-            "higgs",
-            "failed",
-            "Failed",
-            f"Socket: {s}; worker: {w}.",
-            ["stop"] if "active" in (s, w) else ["start"],
-        )
-    if s == "inactive" and w == "inactive":
-        return _row(
-            "higgs", "stopped", "Stopped", "Socket and worker are inactive.", ["start"]
-        )
-    if s == "active" and sock["SubState"] == "listening" and w == "inactive":
-        return _row(
-            "higgs",
-            "ready",
-            "Ready on demand",
-            "Private socket listening; worker idle.",
-            ["stop"],
-        )
-    if w == "active":
-        return _row(
-            "higgs",
-            "running",
-            "Worker active",
-            f"Worker active; socket {s}. No synthesis probe.",
-            ["stop"],
-        )
-    return _row(
-        "higgs",
-        "unknown",
-        "Transitioning",
-        f"Socket: {s}/{sock['SubState']}; worker: {w}.",
-    )
-
-
 @dataclass(frozen=True)
 class Spec:
     id: str
@@ -601,8 +558,8 @@ def _comfyui():
 
 
 def _inspect(service_id):
-    if service_id == "higgs":
-        return _higgs()
+    if _legacy_socket_status is not None and service_id == LEGACY_SOCKET_ID:
+        return _legacy_socket_status(_show)
     if service_id == "comfyui":
         return _comfyui()
     try:
@@ -612,19 +569,19 @@ def _inspect(service_id):
 
 
 def services(*, exclude=()) -> list[dict]:
-    return [_inspect(i) for i in _NAMES if i not in exclude]
+    return [_inspect(i) for i in LEGACY_SERVICE_IDS if i not in exclude]
 
 
 def control(service_id: str, action: str, *, state_dir: Path | None = None, port_reserved=None) -> dict:
-    if service_id not in _NAMES or action not in ("start", "stop"):
+    if service_id not in LEGACY_SERVICE_IDS or action not in ("start", "stop"):
         raise ValueError("Unknown service or action")
 
     def require_unreserved(port):
         if action == 'start' and port_reserved is not None and port_reserved(port):
             raise RuntimeError('This port is reserved for another local service.')
 
-    if service_id == "higgs":
-        return _higgs_control(action)
+    if _legacy_socket_control is not None and service_id == LEGACY_SOCKET_ID:
+        return _legacy_socket_control(action, show=_show, command=_command)
     if service_id == "comfyui":
         require_unreserved(_COMFY_PORT)
         row = _comfyui()
@@ -740,19 +697,3 @@ def _safe_stop(spec):
             os.close(fd)
     except OSError as exc:
         raise RuntimeError(f"Could not safely stop worker: {exc}") from exc
-
-
-def _higgs_control(action):
-    row = _higgs()
-    if action not in row["actions"]:
-        raise RuntimeError(f"{row['name']}: {row['detail']}")
-    units = [_SOCKET, _WORKER] if action == "stop" else [_SOCKET]
-    p = _command(["systemctl", "--user", action, *units], timeout=15)
-    if p.returncode:
-        raise RuntimeError(p.stderr.strip() or "Higgs control failed")
-    row = _higgs()
-    if row["state"] not in (
-        ("ready", "running") if action == "start" else ("stopped",)
-    ):
-        raise RuntimeError(f"{action} could not be verified: {row['detail']}")
-    return row

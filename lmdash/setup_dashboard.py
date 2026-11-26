@@ -19,9 +19,9 @@ from .adapters import LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
 from .engine import file_signature, files_current, pinned_cpu_starter_argv
 from .library import Library
-from .services import (PRIVATE_SOCKET_ID, check_integration, control as legacy_control, control_managed_comfyui,
-                       control_private_socket, integration_control_lock, integration_issue, managed_comfyui,
-                       private_socket_row, services)
+from .services import (LEGACY_SERVICE_IDS, LEGACY_SOCKET_ID, PRIVATE_SOCKET_ID, check_integration,
+                       control as legacy_control, control_managed_comfyui, control_private_socket,
+                       integration_control_lock, integration_issue, managed_comfyui, private_socket_row, services)
 from .settings import (PUBLIC_SERVICES, FileSnapshot, ProfilePaths, PublicService, ReservationBusy, Settings,
                        UnsafeProfile, locked_config, locked_reservations, merge_config, publish_private,
                        read_config_file, validate_port)
@@ -159,7 +159,9 @@ class SetupDashboard:
     @staticmethod
     def _legacy_excluded(settings: Settings) -> set[str]:
         excluded = {service for service in PUBLIC_SERVICES if not settings.uses_legacy_integration(service)}
-        return {*excluded, 'higgs'} if settings.private_socket is not None else set(excluded)
+        if settings.private_socket is not None and LEGACY_SOCKET_ID is not None:
+            excluded.add(LEGACY_SOCKET_ID)
+        return excluded
 
     def _action_token(self, snapshot: FileSnapshot, service: str, action: str, port: int | None, evidence) -> str:
         context = json.dumps((snapshot.identity, service, action, port, evidence), sort_keys=True).encode()
@@ -207,7 +209,7 @@ class SetupDashboard:
         return rows
 
     def service_control(self, service: str, action: str, expected_action_token: str | None = None) -> dict:
-        if action not in ('start', 'stop') or service not in ('higgs', PRIVATE_SOCKET_ID, *PUBLIC_SERVICES):
+        if action not in ('start', 'stop') or service not in (PRIVATE_SOCKET_ID, *LEGACY_SERVICE_IDS):
             raise ValueError('Unknown service or action')
         with locked_reservations(self.paths.state):
             return self._service_control(service, action, expected_action_token)

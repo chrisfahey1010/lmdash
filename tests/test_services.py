@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from select import select
+import shutil
 import socket
 import subprocess
 import sys
@@ -725,6 +726,76 @@ def test_integration_settings_refuse_invalid_typed_values(integration_profile, c
         Settings.load()
 
 
+@pytest.mark.parametrize('operation', ['status', 'start', 'stop'])
+def test_legacy_profile_without_source_socket_adapter(tmp_path, operation):
+    # Import a fresh package with the same omission as the release bundle.
+    # A second process keeps the shared test runner's source imports intact.
+    stage = tmp_path / 'app'
+    source = Path(__file__).resolve().parents[1] / 'lmdash'
+    shutil.copytree(source, stage / 'lmdash', ignore=shutil.ignore_patterns('_legacy_higgs.py', '__pycache__'))
+    env = private_profile(tmp_path)
+    config = Path(env['XDG_CONFIG_HOME']) / 'lmdash/config.toml'
+    config.parent.mkdir(parents=True, mode=0o700)
+    with listener() as (_, dashboard), listener() as (_, inference):
+        config.write_text(f'port = {dashboard}\ninference_port = {inference}\n')
+    config.chmod(0o600)
+
+    probe = subprocess.run([sys.executable, '-IB', '-c', '''
+import importlib.util
+from pathlib import Path
+from subprocess import CompletedProcess
+import sys
+
+sys.path.insert(0, str(Path.cwd()))
+from fastapi.testclient import TestClient
+from lmdash import __main__ as entrypoint, services
+from lmdash.api import create_app
+from lmdash.settings import Settings
+from lmdash.supervisor import Supervisor
+
+assert Path(services.__file__).parent == Path.cwd() / 'lmdash'
+assert importlib.util.find_spec('lmdash._legacy_higgs') is None
+operation = sys.argv[1]
+settings = Settings.load()
+assert settings.legacy
+Supervisor.detect = lambda: Supervisor(None)
+entrypoint.LEGACY_OBSERVED_PORTS = ()
+probes, dispatches = [], []
+
+def show(unit):
+    probes.append(unit)
+    if unit == 'comfyui.service':
+        return {'LoadState': 'not-found'}
+    listening = unit == 'higgs-tts3.socket' and operation != 'start'
+    return {'LoadState': 'loaded', 'ActiveState': 'active' if listening else 'inactive',
+            'SubState': 'listening' if listening else 'dead'}
+
+def command(argv, timeout):
+    dispatches.append(argv)
+    return CompletedProcess(argv, 1, '', 'Fixture refused dispatch')
+
+services._show, services._command = show, command
+backend = entrypoint.assemble(settings)
+backend.gpu = lambda: []
+backend.runs.status = lambda: {'state': 'idle'}
+with TestClient(create_app(backend=backend, port=settings.port, setup=backend.setup),
+                base_url=f'http://127.0.0.1:{settings.port}', headers={'X-LMDash-Request': '1'}) as client:
+    if operation == 'status':
+        response = client.get('/api/status')
+        assert response.status_code == 200, response.text
+        ids = [row['id'] for row in response.json()['services']]
+        assert ids == ['parakeet', 'kokoro', 'comfyui'], ids
+        assert probes == ['comfyui.service'], probes
+    else:
+        response = client.post(f'/api/services/higgs/{operation}', json={})
+        assert not dispatches, dispatches
+        assert not probes, probes
+        assert response.status_code == 422, response.text
+        assert response.json() == {'detail': 'Unknown service or action'}, response.text
+''', operation], cwd=stage, env=env, capture_output=True, text=True, timeout=15)
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+
+
 def test_higgs_on_demand_without_activating_worker(monkeypatch):
     from lmdash import services as speech
 
@@ -761,13 +832,17 @@ def test_higgs_on_demand_without_activating_worker(monkeypatch):
         return CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(speech, "_command", systemctl)
-    assert speech._higgs()["label"] == "Ready on demand"
+    def row():
+        only_higgs, = speech.services(exclude=("parakeet", "kokoro", "comfyui"))
+        return only_higgs
+
+    assert row()["label"] == "Ready on demand"
     assert not changes
     assert speech.control("higgs", "stop")["state"] == "stopped"
     assert speech.control("higgs", "start")["label"] == "Ready on demand"
     assert changes == ["stop", "start"]
     active["higgs-tts3.service"] = ("active", "running")
-    assert speech._higgs()["label"] == "Worker active"
+    assert row()["label"] == "Worker active"
 
 
 def test_comfyui_controls_only_its_user_unit_and_links_when_serving(monkeypatch):
@@ -779,6 +854,8 @@ def test_comfyui_controls_only_its_user_unit_and_links_when_serving(monkeypatch)
     commands = []
 
     def show(name):
+        if name in ("higgs-tts3.socket", "higgs-tts3.service"):
+            return {"LoadState": "not-found"}
         assert name == unit
         return props
 
@@ -802,7 +879,6 @@ def test_comfyui_controls_only_its_user_unit_and_links_when_serving(monkeypatch)
     monkeypatch.setattr(integrations, "_bindable", lambda port: not listeners)
     monkeypatch.setattr(integrations, "_owns_listeners", lambda pid, sockets: pid == 123 and sockets == {"ours"})
     monkeypatch.setattr(integrations, "_json_get", health)
-    monkeypatch.setattr(integrations, "_higgs", lambda: {"id": "higgs"})
     monkeypatch.setattr(integrations, "_speech", lambda spec: {"id": spec.id})
 
     def row():
