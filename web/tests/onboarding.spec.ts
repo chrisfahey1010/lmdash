@@ -777,6 +777,29 @@ test('an initial busy poll is not treated as a confirmed empty integration list'
   expect(f.setupPosts).toEqual([]);
 });
 
+test('closing a row Recheck returns keyboard focus to setup if the row became busy',async({page})=>{
+  const f=await setupFixture(page);
+  const kokoro:IntegrationRow={id:'kokoro',name:'Kokoro',kind:'TTS',port:18384,state:'running',label:'Running',detail:'Last check.',mode:'observed',actions:[]};
+  f.integrations.set(kokoro.id,kokoro);
+  await page.setViewportSize({width:390,height:780});
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await page.getByRole('button',{name:'Monitor',exact:true}).press('Enter');
+  const monitor=page.getByRole('region',{name:'Integrations',exact:true});
+  const recheck=monitor.getByRole('button',{name:'Recheck connection for Kokoro'});
+  await recheck.press('Enter');
+  const optional=page.getByRole('region',{name:'Optional integrations'});
+  await expect(optional.getByRole('heading')).toBeFocused();
+  f.setServicesBusy(true);
+  await page.clock.runFor(2500);
+  await expect(recheck).toBeDisabled();
+  await optional.getByRole('button',{name:'Done'}).press('Enter');
+  await expect(optional).toHaveCount(0);
+  await expect(monitor.getByRole('button',{name:'Set up integrations'})).toBeFocused();
+  expect(f.setupPosts).toEqual([]);
+});
+
 test('a tested managed integration is not offered as a new observe-only connection',async({page})=>{
   const f=await setupFixture(page);
   const managed:IntegrationRow={id:'comfyui',name:'ComfyUI',kind:'Image',mode:'managed',port:18383,state:'running',label:'Running',detail:'Healthy.',actions:['stop'],action_token:'target-verified-1'};

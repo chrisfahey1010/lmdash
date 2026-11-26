@@ -1,5 +1,5 @@
 import {test,expect} from '@playwright/test';
-import {fixture,small,large,opts,active} from './fixture';
+import {fixture,small,large,opts,active,idle} from './fixture';
 
 test('opens the 9B preset without changing the active model; remembers selection',async({page})=>{
   const f=await fixture(page);f.run={...active};await page.goto('/');
@@ -92,6 +92,34 @@ test('shows only advertised speech actions, rechecks them, and bounds the journa
 
 const managedComfy={id:'comfyui',name:'ComfyUI',kind:'Image',state:'running',label:'Running',detail:'Healthy.',
   actions:['stop'],port:18383,mode:'managed',action_token:'target-verified-1'};
+
+test('legacy Stop does not dispatch from a preflight superseded by a busy poll',async({page})=>{
+  const f=await fixture(page);
+  const legacy={...managedComfy,mode:undefined,action_token:undefined};
+  f.services=[legacy];
+  let preflightStarted!:()=>void,release!:()=>void;
+  const preflight=new Promise<void>(resolve=>{preflightStarted=resolve;}),held=new Promise<void>(resolve=>{release=resolve;});
+  let reads=0;
+  await page.route('**/api/status',async route=>{
+    const read=++reads;
+    if(read===2){preflightStarted();await held;}
+    await route.fulfill({json:{run:idle,services:read<3?[legacy]:[],services_status:read<3?'ready':'busy',gpu:null}});
+  });
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await page.getByRole('button',{name:'Stop ComfyUI'}).press('Enter');
+  const dialog=page.getByRole('dialog');
+  try{
+    await dialog.getByRole('button',{name:'Confirm stop'}).press('Enter');
+    await preflight;
+    await page.clock.runFor(2500);
+    await expect(dialog.getByText(/Integration status is busy/)).toBeVisible();
+  }finally{release();}
+  await expect(dialog).toHaveCount(0);
+  expect(f.posts.filter(({url})=>url.startsWith('/services/'))).toEqual([]);
+  await expect(page.getByRole('alert')).toContainText('Review the current status');
+});
 
 test('managed confirmation sends the original action token for a matching target',async({page})=>{
   const f=await fixture(page);

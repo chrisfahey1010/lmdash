@@ -54,8 +54,9 @@ export default function Dashboard(){
   const [action,setAction]=useState<Action|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState(''),[notice,setNotice]=useState('');const guard=useRef(false);
   useLayoutEffect(()=>{
     if(!setupFocus||showSetup&&['add','scan','preview'].includes(setupFocus))return;
+    const origin=integrationOrigin.current;
     const destination=setupFocus==='help'?help.current:setupFocus==='guide'?document.getElementById('setup-title'):
-      setupFocus==='integrations'?(integrationOrigin.current?.isConnected?integrationOrigin.current:document.getElementById('monitor-integration-setup')):
+      setupFocus==='integrations'?(origin?.isConnected&&!origin.matches(':disabled')?origin:document.getElementById('monitor-integration-setup')):
       setupFocus==='add'?libraryAdd.current:setupFocus==='scan'?libraryScan.current:workspace.current?.querySelector<HTMLElement>('.editor[tabindex="-1"]');
     (destination??workspace.current)?.focus();setSetupFocus(null);
   },[showSetup,setupFocus]);
@@ -197,7 +198,7 @@ export default function Dashboard(){
         const target=a.target.request.engine!=='llama.cpp'?await prepareLaunch(a.target.request):a.target;
         await launch(target,a.run);return;
       }
-      const s=await status.refresh();
+      const s=await (a.kind==='service'?status.refreshCurrent():status.refresh());
       let notice:string;
       if(a.kind==='restore'){
         const saved=recoverable(s.run);
