@@ -4,7 +4,34 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 ## Open it
 
-Install from source below, open **LMDash** from the application menu, and choose **Get started**. You don't need an AI agent, a model, or an inference engine to open the dashboard. The guide offers **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to it from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
+Install LMDash, open the dashboard, and choose **Get started**. You don't need an AI agent, a model, or an inference engine. Choose **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to the guide from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
+
+### Install a Linux release candidate
+
+The candidate targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
+
+From a trusted source, get the candidate `.tar.gz` and its matching `.sha256` file. In their download directory, use the actual candidate filenames in place of this example. Continue only if the checksum passes:
+
+```sh
+(
+  set -e
+  sha256sum --check --strict lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz.sha256
+  tar -xzf lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz
+  cd lmdash-v0.1.0-rc.1-linux-x86_64
+  python3.12 install.py install
+)
+```
+
+The app is at `$XDG_DATA_HOME/lmdash-app` (default `~/.local/share/lmdash-app`) and the launcher is at `~/.local/bin/lmdash`. These are separate from your profile. Start in the foreground and open the printed loopback URL (by default `http://127.0.0.1:7878`):
+
+```sh
+~/.local/bin/lmdash url
+~/.local/bin/lmdash serve
+```
+
+Use **Ctrl+C** to close the foreground dashboard. To check it, run `~/.local/bin/lmdash doctor --json`. For the optional application-menu shortcut, run `python3.12 install.py desktop` from the extracted bundle, then open **LMDash** from the menu. That step needs a working systemd user manager; the foreground dashboard does not. Managed model and integration controls also require a compatible user manager.
+
+Re-running `python3.12 install.py install` checks the same candidate without replacing your profile. To remove the app, quit the foreground dashboard or stop your registered LMDash dashboard first, then run `python3.12 install.py uninstall` from the extracted bundle using the same XDG directories. It leaves your settings, catalog, presets, integrations, and models in place. This candidate does not adopt a source checkout or overwrite a different release. Keep the extracted bundle or the verified archive for removal. Do not run the installer over an existing setup to migrate it; rehearse with a separate profile first.
 
 ### Install from source
 
@@ -91,9 +118,21 @@ LMDASH_BROWSER_SMOKE=1 .venv/bin/pytest -qs tests/test_onboarding.py::test_blank
 
 `lmdash/api.py` exposes the local API. `adapters.py` defines the model-source and launch-spec boundary: `library.py` and `engine.py` handle llama.cpp, `strata.py` validates prepared Strata profiles, and `maya.py` adapts installed Inkling profiles. `runs.py` applies per-engine runtime policy and supervises owned runs. `services.py` adapts installed speech services and ComfyUI. `web/` contains the React/TypeScript dashboard. Tests use local fixtures and do not load real models.
 
-## Remove desktop integration
+### Build a release candidate
 
-Stop any model **you want to stop** using the app first. Disable the dashboard integration without deleting weights or presets:
+Use a clean, isolated checkout of the reviewed commit. Build the assets immediately before packaging; the builder does not run npm itself.
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+python3.12 packaging/build_release.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
+```
+
+The archive includes its source commit and a file inventory with SHA-256 hashes. The separate `.sha256` file is used to check the downloaded archive before extraction. GitHub Actions builds, tests, and uploads workflow artifacts; it does not publish a GitHub Release. A public release requires a separate audit and licensing decision.
+
+## Remove source-checkout desktop integration
+
+For a release candidate use its `install.py uninstall` command above. For a source checkout, inspect `systemctl --user show lmdash.service -p FragmentPath -p WorkingDirectory` and the desktop entry. Continue only if both are from the checkout you intend to unregister. Stop any model **you want to stop** using the app first. Remove the source dashboard integration without deleting weights or presets:
 
 ```sh
 systemctl --user stop lmdash.service

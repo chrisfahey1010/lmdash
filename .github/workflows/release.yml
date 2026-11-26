@@ -1,0 +1,75 @@
+name: Linux release candidate
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Candidate label, e.g. v0.1.0-rc.1 (does not create a tag)'
+        type: string
+        required: true
+
+# Produce workflow artifacts only. Publication requires a separate decision.
+permissions:
+  contents: read
+
+jobs:
+  linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v7.1.6
+        with:
+          version: '0.11.23'
+          enable-cache: false
+      - name: Build locked frontend and prepare tests
+        run: |
+          uv sync --locked --python /usr/bin/python3 --no-python-downloads
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+      - name: Backend and installer tests
+        run: .venv/bin/pytest -q
+      - name: Browser tests
+        working-directory: web
+        run: |
+          npm exec playwright install --with-deps chromium
+          npm exec playwright test
+      - name: Verify the production API and built UI together
+        env:
+          LMDASH_BROWSER_SMOKE: '1'
+        run: .venv/bin/pytest -qs tests/test_onboarding.py::test_blank_profile_starts_without_scanning_or_probing
+      - name: Build and verify candidate
+        env:
+          CANDIDATE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+            CANDIDATE_TAG="v${version}-ci.${GITHUB_RUN_ID}"
+          else
+            test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          fi
+          python3 packaging/build_release.py --tag "$CANDIDATE_TAG" --output-dir "$RUNNER_TEMP/lmdash-release"
+          cd "$RUNNER_TEMP/lmdash-release"
+          sha256sum --check --strict ./*.tar.gz.sha256
+      - name: Install and exercise the exact artifact
+        run: |
+          files=("$RUNNER_TEMP/lmdash-release/"*.tar.gz)
+          test "${#files[@]}" -eq 1
+          LMDASH_RELEASE_ARCHIVE="${files[0]}" .venv/bin/pytest -qs tests/test_release.py::test_install_open_doctor_and_uninstall_candidate
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lmdash-linux-amd64
+          path: |
+            ${{ runner.temp }}/lmdash-release/*.tar.gz
+            ${{ runner.temp }}/lmdash-release/*.tar.gz.sha256
+          if-no-files-found: error

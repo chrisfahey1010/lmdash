@@ -29,9 +29,16 @@ try {
   await expect(page.getByText(/Managed Start\/Stop unavailable/)).toBeVisible();
   await expect(page.getByRole('button', {name: 'Scan folder'})).toBeDisabled();
   await expect(page.getByRole('button', {name: 'Add GGUF'})).toBeEnabled();
+  const nextPoll = page.waitForResponse(response =>
+    response.url() === new URL('/api/status', url).href && response.ok());
+  await page.getByRole('button', {name: 'Get started', exact: true}).click();
+  await expect(page.getByRole('heading', {name: 'Get started', exact: true})).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Connect a running server'})).toBeVisible();
+  await expect(page.getByRole('button', {name: 'Run a model on this computer'})).toBeVisible();
+  await nextPoll;
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);
-  console.log('Chromium rendered the real empty dashboard with an unverified occupied port; no cross-origin or mutation requests.');
+  console.log('Chromium opened Get started on the real empty dashboard and polled status; no cross-origin or mutation requests.');
 } finally {
   await browser.close();
 }

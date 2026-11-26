@@ -59,14 +59,16 @@ def local_json(url):
 
 
 @contextmanager
-def running_dashboard(tmp_path, env):
-    assert (ROOT / 'web/dist/index.html').is_file(), 'Build isolated assets with npm --prefix web run build'
+def running_dashboard(tmp_path, env, *, command=None, cwd=ROOT):
+    if command is None:
+        assert (ROOT / 'web/dist/index.html').is_file(), 'Build isolated assets with npm --prefix web run build'
+        command = [sys.executable, '-m', 'lmdash', 'serve']
     config = Path(env['XDG_CONFIG_HOME']) / 'lmdash/config.toml'
     port = int(next(line.split('=')[1] for line in config.read_text().splitlines()
                     if line.startswith('port = ')))
     base = f'http://127.0.0.1:{port}'
     with (tmp_path / 'dashboard.log').open('w+') as log, subprocess.Popen(
-        [sys.executable, '-m', 'lmdash', 'serve'], cwd=ROOT, env=env,
+        command, cwd=cwd, env=env,
         stdout=log, stderr=subprocess.STDOUT,
     ) as proc:
         try:
