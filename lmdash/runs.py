@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -64,7 +65,12 @@ def _identity(record):
     return argv[argv.index("--alias") + 1] if "--alias" in argv else None
 
 
+class _SubmissionRejected(RuntimeError):
+    """The start request was definitively not queued."""
+
+
 def _command(argv, timeout: float = 5):
+    submitting = argv[0] == 'systemd-run'
     try:
         return subprocess.run(
             argv,
@@ -74,16 +80,19 @@ def _command(argv, timeout: float = 5):
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            env={**os.environ, 'LC_ALL': 'C', 'SYSTEMD_LOG_COLOR': '0'} if submitting else None,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"{argv[0]}: {exc}") from exc
+        error = (_SubmissionRejected if submitting and isinstance(exc, OSError)
+                 and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ENOEXEC, errno.EACCES} else RuntimeError)
+        raise error(f"{argv[0]}: {exc}") from exc
 
 
 def _show(unit):
     keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job"
     p = _command(["systemctl", "--user", "show", "--all", "--no-pager", "-p", keys, unit])
     props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
-    if props.get("Id") != unit or 'Job' not in props or (
+    if props.get("Id") != unit or not {'Job', 'LoadState', 'ActiveState'} <= props.keys() or (
         p.returncode and props.get("LoadState") != "not-found"
     ):
         raise RuntimeError(p.stderr.strip() or f"Cannot inspect {unit}")
@@ -273,10 +282,64 @@ def _previous(record):
     return None
 
 
+def _run_unit(state: Path, record):
+    # Isolate independent dashboards and temporary test profiles.
+    profile = hashlib.sha256(os.fsencode(state)).hexdigest()[:12]
+    return f'lmdash-{profile}-{record["id"]}.service'
+
+
+def _describe_owned_unit(unit, record):
+    props = _show(unit)
+    if props['LoadState'] == 'not-found':
+        if props['ActiveState'] != 'inactive' or props.get('MainPID', '0') != '0':
+            raise RuntimeError('Inconsistent unit metadata; cannot verify ownership')
+    elif (
+        props['LoadState'] != 'loaded' or props.get('Transient') != 'yes'
+        or props.get('Description') != 'LMDash ' + record['owner']
+    ):
+        raise RuntimeError('Unit ownership mismatch; refusing control')
+    return props
+
+
+def _inactive_without_job(props):
+    # A nonexistent unit may omit its service-specific MainPID property.
+    missing = props.get('LoadState') == 'not-found'
+    return (props.get('ActiveState') == 'inactive' and props.get('Job') == ''
+            and (missing or props.get('LoadState') == 'loaded')
+            and props.get('MainPID', '0' if missing else None) == '0')
+
+
+def _submission_rejected(result):
+    # A generic nonzero result can mean the request was sent but its reply or
+    # start-job result was lost. Only recognize explicit authorization and
+    # property validation errors of StartTransientUnit itself in the C locale.
+    prefix = 'Failed to start transient service unit: '
+    diagnostic = result.stderr.strip()
+    if result.returncode != 1 or not diagnostic.startswith(prefix):
+        return False
+    detail = diagnostic.removeprefix(prefix)
+    return detail in {'Access denied', 'Interactive authentication required.'} or re.fullmatch(
+        r'Cannot set property [A-Za-z0-9]+, or unknown property\.'
+        r'(?:\nHint: --expand-environment=no is not supported by old systemd)?', detail,
+    ) is not None
+
+
 def run_port_claimed(state: Path, port: int) -> bool:
     record = Runs._read_record(state / 'run.json')
-    return (record is not None and record['port'] == port
-            and (record.get('port_released') is not True or bool(record.get('submission_pending'))))
+    if record is None or record['port'] != port:
+        return False
+    if record.get('submission_pending'):
+        return True
+    if record.get('port_released') is True:
+        return False
+    if record.get('failure'):
+        return True
+    # Status remains read-only. Recheck the exact unit under the caller's
+    # reservation lock instead of depending on a poll to retire the claim.
+    try:
+        return not _inactive_without_job(_describe_owned_unit(_run_unit(state.resolve(), record), record))
+    except (OSError, RuntimeError):
+        return True
 
 
 class Runs:
@@ -293,12 +356,6 @@ class Runs:
         self.supervisor = supervisor
         self._reserved = reservation_check
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
-        # Distinct namespaces for independent dashboards and temporary test fixtures.
-        self._prefix = (
-            "lmdash-"
-            + hashlib.sha256(os.fsencode(self.state_dir)).hexdigest()[:12]
-            + "-"
-        )
         self._file = self.state_dir / "run.json"
 
     @contextmanager
@@ -360,20 +417,14 @@ class Runs:
             os.close(fd)
 
     def port_claimed(self, port: int) -> bool:
-        """Leave a recorded run's port to Runs, including during submission."""
+        """Leave an unsettled recorded run's port to Runs, including during submission."""
         return run_port_claimed(self.state_dir, port)
 
     def _unit(self, r):
-        return self._prefix + r["id"] + ".service"
+        return _run_unit(self.state_dir, r)
 
     def _describe(self, r):
-        props = _show(self._unit(r))
-        if props["LoadState"] != "not-found" and (
-            props.get("Transient") != "yes"
-            or props.get("Description") != "LMDash " + r["owner"]
-        ):
-            raise RuntimeError("Unit ownership mismatch; refusing control")
-        return props
+        return _describe_owned_unit(self._unit(r), r)
 
     def _observe(self, last_port=None):
         ports = dict.fromkeys((last_port, *self.observed_ports)) if last_port else self.observed_ports
@@ -395,8 +446,7 @@ class Runs:
         if not r:
             return self._observe()
         props = self._describe(r)
-        if (props["ActiveState"] == "inactive" and not props.get('Job')
-                and not r.get("failure") and not r.get('submission_pending')):
+        if _inactive_without_job(props) and not r.get('failure') and not r.get('submission_pending'):
             return self._observe(r["port"])
         engine = r.get("engine", LLAMA_CPP)
         view: dict = {
@@ -604,8 +654,17 @@ class Runs:
         try:
             p = _command(cmd, timeout=15)
             if p.returncode:
-                raise RuntimeError(p.stderr.strip() or "Transient unit submission failed")
+                error = _SubmissionRejected if _submission_rejected(p) else RuntimeError
+                raise error(p.stderr.strip() or "Transient unit submission failed")
         except RuntimeError as exc:
+            if isinstance(exc, _SubmissionRejected):
+                r.pop('submission_pending', None)
+                try:
+                    props = self._describe(r)
+                    if props.get('LoadState') == 'not-found' and _inactive_without_job(props):
+                        r['port_released'] = True
+                except (OSError, RuntimeError):
+                    pass  # Keep the claim until an exact Stop can verify settlement.
             r["failure"] = str(exc)[:2000]
             self._write(r)
             raise
@@ -615,7 +674,9 @@ class Runs:
 
     def _stop_owned(self, r):
         props = self._describe(r)
-        if props.get('Job') or (r.get('submission_pending') and props.get('LoadState') == 'not-found'):
+        load = props.get('LoadState')
+        if (props.get('Job') != '' or load not in {'loaded', 'not-found'}
+                or (load == 'not-found' and (r.get('submission_pending') or not _inactive_without_job(props)))):
             raise RuntimeError('Run submission or another job is unconfirmed; refusing to release its port.')
         if props["ActiveState"] != "inactive":
             verb = "reset-failed" if props["ActiveState"] == "failed" else "stop"
@@ -623,9 +684,9 @@ class Runs:
             p = _command(["systemctl", "--user", verb, self._unit(r)], timeout=policy.stop_seconds + 7)
             if p.returncode:
                 raise RuntimeError(p.stderr.strip() or "Stop failed")
-            stopped = self._describe(r)
-            if stopped['ActiveState'] != 'inactive' or stopped.get('Job'):
-                raise RuntimeError("Unit has not stopped; refusing to replace it")
+            props = self._describe(r)
+        if not _inactive_without_job(props):
+            raise RuntimeError("Unit has not stopped; refusing to replace it")
         r.pop("failure", None)
         r.pop('submission_pending', None)
         r['port_released'] = True
@@ -635,7 +696,8 @@ class Runs:
         self.supervisor.require()
         with self._reservation(), self._lock():
             r = self._read()
-            if not r or expected_run_id != r["id"] or not self._status(r)["managed"]:
+            if (not r or expected_run_id != r['id'] or (r.get('port_released') is True
+                    and not r.get('failure') and not r.get('submission_pending'))):
                 raise RuntimeError("Run changed or is not owned")
             self._stop_owned(r)
             return self._status(r)

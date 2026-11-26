@@ -1,6 +1,4 @@
-import fcntl
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -119,6 +117,44 @@ def test_apply_twice_preserves_unselected_values(profile):
     assert json.loads(again.stdout)['checks']['plan']['reason'] == 'already_applied'
     assert config.stat().st_ino == actual.st_ino
     assert 'private-' not in planned.stdout + planned.stderr + applied.stdout + applied.stderr
+
+
+def test_apply_with_shared_xdg_config_and_state(profile, monkeypatch):
+    from lmdash.settings import Settings
+
+    monkeypatch.setenv('XDG_STATE_HOME', str(profile / 'config'))
+    root = profile / 'models'
+    root.mkdir()
+    planned = cli('setup', 'plan', '--json', '--model-root', root)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    applied = cli('setup', 'apply', '--json', json.loads(planned.stdout)['plan_id'])
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    actual = Settings.load()
+    assert actual.config_path.parent == actual.state
+    assert actual.root == root
+    assert (actual.state / 'config.lock').stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('alias', ['symlink', 'hardlink'])
+def test_apply_refuses_aliased_config_lock(profile, alias):
+    config = profile / 'config/lmdash/config.toml'
+    config.parent.mkdir(parents=True, mode=0o700)
+    target = profile / 'other-private-file'
+    target.write_bytes(b'unchanged')
+    target.chmod(0o600)
+    lock = config.with_name('config.lock')
+    if alias == 'symlink':
+        lock.symlink_to(target)
+    else:
+        lock.hardlink_to(target)
+    root = profile / 'models'
+    root.mkdir()
+    planned = cli('setup', 'plan', '--json', '--model-root', root)
+    assert planned.returncode == 0, planned.stdout + planned.stderr
+    applied = cli('setup', 'apply', '--json', json.loads(planned.stdout)['plan_id'])
+    assert applied.returncode != 0
+    assert not config.exists()
+    assert target.read_bytes() == b'unchanged'
 
 
 def test_engine_preview_does_not_execute_and_apply_validates(profile):
@@ -289,6 +325,8 @@ def test_preflight_golden_json_and_no_abbreviated_details(profile):
 
 
 def test_concurrent_apply_obeys_writer_lock(profile):
+    from lmdash.settings import ProfilePaths, locked_config
+
     config = profile / 'config/lmdash/config.toml'
     config.parent.mkdir(parents=True, mode=0o700)
     config.write_text('version = 1\n')
@@ -297,15 +335,12 @@ def test_concurrent_apply_obeys_writer_lock(profile):
     second = cli('setup', 'plan', '--json', '--observe-llm-port', 23003)
     assert first.returncode == second.returncode == 0
     first_id, second_id = (json.loads(plan.stdout)['plan_id'] for plan in (first, second))
-    dirfd = os.open(config.parent, os.O_DIRECTORY | os.O_RDONLY)
-    try:
-        fcntl.flock(dirfd, fcntl.LOCK_EX)
+    with locked_config(ProfilePaths.load()):
         blocked = cli('setup', 'apply', first_id, '--json')
         assert blocked.returncode == 2
         assert json.loads(blocked.stdout)['checks']['config']['reason'] == 'config_busy'
         assert config.read_text() == 'version = 1\n'
-    finally:
-        os.close(dirfd)
+
     assert cli('setup', 'apply', first_id).returncode == 0
     stale = cli('setup', 'apply', second_id, '--json')
     assert stale.returncode == 2
