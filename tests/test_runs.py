@@ -323,7 +323,7 @@ def run_manager(tmp_path, port, monkeypatch):
 
     from lmdash import runs
 
-    manager = SimpleNamespace(unit=None, props={}, execute=runs._command)
+    manager = SimpleNamespace(unit=None, props={}, execute=runs._command, unavailable=False)
 
     def submit(argv):
         manager.unit = next(arg.removeprefix('--unit=') for arg in argv if arg.startswith('--unit='))
@@ -340,6 +340,8 @@ def run_manager(tmp_path, port, monkeypatch):
         if argv[0] == 'systemd-run':
             return manager.submit(argv)
         if argv[:3] == ['systemctl', '--user', 'show']:
+            if manager.unavailable:
+                raise RuntimeError('manager unavailable')
             unit = argv[-1]
             props = manager.props if unit == manager.unit and manager.props else dict(
                 LoadState='not-found', ActiveState='inactive', Job='')
@@ -364,6 +366,49 @@ def test_clean_exit_releases_port_claim_without_writing_status(run_manager, port
     assert restarted.status()['state'] == 'idle'
     assert not restarted.port_claimed(port)
     assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize('operation', ['port claim', 'supervisor detection'])
+def test_missing_private_manager_never_contacts_ambient_tcp_bus(tmp_path, port, monkeypatch, operation):
+    import os
+    import shutil
+    from select import select
+    from threading import Thread
+
+    from lmdash.runs import Runs
+    from lmdash.supervisor import Supervisor
+
+    if shutil.which('systemctl', path=os.defpath) is None:
+        pytest.skip('needs the real systemctl client')
+    monkeypatch.setenv('PATH', os.defpath)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    runner = Runs(tmp_path / 'state', port, legacy_observation=False)
+    runner._write({'id': 'a' * 32, 'owner': 'b' * 32, 'name': 'fixture', 'port': port, 'argv': ['fixture']})
+    connections = []
+    with socket.socket() as bus:
+        bus.bind(('127.0.0.1', 0))
+        bus.listen()
+        bus.settimeout(.5)
+        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', f'tcp:host=127.0.0.1,port={bus.getsockname()[1]}')
+
+        def count_connection():
+            try:
+                conn, address = bus.accept()
+            except TimeoutError:
+                return
+            with conn:
+                connections.append(address)
+
+        worker = Thread(target=count_connection)
+        worker.start()
+        try:
+            if operation == 'port claim':
+                assert runner.port_claimed(port)
+            else:
+                assert Supervisor.detect().reason == 'user_manager_unavailable'
+        finally:
+            worker.join(timeout=1)
+        assert not connections and not select([bus], [], [], 0)[0]
 
 
 def test_exact_stop_reconciles_collected_unit_without_dispatch(run_manager, port):
@@ -403,11 +448,64 @@ def test_explicit_manager_rejection_releases_claim(run_manager, port, diagnostic
 
 
 def test_systemd_run_missing_at_submission_is_not_pending(run_manager, port, tmp_path, monkeypatch):
+    from lmdash import _listener_metadata
+
     runs, manager = run_manager
-    monkeypatch.setenv('PATH', str(tmp_path / 'empty-bin'))
+    monkeypatch.setattr(_listener_metadata, 'user_manager_environment', lambda: {'PATH': str(tmp_path / 'empty-bin')})
     manager.submit = manager.execute
     with pytest.raises(RuntimeError, match='systemd-run'):
         runs.launch([sys.executable], 'client disappeared', port)
+    assert not runs.port_claimed(port)
+
+
+def test_real_systemd_run_predispatch_disconnect_waits_for_exact_readback(run_manager, port, monkeypatch):
+    import os
+    import shutil
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from urllib.parse import quote_from_bytes
+
+    runs, manager = run_manager
+    if shutil.which('systemd-run', path=os.defpath) is None:
+        pytest.skip('needs the real systemd-run client')
+
+    with TemporaryDirectory(prefix='sd-') as runtime, socket.socket(socket.AF_UNIX) as marker_socket:
+        marker = Path(runtime) / 'systemd/private'
+        marker.parent.mkdir()
+        marker_socket.bind(str(marker))
+        monkeypatch.setenv('PATH', os.defpath)
+        monkeypatch.setenv('XDG_RUNTIME_DIR', runtime)
+        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'tcp:host=127.0.0.1,port=1')
+
+        invoke = subprocess.run
+
+        def disconnect_before_exec(argv, **kwargs):
+            assert argv[0] == 'systemd-run' and '--user' in argv
+            assert kwargs['env']['XDG_RUNTIME_DIR'] == runtime
+            assert kwargs['env']['DBUS_SESSION_BUS_ADDRESS'] == 'unix:path=' + quote_from_bytes(os.fsencode(marker))
+            marker.unlink()  # Validated path disappears before systemd-run connects.
+            manager.unavailable = True
+            return invoke(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, 'run', disconnect_before_exec)
+        manager.submit = manager.execute
+        with pytest.raises(RuntimeError, match=r'Failed to connect to .*bus.*: No such file or directory'):
+            runs.launch([sys.executable], 'manager went away', port)
+
+    record = runs._read()
+    assert not record.get('submission_pending'), 'the request never went to a manager'
+    assert runs.port_claimed(port), 'no manager yet, no readback'
+    manager.unavailable = False
+    manager.unit = runs._unit(record)
+    manager.props = dict(LoadState='loaded', ActiveState='inactive', Job='', MainPID='0',
+                         Description='different owner', Transient='yes')
+    with pytest.raises(RuntimeError, match='ownership mismatch'):
+        runs.stop(record['id'])
+    assert runs.port_claimed(port)
+    manager.props = {}
+    with pytest.raises(RuntimeError, match='Run changed'):
+        runs.stop('f' * 32)
+    assert runs.stop(record['id'])['state'] == 'idle'
     assert not runs.port_claimed(port)
 
 

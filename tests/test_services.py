@@ -565,8 +565,9 @@ def test_integration_never_checks_reserved_ports_from_browser_or_cli(integration
         assert not select(reserved, [], [], 0)[0]
 
 
-def test_setup_does_not_check_a_nondefault_port_claimed_by_a_run(integration_profile, monkeypatch):
-    from lmdash import _listener_metadata
+@pytest.mark.parametrize(('active', 'reason'), [(True, 'port_conflicts_with_config'), (False, 'socket_activated')])
+def test_setup_checks_port_only_after_exact_run_settlement(integration_profile, monkeypatch, active, reason):
+    from lmdash import _listener_metadata, runs
     from lmdash.settings import Settings
 
     settings, client = integration_client()
@@ -574,10 +575,25 @@ def test_setup_does_not_check_a_nondefault_port_claimed_by_a_run(integration_pro
         record = {'id': 'a' * 32, 'owner': 'b' * 32, 'name': 'synthetic', 'port': port, 'argv': ['fixture']}
         (settings.state / 'run.json').write_text(json.dumps(record))
         inspected = []
-        monkeypatch.setattr(_listener_metadata, 'socket_activated', inspected.append)
+        queried = []
+        unit = runs._run_unit(settings.state.resolve(), record)
+
+        def local_manager(args, *, timeout):
+            assert args[0] == 'show' and args[-1] == unit
+            queried.append(unit)
+            props = dict(Id=unit, LoadState='loaded', ActiveState='active' if active else 'inactive',
+                         MainPID='1234' if active else '0', Job='', Transient='yes', Description='LMDash ' + record['owner'])
+            return CompletedProcess(args, 0, '\n'.join(f'{key}={value}' for key, value in props.items()), '')
+
+        def socket_activated(selected):
+            inspected.append(selected)
+            return True  # Even after release, a socket-activated port must not receive traffic.
+
+        monkeypatch.setattr(_listener_metadata, 'user_systemctl', local_manager)
+        monkeypatch.setattr(_listener_metadata, 'socket_activated', socket_activated)
         row = client.post('/api/setup/integrations/comfyui/connect', json={'port': port}).json()
-        assert row['reason'] == 'port_conflicts_with_config'
-        assert not inspected
+        assert row['reason'] == reason and queried == [unit]
+        assert inspected == ([] if active else [port])
         assert not select([sock], [], [], 0)[0]
         assert Settings.load().comfyui_port is None
 

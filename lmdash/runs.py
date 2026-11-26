@@ -16,6 +16,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _listener_metadata
 from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
 from .locks import private_lock_file
@@ -71,7 +72,18 @@ class _SubmissionRejected(RuntimeError):
 
 def _command(argv, timeout: float = 5):
     submitting = argv[0] == 'systemd-run'
+    env = None
+    if submitting:
+        if argv == ['systemd-run', '--help']:
+            env = {'PATH': os.defpath, 'LC_ALL': 'C'}
+        else:
+            try:
+                env = _listener_metadata.user_manager_environment()
+            except OSError as exc:
+                raise _SubmissionRejected('systemd-run: local user manager is unavailable') from exc
     try:
+        if argv[:2] == ['systemctl', '--user']:
+            return _listener_metadata.user_systemctl(argv[2:], timeout=timeout)
         return subprocess.run(
             argv,
             check=False,
@@ -80,7 +92,7 @@ def _command(argv, timeout: float = 5):
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
-            env={**os.environ, 'LC_ALL': 'C', 'SYSTEMD_LOG_COLOR': '0'} if submitting else None,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         error = (_SubmissionRejected if submitting and isinstance(exc, OSError)
@@ -90,7 +102,7 @@ def _command(argv, timeout: float = 5):
 
 def _show(unit):
     keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job"
-    p = _command(["systemctl", "--user", "show", "--all", "--no-pager", "-p", keys, unit])
+    p = _command(["systemctl", "--user", "show", "--all", "-p", keys, unit], timeout=2)
     props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
     if props.get("Id") != unit or not {'Job', 'LoadState', 'ActiveState'} <= props.keys() or (
         p.returncode and props.get("LoadState") != "not-found"
@@ -311,11 +323,15 @@ def _inactive_without_job(props):
 
 def _submission_rejected(result):
     # A generic nonzero result can mean the request was sent but its reply or
-    # start-job result was lost. Only recognize explicit authorization and
-    # property validation errors of StartTransientUnit itself in the C locale.
+    # start-job result was lost. Recognize pre-dispatch local connect failures
+    # and explicit StartTransientUnit errors, never a lost reply or timeout.
     prefix = 'Failed to start transient service unit: '
     diagnostic = result.stderr.strip()
-    if result.returncode != 1 or not diagnostic.startswith(prefix):
+    if result.returncode != 1:
+        return False
+    if _listener_metadata.local_manager_connect_failed(diagnostic):
+        return True
+    if not diagnostic.startswith(prefix):
         return False
     detail = diagnostic.removeprefix(prefix)
     return detail in {'Access denied', 'Interactive authentication required.'} or re.fullmatch(
@@ -640,6 +656,7 @@ class Runs:
         cmd = [
             "systemd-run",
             "--user",
+            "--no-ask-password",
             "--quiet",
             "--unit=" + self._unit(r),
             "--description=LMDash " + r["owner"],

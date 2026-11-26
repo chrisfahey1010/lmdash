@@ -130,8 +130,8 @@ def _manager_env(runtime: Path) -> dict[str, str]:
     return {'PATH': os.defpath, 'LC_ALL': 'C', 'SYSTEMD_COLORS': '0', 'XDG_RUNTIME_DIR': str(runtime)}
 
 
-def user_systemctl(args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
-    """Contact only the existing local user manager, not a generic session bus."""
+def user_manager_environment() -> dict[str, str]:
+    """Pin manager clients to the existing local user manager socket."""
     runtime = _runtime_dir()
     marker = runtime / 'systemd/private'
     info = marker.lstat()
@@ -139,8 +139,18 @@ def user_systemctl(args: list[str], *, timeout: float) -> subprocess.CompletedPr
         raise OSError('User manager is unavailable')
     env = _manager_env(runtime)
     env['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + quote_from_bytes(os.fsencode(marker))
+    return env
+
+
+def local_manager_connect_failed(diagnostic: str) -> bool:
+    """Recognize connection setup errors, not failure to receive a method reply."""
+    return _BUS_ABSENT.fullmatch(diagnostic.encode('utf-8')) is not None
+
+
+def user_systemctl(args: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+    """Contact only the existing local user manager, not a generic session bus."""
     return subprocess.run(['systemctl', '--user', '--no-pager', '--no-ask-password', *args],
-                          env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          env=user_manager_environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                           errors='replace', timeout=timeout, check=False)
 
 

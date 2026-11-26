@@ -1,9 +1,12 @@
 """Read-only detection of the optional systemd user supervisor."""
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Literal
 import subprocess
+
+from . import _listener_metadata
 
 Reason = Literal['user_manager_unavailable', 'literal_argv_unsupported']
 DASHBOARD_UNIT = 'lmdash.service'
@@ -12,7 +15,8 @@ DASHBOARD_UNIT = 'lmdash.service'
 def _query(argv: list[str]) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(argv, check=False, capture_output=True, text=True,
-                              errors='replace', stdin=subprocess.DEVNULL, timeout=2)
+                              errors='replace', stdin=subprocess.DEVNULL, timeout=2,
+                              env={'PATH': os.defpath, 'LC_ALL': 'C'} if argv[0] == 'systemd-run' else None)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -81,7 +85,11 @@ class Supervisor:
 
     @classmethod
     def detect(cls):
-        if not user_manager_available():
+        try:
+            manager = _listener_metadata.user_systemctl(['show', '--property=Version', '--value'], timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            return cls('user_manager_unavailable')
+        if manager.returncode != 0 or not manager.stdout.strip():
             return cls('user_manager_unavailable')
         if '--expand-environment=' not in (_output(['systemd-run', '--help']) or ''):
             return cls('literal_argv_unsupported')
