@@ -5,12 +5,14 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -95,6 +97,65 @@ def write_profile(env, port, inference_port, extra=''):
     path.write_text(f'version = 1\nport = {port}\ninference_port = {inference_port}\n{extra}')
     path.chmod(0o600)
     return path
+
+
+def read_local_guide_commands(url):
+    browser = subprocess.run(['node', ROOT / 'web/tests/actual-dashboard.mjs', url, '--local-guide-commands'],
+                             capture_output=True, text=True, timeout=30)
+    assert browser.returncode == 0, browser.stderr or browser.stdout
+    commands, smoke = browser.stdout.strip().splitlines()
+    print(smoke)
+    return json.loads(commands)
+
+
+def run_setup_example(command, placeholder, value, env, cwd):
+    assert command.count(placeholder) == 1
+    result = subprocess.run(['/bin/sh', '-ec', command.replace(placeholder, shlex.quote(str(value)))],
+                            cwd=cwd, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr or result.stdout
+    return result.stdout
+
+
+def exercise_engine_guide(commands, tmp_path, env, cwd, config, url, cli):
+    from test_engine import CORE_FLAGS, fake_build
+
+    assert commands == {
+        'plan': f"{cli} setup plan --json --details --llama-binary '/absolute/path/to/llama-server'",
+        'apply': f"{cli} setup apply 'PLAN_ID'",
+    }
+    folder = tmp_path / 'custom engine with spaces'
+    folder.mkdir(mode=0o700)
+    binary = fake_build(folder / 'llama-server', CORE_FLAGS)
+    marker = folder / 'calls'
+    binary.write_text(binary.read_text().replace('import sys\n', f'import sys\nopen({str(marker)!r}, "a").write(" ".join(sys.argv[1:])+"\\n")\n'))
+    before = config.read_bytes()
+    plan = json.loads(run_setup_example(commands['plan'], "'/absolute/path/to/llama-server'", binary, env, cwd))
+    assert config.read_bytes() == before and not marker.exists()
+    run_setup_example(commands['apply'], "'PLAN_ID'", plan['plan_id'], env, cwd)
+    assert tomllib.loads(config.read_text()) == {**tomllib.loads(before.decode()), 'llama_binary': str(binary)}
+    assert marker.read_text().splitlines() == ['--version', '--help']
+    assert local_json(url + '/api/library')['models'] == []
+    assert local_json(url + '/api/status')['run']['managed'] is False
+    assert not (Path(env['XDG_STATE_HOME']) / 'lmdash/run.json').exists()
+
+
+@built_assets
+def test_source_setup_uses_checkout_cli(tmp_path):
+    env = private_profile(tmp_path)
+    # Discovery is relative to the running app, not the caller's working directory.
+    unrelated = tmp_path / 'unrelated directory'
+    unrelated.mkdir()
+    (unrelated / 'release.json').write_text('{}')
+    with listener() as (_, inference_port):
+        config = write_profile(env, spare_port(), inference_port)
+        # Import the checkout explicitly; the test CLI below uses the instructed cwd.
+        env['PYTHONPATH'] = str(ROOT)
+        with running_dashboard(tmp_path, env, command=[sys.executable, '-B', '-m', 'lmdash', 'serve'],
+                               cwd=unrelated) as url:
+            assert local_json(url + '/api/setup/status').get('install_kind') == 'source'
+            env.pop('PYTHONPATH')
+            exercise_engine_guide(read_local_guide_commands(url), tmp_path, env, ROOT, config, url,
+                                  '.venv/bin/python -B -m lmdash')
 
 
 @built_assets

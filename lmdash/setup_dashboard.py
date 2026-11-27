@@ -12,7 +12,7 @@ import secrets
 import shlex
 import stat
 from threading import Lock
-from typing import Callable, Protocol, TypedDict, cast
+from typing import Callable, Literal, Protocol, TypedDict, cast
 
 from . import endpoints
 from .adapters import LlamaCpp
@@ -36,7 +36,7 @@ _CANDIDATE_LABELS = {
     'system': 'System llama.cpp package',
     'system_local': 'Locally installed llama.cpp',
 }
-_REGISTER_COMMAND = '.venv/bin/python -B -m lmdash setup plan --details --llama-binary "/absolute/path/to/llama-server"'
+
 # The basic foreground offer is for the tested b12359 Linux x64 CPU pair only.
 _STARTER_BINARY = 'engines/llama-b12359/llama-server'
 _STARTER_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
@@ -101,9 +101,11 @@ class SetupDashboard:
     def __init__(self, *, paths: ProfilePaths, port: int, library: Library,
                  llama: LlamaCpp, supervisor: Supervisor,
                  classify: ListenerClassifier | None = None, boot_settings: Settings | None = None,
-                 run_port_claimed: Callable[[int], bool] | None = None):
+                 run_port_claimed: Callable[[int], bool] | None = None,
+                 install_kind: Literal['source', 'bundle'] = 'source'):
         self.paths, self.port = paths, port
         self.library, self.llama, self.supervisor = library, llama, supervisor
+        self.install_kind = install_kind
         self._classify = classify
         self._boot_settings = boot_settings
         self._read_safe_profile = False
@@ -466,6 +468,7 @@ class SetupDashboard:
         model_available = any(model['available'] for model in self.library.models())
         return {
             'version': SCHEMA_VERSION,
+            'install_kind': self.install_kind,
             'legacy': settings.legacy,
             'engine': {'state': state, 'reason': reason, 'candidates': candidates},
             'model': {'state': 'available' if model_available else 'not_configured',
@@ -473,7 +476,6 @@ class SetupDashboard:
             'supervisor': self.supervisor.describe(),
             'observation': self._observation(settings),
             'manual_command': self._manual_command(settings),
-            'engine_register_command': _REGISTER_COMMAND,
         }
 
     def status(self) -> dict:

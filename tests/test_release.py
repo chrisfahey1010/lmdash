@@ -11,7 +11,8 @@ import tarfile
 
 import pytest
 
-from test_onboarding import listener, local_json, local_read, running_dashboard, spare_port, write_profile
+from test_onboarding import (exercise_engine_guide, listener, local_json, local_read, read_local_guide_commands,
+                             running_dashboard, spare_port, write_profile)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,7 +154,8 @@ def test_install_open_doctor_and_uninstall_candidate(tmp_path):
         with running_dashboard(tmp_path, env, command=[cli, 'serve'], cwd=cwd) as url:
             printed = run(cli, 'url', cwd=cwd, env=env)
             assert printed.returncode == 0 and printed.stdout.strip() == url
-            assert local_json(f'{url}/api/setup/status')['legacy'] is False
+            setup = local_json(f'{url}/api/setup/status')
+            assert setup['legacy'] is False and setup.get('install_kind') == 'bundle'
             assert local_json(f'{url}/api/status')['services'] == []
             for name, content in web_bytes.items():
                 assert (app / 'web/dist' / name).read_bytes() == content
@@ -163,9 +165,8 @@ def test_install_open_doctor_and_uninstall_candidate(tmp_path):
             assert report.returncode == 0, report.stderr or report.stdout
             doctor = json.loads(report.stdout)
             assert doctor['schema_version'] == 1 and doctor['command'] == 'doctor'
-            browser = run('node', ROOT / 'web/tests/actual-dashboard.mjs', url, cwd=cwd)
-            assert browser.returncode == 0, browser.stderr or browser.stdout
-            print(browser.stdout.strip())
+            exercise_engine_guide(read_local_guide_commands(url), tmp_path, env, cwd, config, url,
+                                  '~/.local/bin/lmdash')
         foreign.setblocking(False)
         with pytest.raises(BlockingIOError):
             foreign.accept()

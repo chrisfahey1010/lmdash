@@ -36,6 +36,15 @@ try {
   await expect(page.getByRole('button', {name: 'Connect a running server'})).toBeVisible();
   await expect(page.getByRole('button', {name: 'Run a model on this computer'})).toBeVisible();
   await nextPoll;
+  if (process.argv[3] === '--local-guide-commands') {
+    await page.getByRole('button', {name: 'Run a model on this computer'}).click();
+    // Scope to the command widget, not the enclosing guide or page section.
+    const read = title => page.locator('section.command').filter({has: page.getByRole('heading', {name: title, exact: true})})
+      .locator('pre').innerText({timeout: 3000});
+    const plan = await read('Plan a custom llama.cpp registration');
+    const apply = await read('Apply the reviewed plan');
+    console.log(JSON.stringify({plan, apply}));
+  }
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);
   console.log('Chromium opened Get started on the real empty dashboard and polled status; no cross-origin or mutation requests.');

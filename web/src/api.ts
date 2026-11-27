@@ -28,7 +28,7 @@ export type SetupStatus = {
   supervisor:{available:boolean;reason:string|null};
   observation:Observation|null;
   manual_command?:string|null;
-  engine_register_command?:string;
+  install_kind:'source'|'bundle';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
 export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};

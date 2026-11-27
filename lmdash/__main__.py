@@ -43,6 +43,7 @@ def assemble(settings: Settings):
     setup = SetupDashboard(
         paths=ProfilePaths(settings.config_path, settings.data, settings.state),
         port=settings.port, library=lib, llama=llama, supervisor=supervisor, boot_settings=settings,
+        install_kind='bundle' if (ROOT / 'release.json').is_file() else 'source',
         run_port_claimed=lambda port: run_port_claimed(settings.state, port),
     )
     runs = Runs(settings.state, default_port=settings.inference_port,

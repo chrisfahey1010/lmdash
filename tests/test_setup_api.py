@@ -201,7 +201,7 @@ def test_engine_candidate_can_only_run_after_explicit_approval(profile, supporte
             assert candidate['model']['state'] == 'not_configured'
             assert not rejected.exists()
             assert str(binary) not in response.text
-            assert '--llama-binary' in candidate['engine_register_command']
+            assert candidate['install_kind'] == 'source'
 
             for body in ({'candidate_id': str(binary)}, {'candidate_id': 'pinned', 'path': str(binary)},
                          {'candidate_id': False}, {'command': 'llama-server --help'}):

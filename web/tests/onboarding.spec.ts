@@ -7,7 +7,7 @@ type IntegrationRow=Service&{mode:'observed'|'managed'|'not_connected';port:numb
 
 async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null}={}) {
   const dashboard=await fixture(page);
-  const setup:SetupStatus={version:1,legacy,engine:{state:'not_configured',reason:'no_engine',candidates:[]},model:{state:'not_configured',reason:'no_model'},supervisor:{available:true,reason:null},observation:null};
+  const setup:SetupStatus={version:1,legacy,install_kind:'source',engine:{state:'not_configured',reason:'no_engine',candidates:[]},model:{state:'not_configured',reason:'no_model'},supervisor:{available:true,reason:null},observation:null};
   const requests:string[]=[];
   const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
   const libraryPosts:{path:string;body:unknown}[]=[];
@@ -268,27 +268,46 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await tryStarter.click();
   await expect(setup.getByRole('link',{name:'Download llama.cpp b12359'})).toHaveAttribute('href','https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz');
   await expect(setup.getByRole('link',{name:'Download the starter GGUF'})).toHaveAttribute('href','https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true');
+  const command=(name:string)=>setup.locator('section.command').filter({has:page.getByRole('heading',{name,exact:true})}).locator('pre');
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
-  await expect(setup.locator('pre:visible')).toContainText('0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e');
-  await expect(setup.locator('pre:visible')).toContainText('tar --no-same-owner -xzf');
+  await expect(command('Check and unpack llama.cpp')).toContainText('0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e');
+  await expect(command('Check and unpack llama.cpp')).toContainText('tar --no-same-owner -xzf');
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
   await setup.getByText('Check the model download',{exact:true}).click();
-  await expect(setup.locator('pre:visible')).toContainText('74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db');
+  await expect(command('Check the GGUF download')).toContainText('74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db');
   await expect(setup.getByRole('button',{name:'Preview & launch'})).toHaveCount(0);
   expect(f.setupPosts).toEqual([]);
   expect(f.requests.filter(request=>request.startsWith('Network:'))).toEqual([]);
 });
 
+for(const kind of ['source','bundle'] as const)test(`${kind} setup shows the commands for its installed CLI`,async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.install_kind=kind;
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const setup=guide(page);
+  const cli=kind==='source'?'.venv/bin/python -B -m lmdash':'~/.local/bin/lmdash';
+  await expect(setup.locator('pre:visible')).toHaveText([
+    `${cli} setup plan --json --details --llama-binary '/absolute/path/to/llama-server'`,
+    `${cli} setup apply 'PLAN_ID'`,
+  ]);
+  const source=/same checkout that.s serving this dashboard/;
+  const bundle=/from any directory/;
+  await expect(setup.getByText(kind==='source'?source:bundle)).toBeVisible();
+  await expect(setup.getByText(kind==='source'?bundle:source)).toHaveCount(0);
+  await expect(setup.getByText(/same profile environment/)).toBeVisible();
+});
+
 test('rechecks a missing engine without starting anything and registers only an explicit candidate',async({page})=>{
   const f=await setupFixture(page,{model:true});
-  f.setup.engine_register_command=".venv/bin/python -B -m lmdash setup register-engine '/path with spaces/llama-server'";
   await page.goto('/');
   await open(page);
   await local(page);
   const setup=guide(page);
   await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
   await expect(setup.getByRole('heading',{name:'Get a model'})).toHaveCount(0);
-  await expect(setup.getByText(f.setup.engine_register_command,{exact:true})).toBeVisible();
+
   const starter={id:'pinned',label:'llama.cpp CPU starter (b12359)'}, alternate={id:'system',label:'System llama.cpp package'};
   f.setup.engine={state:'candidate',reason:'engine_candidate_found',candidates:[starter,alternate]};
   const start=f.requests.length;

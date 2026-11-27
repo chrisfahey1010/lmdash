@@ -4,6 +4,7 @@ import {Alert} from './components';
 import {ReportedModels} from './Observation';
 import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
 import ExactCommand from './ExactCommand';
+import LocalSetupPlan from './LocalSetupPlan';
 import './onboarding.css';
 
 export type SetupDestination='add'|'scan'|'preview';
@@ -107,7 +108,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
             {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
             <EngineRecipe/>
           </>}
-          {data.engine_register_command&&<><p>Already built llama.cpp yourself? In a terminal in the LMDash checkout, replace the example path with your absolute <code>llama-server</code> path. Run this command to review the plan. If you approve it, run <code>.venv/bin/python -B -m lmdash setup apply PLAN_ID</code> with the returned plan ID. Restart LMDash after applying and choose <strong>Check again</strong>.</p><ExactCommand title="Plan a custom llama.cpp registration" command={data.engine_register_command}/></>}
+          <LocalSetupPlan installKind={data.install_kind}/>
         </>}
       </li>
       <li>
