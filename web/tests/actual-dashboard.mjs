@@ -36,14 +36,22 @@ try {
   await expect(page.getByRole('button', {name: 'Connect a running server'})).toBeVisible();
   await expect(page.getByRole('button', {name: 'Run a model on this computer'})).toBeVisible();
   await nextPoll;
-  if (process.argv[3] === '--local-guide-commands') {
+  if (process.argv.includes('--local-guide-commands')) {
     await page.getByRole('button', {name: 'Run a model on this computer'}).click();
     // Scope to the command widget, not the enclosing guide or page section.
     const read = title => page.locator('section.command').filter({has: page.getByRole('heading', {name: title, exact: true})})
       .locator('pre').innerText({timeout: 3000});
     const plan = await read('Plan a custom llama.cpp registration');
     const apply = await read('Apply the reviewed plan');
-    console.log(JSON.stringify({plan, apply}));
+    const commands = {plan, apply};
+    if (process.argv.includes('--model-folder-commands')) {
+      const section = page.getByRole('region', {name: 'Get started'}).locator('details')
+        .filter({has: page.getByText('Set a model folder', {exact: true})});
+      await section.locator('summary').press('Enter', {timeout: 3000});
+      commands.folder = {plan: await section.locator('pre').nth(0).innerText(),
+                         apply: await section.locator('pre').nth(1).innerText()};
+    }
+    console.log(JSON.stringify(commands));
   }
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);

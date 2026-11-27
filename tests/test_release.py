@@ -8,11 +8,14 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
+from urllib.request import Request
 
 import pytest
 
-from test_onboarding import (exercise_engine_guide, listener, local_json, local_read, read_local_guide_commands,
-                             running_dashboard, spare_port, write_profile)
+from test_library import gguf
+from test_onboarding import (LOCAL, exercise_engine_guide, listener, local_json, local_read,
+                             read_local_guide_commands, run_setup_example, running_dashboard, spare_port, write_profile)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,8 +168,34 @@ def test_install_open_doctor_and_uninstall_candidate(tmp_path):
             assert report.returncode == 0, report.stderr or report.stdout
             doctor = json.loads(report.stdout)
             assert doctor['schema_version'] == 1 and doctor['command'] == 'doctor'
-            exercise_engine_guide(read_local_guide_commands(url), tmp_path, env, cwd, config, url,
-                                  '~/.local/bin/lmdash')
+            commands = read_local_guide_commands(url, '--model-folder-commands')
+            folder = commands.pop('folder')
+            exercise_engine_guide(commands, tmp_path, env, cwd, config, url, '~/.local/bin/lmdash')
+
+            assert folder == {
+                'plan': "~/.local/bin/lmdash setup plan --json --details --model-root '/absolute/path/to/model folder'",
+                'apply': "~/.local/bin/lmdash setup apply 'PLAN_ID'",
+            }
+            model = gguf(tmp_path / 'chosen model folder' / 'Only this model.gguf')
+            gguf(tmp_path / 'unselected folder' / 'Decoy.gguf')
+            before = config.read_bytes(), catalog.read_bytes()
+            plan = json.loads(run_setup_example(folder['plan'], "'/absolute/path/to/model folder'", model.parent, env, cwd))
+            assert (config.read_bytes(), catalog.read_bytes()) == before
+            run_setup_example(folder['apply'], "'PLAN_ID'", plan['plan_id'], env, cwd)
+            assert tomllib.loads(config.read_text()) == {**tomllib.loads(before[0].decode()), 'model_root': str(model.parent)}
+            assert catalog.read_bytes() == before[1]
+            library = local_json(f'{url}/api/library')
+            assert library['root'] is None and library['models'] == []
+
+        with running_dashboard(tmp_path, env, command=[cli, 'serve'], cwd=cwd) as url:
+            library = local_json(f'{url}/api/library')
+            assert library['root'] == str(model.parent) and library['models'] == []
+            assert local_json(f'{url}/api/setup/status')['engine']['reason'] == 'engine_registered_unchecked'
+            request = Request(f'{url}/api/library/scan', data=b'{}',
+                              headers={'Content-Type': 'application/json', 'X-LMDash-Request': '1'})
+            with LOCAL.open(request, timeout=5) as response:
+                assert response.status == 200
+            assert [entry['path'] for entry in local_json(f'{url}/api/library')['models']] == [str(model)]
         foreign.setblocking(False)
         with pytest.raises(BlockingIOError):
             foreign.accept()

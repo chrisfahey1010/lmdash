@@ -99,8 +99,8 @@ def write_profile(env, port, inference_port, extra=''):
     return path
 
 
-def read_local_guide_commands(url):
-    browser = subprocess.run(['node', ROOT / 'web/tests/actual-dashboard.mjs', url, '--local-guide-commands'],
+def read_local_guide_commands(url, *extra):
+    browser = subprocess.run(['node', ROOT / 'web/tests/actual-dashboard.mjs', url, '--local-guide-commands', *extra],
                              capture_output=True, text=True, timeout=30)
     assert browser.returncode == 0, browser.stderr or browser.stdout
     commands, smoke = browser.stdout.strip().splitlines()

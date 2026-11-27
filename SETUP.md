@@ -1,6 +1,6 @@
 # Set up LMDash from the terminal
 
-The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. After [installing the release candidate](README.md#install-a-linux-release-candidate), use `~/.local/bin/lmdash` in the commands below. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the checkout.
+The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. After [installing the release candidate](README.md#install-a-linux-release-candidate), use `~/.local/bin/lmdash` from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
 
 1. **Check prerequisites without writing anything.** No executable candidates are run; no services or HTTP endpoints are contacted.
 
@@ -31,7 +31,11 @@ The dashboard's **Get started** guide is the default path. Use this page if you 
 
    Decline by **not** running `apply`. The preview writes only a private receipt under the LMDash state directory. Apply updates configuration only; it doesn't install software, scan your library, start a model, or take over another process. Register a binary only if you trust its source: explicit approval runs that binary's help and version checks. Other llama.cpp builds may set different device and network defaults; only the pinned CPU recipe is tested here.
 
-3. **Open the dashboard and verify.** Run `~/.local/bin/lmdash url`, then `~/.local/bin/lmdash serve` and visit that URL. If you already have a dashboard open, restart it after CLI changes to its engine or model root. For an external server, use **Help → Setup → Connect a running server → Test connection** or request the individual configured check with `~/.local/bin/lmdash doctor --json --check-endpoint observe-llm`. A model list verifies observation only, not inference. To run a GGUF, add it by absolute path or explicitly scan the selected root, choose **CPU starter**, review the launch command, and select **Launch model**. The dashboard supplies a pinned Ubuntu x86-64 starter recipe if you need an engine or a small model.
+3. **Open the dashboard and verify.** Run `~/.local/bin/lmdash url`, then `~/.local/bin/lmdash serve` and visit that URL.
+
+   - **llama.cpp:** In **Help → Setup → Run a model on this computer**, choose **Check again** to discover a CLI registration, then **Check engine compatibility** for the configured binary. **Check again** does not execute it. A versioned profile shows **Engine ready** only after an explicit check of the current binary in that dashboard process. Restarting the dashboard or replacing the binary requires a new check; it does not stop an existing inference run. Legacy profiles keep their existing launch path.
+   - **Model folder:** Use **Set a model folder** in the Model library or plan `--model-root` on its own in the terminal. Choose a folder that contains models, not your home directory. After applying, restart only the dashboard instance for this profile, then explicitly choose **Scan folder** in the Model library. **Check again** does not reload the root or index files. For a single file or the pinned starter, **Add GGUF** works without setting a folder. Choose **CPU starter** and review the exact launch command before starting a model.
+   - **External server:** Use **Help → Setup → Connect a running server → Test connection** or request the individual configured check with `~/.local/bin/lmdash doctor --json --check-endpoint observe-llm`. A model list verifies observation only, not inference.
 
 | Status | Next action |
 | --- | --- |

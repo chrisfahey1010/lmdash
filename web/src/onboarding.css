@@ -63,6 +63,12 @@
 .setup-steps .setup-actions { margin-top: .55rem; }
 .setup-instructions { margin: .45rem 0; }
 .setup-instructions summary { width: fit-content; color: var(--green); font-weight: 650; cursor: pointer; }
+.model-folder-plan { margin-top: .65rem; }
+.model-folder-steps, .local-setup-plan { display: grid; gap: .55rem; min-width: 0; }
+.model-folder-steps { margin-top: .55rem; }
+.library .model-folder-plan { font-size: .8rem; }
+.library .model-folder-steps { max-height: min(18rem, 40vh); overflow: auto; padding: .18rem .25rem; }
+.library .model-folder-steps .command-head { flex-wrap: wrap; }
 .setup-candidates { list-style: none; margin: .4rem 0; padding: 0; }
 .setup-candidates li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: .35rem 0; }
 .setup-panel [tabindex="-1"]:focus-visible, .workspace .panel[tabindex="-1"]:focus-visible, .setup-instructions summary:focus-visible {

@@ -332,9 +332,10 @@ for(const kind of ['source','bundle'] as const)test(`${kind} setup shows the com
   ]);
   const source=/same checkout that.s serving this dashboard/;
   const bundle=/from any directory/;
-  await expect(setup.getByText(kind==='source'?source:bundle)).toBeVisible();
-  await expect(setup.getByText(kind==='source'?bundle:source)).toHaveCount(0);
-  await expect(setup.getByText(/same profile environment/)).toBeVisible();
+  const enginePlan=setup.locator('.local-setup-plan').filter({has:page.getByRole('heading',{name:'Plan a custom llama.cpp registration'})});
+  await expect(enginePlan.getByText(kind==='source'?source:bundle)).toBeVisible();
+  await expect(enginePlan.getByText(kind==='source'?bundle:source)).toHaveCount(0);
+  await expect(enginePlan.getByText(/same profile environment/)).toBeVisible();
 });
 
 test('rechecks a missing engine without starting anything and registers only an explicit candidate',async({page})=>{
@@ -424,16 +425,66 @@ test('a partially added split GGUF reports its missing shard and cannot launch',
   expect(f.libraryPosts).toEqual([{path:'/api/library/add',body:{path}}]);
 });
 
+test('explains how to set a model folder in the library and local guide without mutating',async({page,context})=>{
+  const f=await setupFixture(page);
+  f.setup.install_kind='bundle';
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  await page.setViewportSize({width:1180,height:900});
+  let releaseLibrary!:()=>void;
+  const libraryGate=new Promise<void>(resolve=>{releaseLibrary=resolve;});
+  await page.route('**/api/library',async route=>{await libraryGate;await route.fallback();},{times:1});
+  await page.goto('/');
+  const library=page.getByRole('region',{name:'Model library'});
+  try{
+    await expect(library.getByText('Reading library…')).toBeVisible();
+    await expect(library.getByText('Not configured',{exact:true})).toHaveCount(0);
+    await expect(library.getByText('Set a model folder',{exact:true})).toHaveCount(0);
+  }finally{releaseLibrary();}
+  await expect(library.getByRole('button',{name:'Scan folder'})).toBeDisabled();
+  await expect(library.getByRole('button',{name:'Add GGUF'})).toBeEnabled();
+  const preview="~/.local/bin/lmdash setup plan --json --details --model-root '/absolute/path/to/model folder'";
+  async function readPlan(parent:ReturnType<typeof guide>){
+    const disclosure=parent.locator('details').filter({has:page.getByText('Set a model folder',{exact:true})});
+    await disclosure.locator('summary').press('Enter');
+    await expect(disclosure.locator('pre:visible')).toHaveText([preview,"~/.local/bin/lmdash setup apply 'PLAN_ID'"]);
+    await expect(disclosure.getByText(/restart only this dashboard instance/i)).toBeVisible();
+    await disclosure.getByRole('button',{name:'Copy command'}).first().press('Enter');
+    await expect(disclosure.getByRole('button',{name:'Copied',exact:true})).toBeVisible();
+    expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe(preview);
+    await disclosure.locator('summary').press('Space');
+    await expect(disclosure.locator('pre:visible')).toHaveCount(0);
+  }
+  await readPlan(library);
+  await open(page);
+  await local(page);
+  await readPlan(guide(page));
+  expect(f.requests.filter(request=>request.startsWith('POST '))).toEqual([]);
+});
+
+test('shows folder CLI guidance instead of guessing when setup status is unavailable',async({page})=>{
+  await setupFixture(page);
+  await page.route('**/api/setup/status',route=>route.fulfill({status:503,json:{detail:'Setup unavailable'}}));
+  await page.goto('/');
+  const library=page.getByRole('region',{name:'Model library'});
+  await library.getByText('Set a model folder',{exact:true}).press('Enter');
+  await expect(library.getByText(/SETUP\.md/)).toBeVisible();
+  await expect(library.locator('pre')).toHaveCount(0);
+});
+
 test('focuses the existing Scan folder control without scanning unless activated',async({page})=>{
-  await setupFixture(page,{engine:true,root:'/fixtures/models'});
+  const f=await setupFixture(page,{engine:true,root:'/fixtures/models'});
   await page.goto('/');
   await open(page);
   await local(page);
   await guide(page).getByRole('button',{name:'Scan configured folder'}).click();
   await expect(page.getByRole('button',{name:'Scan folder'})).toBeFocused();
+  await expect(page.getByRole('button',{name:'Scan folder'})).toBeEnabled();
+  await expect(page.getByText('Set a model folder',{exact:true})).toHaveCount(0);
+  expect(f.libraryPosts).toEqual([]);
   await expect(page.getByText('Scan complete')).toHaveCount(0);
   await page.keyboard.press('Enter');
   await expect(page.getByText(/Scan complete/)).toBeVisible();
+  expect(f.libraryPosts).toEqual([{path:'/api/library/scan',body:{}}]);
 });
 
 for(const [destination,detour] of [['Add GGUF','Optional integrations'],['Scan folder','Replay tour']] as const){

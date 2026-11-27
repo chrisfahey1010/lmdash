@@ -4,12 +4,12 @@ import {Alert} from './components';
 import {ReportedModels} from './Observation';
 import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
 import ExactCommand from './ExactCommand';
-import LocalSetupPlan from './LocalSetupPlan';
+import LocalSetupPlan,{ModelFolderPlan} from './LocalSetupPlan';
 import './onboarding.css';
 
 export type SetupDestination='add'|'scan'|'preview';
 type Props={
-  startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; canPreview:boolean; locked:boolean;
+  startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
   refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };
@@ -71,8 +71,8 @@ function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refres
   </section>;
 }
 
-function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,onJump,onConnectRoute}:
-  Pick<Props,'data'|'error'|'canScan'|'canPreview'|'locked'|'onCheck'|'onUseEngine'|'onJump'>&{onConnectRoute:()=>void}){
+function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onCheck,onUseEngine,onJump,onConnectRoute}:
+  Pick<Props,'data'|'error'|'canScan'|'needsModelFolder'|'canPreview'|'locked'|'onCheck'|'onUseEngine'|'onJump'>&{onConnectRoute:()=>void}){
   const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
   const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
   useLayoutEffect(()=>{title.current?.focus();},[]);
@@ -112,7 +112,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
             {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
             <EngineRecipe/>
           </>}
-          <LocalSetupPlan installKind={data.install_kind}/>
+          <LocalSetupPlan installKind={data.install_kind} target="engine"/>
         </>}
       </li>
       <li>
@@ -123,6 +123,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
             <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
             {canScan&&<button disabled={locked||busy} onClick={()=>onJump('scan')}>Scan configured folder</button>}
           </div>
+          {needsModelFolder&&<ModelFolderPlan installKind={data.install_kind}/>}
         </>}
       </li>
       <li>
