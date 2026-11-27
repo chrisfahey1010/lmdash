@@ -4,9 +4,12 @@ from contextlib import contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 from select import select
 import shlex
+import shutil
+import subprocess
 import sys
 from threading import Thread
 from types import SimpleNamespace
@@ -24,7 +27,7 @@ from lmdash.settings import Settings
 from lmdash.supervisor import Supervisor
 from test_engine import CORE_FLAGS, fake_build
 from test_library import gguf
-from test_onboarding import listener, private_profile
+from test_onboarding import listener, private_profile, spare_port, write_profile
 
 
 @pytest.fixture
@@ -39,7 +42,8 @@ def backend_for(settings, *, default_port):
     library = Library(settings.data / 'library.sqlite3', settings.root,
                       basic=not settings.legacy, default_port=settings.inference_port)
     llama = LlamaCpp(library, settings.binary, basic=not settings.legacy,
-                     default_port=settings.inference_port)
+                     default_port=settings.inference_port,
+                     current_registration=None if settings.legacy else lambda: Settings.load().registered_llama_binary)
     runs = Runs(settings.state, default_port=default_port, legacy_observation=False,
                 supervisor=Supervisor('user_manager_unavailable'))
     return SimpleNamespace(library=library, root=settings.root, engines=EngineCatalog(llama),
@@ -245,6 +249,134 @@ def test_recheck_after_cli_registration_requires_selecting_the_candidate_in_the_
             assert backend.engines.engine_for('local-gguf').binary == binary
 
 
+@contextmanager
+def registered_engine(profile, binary):
+    from lmdash.__main__ import assemble
+
+    write_profile(os.environ, spare_port(), spare_port(), f'llama_binary = {json.dumps(str(binary))}\n')
+    settings = Settings.load()
+    backend = assemble(settings)
+    model = backend.library.add(str(gguf(profile / 'fixture model.gguf')))
+    [preset] = backend.library.presets(model['id'])
+    with TestClient(create_app(backend=backend, port=settings.port, setup=backend.setup),
+                    base_url=f'http://127.0.0.1:{settings.port}',
+                    headers={'X-LMDash-Request': '1'}) as client:
+        yield client, {'model_id': model['id'], 'options': preset['options']}
+
+
+@pytest.mark.parametrize('build', ['compatible', 'missing-required-flag', 'true'])
+def test_registered_engine_requires_explicit_compatibility_check(profile, build):
+    marker = profile / 'invocations'
+    binary = profile / 'custom engine'
+    if build == 'true':
+        # A host root-owned file may be unmapped in the private user namespace.
+        shutil.copy('/usr/bin/true', binary)
+    else:
+        fake_build(binary, CORE_FLAGS if build == 'compatible' else CORE_FLAGS[:-1],
+                   version='version: 1.2.3 (build 456, commit abcdef01)\nRAW_PRIVATE_PROBE_LINE', marker=marker)
+    supported = build == 'compatible'
+    with registered_engine(profile, binary) as (client, preview):
+        assert not marker.exists(), 'Startup must not execute the configured engine'
+        for method, path in [('GET', '/api/setup/status'), ('GET', '/api/setup/status'),
+                             ('GET', '/api/library'), ('GET', '/api/library'), ('POST', '/api/setup/recheck')]:
+            response = client.request(method, path, json={} if method == 'POST' else None)
+            assert response.is_success, response.text
+            engine = response.json()['engine']
+            if path == '/api/library':
+                assert not engine['available']
+            else:
+                assert (engine['state'], engine['reason']) == ('candidate', 'engine_registered_unchecked')
+                assert 'configured' in [candidate['id'] for candidate in engine['candidates']]
+        pending = client.post('/api/preview', json=preview)
+        assert pending.status_code == 422 and 'Help → Setup' in pending.json()['detail']
+        assert not marker.exists()
+
+        checked = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+        assert checked.is_success and str(binary) not in checked.text
+        engine = checked.json()['engine']
+        assert (engine['state'], engine['reason']) == (
+            ('available', 'engine_capabilities_verified') if supported else
+            ('unsupported', 'engine_candidate_unsupported'))
+        library = client.get('/api/library')
+        assert 'RAW_PRIVATE_PROBE_LINE' not in library.text
+        assert library.json()['engine']['available'] is supported
+        ready = client.post('/api/preview', json=preview)
+        assert ready.is_success is supported
+        if supported:
+            assert ready.json()['argv'][0] == str(binary)
+            assert library.json()['engine']['version'] == 'version: 1.2.3 (build 456, commit abcdef01)'
+        if build != 'true':
+            assert marker.read_text().splitlines() == ['--version', '--help']
+
+
+def test_replaced_engine_does_not_inherit_readiness_or_run_for_stale_preview(profile):
+    marker = profile / 'original calls'
+    binary = fake_build(profile / 'configured engine', CORE_FLAGS, marker=marker)
+    # Also enable the old unpinned probe in the red run, despite the empty test PATH.
+    binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
+    replacement_calls = profile / 'replacement calls'
+    replacement = fake_build(profile / 'replacement', CORE_FLAGS, marker=replacement_calls)
+    with registered_engine(profile, binary) as (client, preview):
+        assert client.post('/api/setup/engine', json={'candidate_id': 'configured'}).json()['engine']['state'] == 'available'
+        assert client.post('/api/preview', json=preview).is_success
+        replacement.replace(binary)
+        engine = client.get('/api/setup/status').json()['engine']
+        assert (engine['state'], engine['reason']) == ('candidate', 'engine_registered_unchecked')
+        assert not client.get('/api/library').json()['engine']['available']
+        assert client.post('/api/setup/recheck', json={}).json()['engine'] == engine
+        stale = client.post('/api/preview', json=preview)
+        assert stale.status_code == 422 and 'Help → Setup' in stale.json()['detail']
+        assert not replacement_calls.exists()
+        assert marker.read_text().splitlines() == ['--version', '--help']
+
+
+def test_replacement_after_approval_is_not_cached_as_checked(profile, monkeypatch):
+    from lmdash.setup_dashboard import SetupDashboard
+
+    binary = fake_build(profile / 'configured engine', CORE_FLAGS)
+    replacement_calls = profile / 'replacement calls'
+    replacement = fake_build(profile / 'replacement', CORE_FLAGS, marker=replacement_calls)
+    original = SetupDashboard._apply
+
+    def apply_then_replace(self, proposed):
+        result = original(self, proposed)
+        assert result.status == 'ok'
+        replacement.replace(binary)
+        return result
+
+    with registered_engine(profile, binary) as (client, preview):
+        monkeypatch.setattr(SetupDashboard, '_apply', apply_then_replace)
+        result = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+        assert result.is_success
+        assert result.json()['engine']['reason'] == 'engine_candidate_changed'
+        assert client.get('/api/setup/status').json()['engine']['reason'] == 'engine_registered_unchecked'
+        assert not client.get('/api/library').json()['engine']['available']
+        assert client.post('/api/preview', json=preview).status_code == 422
+        assert not replacement_calls.exists()
+
+
+def test_failed_check_only_discards_confirmation_for_the_attempted_engine(profile, monkeypatch):
+    from lmdash import setup
+
+    binary = fake_build(profile / 'configured engine', CORE_FLAGS)
+    with registered_engine(profile, binary) as (client, preview):
+        assert client.post('/api/setup/engine', json={'candidate_id': 'configured'}).json()['engine']['state'] == 'available'
+        alternate = Settings.load().data / 'engines/llama-b12359/llama-server'
+        alternate.parent.mkdir(parents=True)
+        fake_build(alternate, CORE_FLAGS[:-1])
+        assert client.post('/api/setup/engine', json={'candidate_id': 'pinned'}).json()['engine']['reason'] == 'engine_candidate_unsupported'
+        assert client.post('/api/preview', json=preview).is_success
+
+        def timeout(path, fd, option):
+            assert path == binary
+            raise subprocess.TimeoutExpired([str(path), option], 4)
+
+        monkeypatch.setattr(setup, '_engine_output', timeout)
+        assert client.post('/api/setup/engine', json={'candidate_id': 'configured'}).json()['engine']['reason'] == 'engine_probe_timed_out'
+        assert not client.get('/api/library').json()['engine']['available']
+        assert client.post('/api/preview', json=preview).status_code == 422
+
+
 def test_restore_llama_with_inherited_port_uses_the_previous_launch_port(profile, monkeypatch):
     old_default, new_default, dashboard_port = 32188, 32288, 32388
     binary = fake_build(profile / 'llama-server', CORE_FLAGS)
@@ -419,8 +551,9 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
     settings = Settings.load()
     binary = settings.data / 'engines/llama-b12359/llama-server'
     binary.parent.mkdir(parents=True)
+    marker = profile / 'pinned engine calls'
     fake_build(binary, CORE_FLAGS + STARTER_FLAGS + ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'],
-               version=engine.STARTER_VERSION)
+               version=engine.STARTER_VERSION, marker=marker)
     binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
     path = gguf(profile / 'folder with spaces' / 'qwen2.5-0.5b-instruct-q4_k_m.gguf')
     unrelated = gguf(profile / 'other' / path.name, layers=2)
@@ -453,20 +586,15 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
 
         restarted = Settings.load()
         with client_for(backend_for(restarted, default_port=port), restarted, classify=no_probe) as client:
-            capability_calls = []
-            real_capabilities = engine.capabilities
-
-            def record_capabilities(binary):
-                capability_calls.append(binary)
-                return real_capabilities(binary)
-
-            monkeypatch.setattr(engine, 'capabilities', record_capabilities)
             assert client.get('/api/setup/status').json()['manual_command'] is None
             assert client.post('/api/setup/recheck', json={'shell': 'anything'}).status_code == 422
             assert client.post('/api/setup/recheck', json={}, headers={'X-LMDash-Request': '0'}).status_code == 403
             rechecked = client.post('/api/setup/recheck', json={})
             assert rechecked.is_success, rechecked.text
-            assert rechecked.json()['manual_command'] == manual
-            assert capability_calls == [], 'Recheck must not execute an engine'
+            assert rechecked.json()['manual_command'] is None
+            assert marker.read_text().splitlines() == ['--version', '--help'], 'Recheck must not execute an engine'
+            approved = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+            assert approved.is_success and approved.json()['manual_command'] == manual
+            assert marker.read_text().splitlines() == ['--version', '--help'] * 2
             path.unlink()
             assert client.get('/api/setup/status').json().get('manual_command') is None

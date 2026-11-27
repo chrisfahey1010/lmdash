@@ -22,6 +22,7 @@ def assemble(settings: Settings):
     from .library import Library
     from .maya import Maya
     from .runs import Runs, run_port_claimed
+    from .setup import _raw, _snapshot
     from .setup_dashboard import SetupDashboard
     from .strata import Strata
     from .supervisor import Supervisor
@@ -33,7 +34,14 @@ def assemble(settings: Settings):
     lib = Library(settings.data / "library.sqlite3", settings.root, **llama_policy)
     if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.models():
         lib.scan()
-    llama = LlamaCpp(lib, settings.binary, **llama_policy)
+    paths = ProfilePaths(settings.config_path, settings.data, settings.state)
+
+    def current_registration():
+        current = Settings.parse(paths, _raw(_snapshot(paths)))
+        return None if current.legacy else current.registered_llama_binary
+
+    llama = LlamaCpp(lib, settings.binary, **llama_policy,
+                     current_registration=None if settings.legacy else current_registration)
     engines: list[Engine] = [llama]
     if settings.strata_binary is not None:
         engines.append(Strata(settings.strata_binary, config_dir=settings.state / "strata-configs"))
@@ -41,7 +49,7 @@ def assemble(settings: Settings):
         engines.append(Maya(settings.maya_root, config_dir=settings.state / "maya-configs"))
     supervisor = Supervisor.detect()
     setup = SetupDashboard(
-        paths=ProfilePaths(settings.config_path, settings.data, settings.state),
+        paths=paths,
         port=settings.port, library=lib, llama=llama, supervisor=supervisor, boot_settings=settings,
         install_kind='bundle' if (ROOT / 'release.json').is_file() else 'source',
         run_port_claimed=lambda port: run_port_claimed(settings.state, port),

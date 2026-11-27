@@ -76,7 +76,10 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
   const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
   const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
   useLayoutEffect(()=>{title.current?.focus();},[]);
-  const engineReady=data?.engine.state==='available',modelReady=data?.model.state==='available';
+  const engineReady=data?.engine.state==='available'&&data.engine.reason==='engine_capabilities_verified';
+  const existingEngine=data?.legacy&&data.engine.reason==='legacy_engine_configured';
+  const unchecked=data?.engine.reason==='engine_registered_unchecked';
+  const modelReady=data?.model.state==='available';
 
   async function check(candidate?:string){
     if(busy)return;
@@ -84,7 +87,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
     try{
       if(candidate!==undefined){
         const {engine}=await onUseEngine(candidate);
-        if(engine.state==='available')setNotice('Engine check complete.');
+        if(engine.state==='available'&&engine.reason==='engine_capabilities_verified')setNotice('Engine check complete.');
         else setIssue(engineRegistrationIssue(engine.reason));
       }else{await onCheck();setNotice('Setup and model library checked.');}
     }catch(e){setIssue(errorText(e));}
@@ -96,14 +99,15 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
     {data&&<ol className="setup-steps">
       <li>
-        <h4>{engineReady?'Engine ready':'Get llama.cpp'}</h4>
-        {engineReady?<p>LMDash can use llama.cpp.</p>:<>
+        <h4>{engineReady?'Engine ready':existingEngine?'Existing engine configuration':unchecked?'Engine registered — not checked':'Get llama.cpp'}</h4>
+        {engineReady?<p>The selected llama.cpp binary passed the compatibility check.</p>:<>
+          {existingEngine&&<p>You can keep using your existing launch configuration.</p>}
           {data.engine.candidates.length>0?<>
-            <p>LMDash found a possible engine. Choose one to check and register it.</p>
+            <p>{unchecked?'Check the configured binary before previewing or starting a model.':'Choose a candidate to check its compatibility.'}</p>
             <ul className="setup-candidates">{data.engine.candidates.map(({id,label})=><li key={id}>
-              <span>{label}</span><button aria-disabled={busy} aria-description={label} onClick={()=>{if(!busy){recheck.current?.focus();void check(id);}}}>Use this engine</button>
+              <span>{label}</span><button aria-disabled={busy} aria-description={label} onClick={()=>{if(!busy){recheck.current?.focus();void check(id);}}}>{id==='configured'?'Check engine compatibility':'Use this engine'}</button>
             </li>)}</ul>
-          </>:<>
+          </>:!existingEngine&&<>
             {data.engine.state==='unsupported'&&<p>This engine cannot be used here. Check the build and platform before trying again.</p>}
             {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
             <EngineRecipe/>
@@ -124,7 +128,7 @@ function LocalModel({data,error,canScan,canPreview,locked,onCheck,onUseEngine,on
       <li>
         <h4>{data.supervisor.available?'Preview & launch':'Start the server in a terminal'}</h4>
         {!data.supervisor.available&&<p>Managed Start/Stop is unavailable in this session. You can still start a server yourself and connect without giving LMDash control.</p>}
-        {!engineReady||!modelReady?<p>Add the engine and model file first, then choose <strong>Check again</strong>.</p>:data.supervisor.available?
+        {!(engineReady||existingEngine&&data.supervisor.available)||!modelReady?<p>Add a model file and check engine compatibility before starting a model.</p>:data.supervisor.available?
           <>
             <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
             <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>

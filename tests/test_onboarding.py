@@ -125,9 +125,8 @@ def exercise_engine_guide(commands, tmp_path, env, cwd, config, url, cli):
     }
     folder = tmp_path / 'custom engine with spaces'
     folder.mkdir(mode=0o700)
-    binary = fake_build(folder / 'llama-server', CORE_FLAGS)
     marker = folder / 'calls'
-    binary.write_text(binary.read_text().replace('import sys\n', f'import sys\nopen({str(marker)!r}, "a").write(" ".join(sys.argv[1:])+"\\n")\n'))
+    binary = fake_build(folder / 'llama-server', CORE_FLAGS, marker=marker)
     before = config.read_bytes()
     plan = json.loads(run_setup_example(commands['plan'], "'/absolute/path/to/llama-server'", binary, env, cwd))
     assert config.read_bytes() == before and not marker.exists()
@@ -140,6 +139,7 @@ def exercise_engine_guide(commands, tmp_path, env, cwd, config, url, cli):
 
 
 @built_assets
+@pytest.mark.skipif(os.environ.get('LMDASH_BROWSER_SMOKE') != '1', reason='Opt in to production Chromium smoke')
 def test_source_setup_uses_checkout_cli(tmp_path):
     env = private_profile(tmp_path)
     # Discovery is relative to the running app, not the caller's working directory.

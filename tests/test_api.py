@@ -203,6 +203,8 @@ def test_model_preview_and_launch_refuse_an_explicit_integration_port(tmp_path, 
     backend.runs.launch = lambda *args, **kwargs: launched.append(args) or {'state': 'loading'}
     with TestClient(create_app(backend=backend, port=dashboard, setup=backend.setup),
                     base_url=f'http://127.0.0.1:{dashboard}', headers={'X-LMDash-Request': '1'}) as client:
+        checked = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+        assert checked.is_success and checked.json()['engine']['reason'] == 'engine_capabilities_verified'
         body = {'model_id': model['id'], 'options': dict(BASIC, port=integration)}
         for route in ('preview', 'launch'):
             response = client.post('/api/' + route, json=body)

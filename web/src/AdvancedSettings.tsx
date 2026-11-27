@@ -19,15 +19,16 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   return '';
 }
 
-type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean};
+type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean};
 const basename=(path:string)=>path.split('/').at(-1)||path;
 
-export default function AdvancedSettings({model,options:o,edit,issue,locked,refresh,basic}:Props){
+export default function AdvancedSettings({model,options:o,edit,issue,previewBlock,locked,refresh,basic}:Props){
   const heading=useId(),projectorHelp=useId(),budgetHelp=useId();
   const key=JSON.stringify(o);
   const [result,setResult]=useState<{key:string;model:LlamaModel;value?:Preview;error?:string}|null>(null);
   const [scanning,setScanning]=useState(false),[scanIssue,setScanIssue]=useState(''),[scanNote,setScanNote]=useState('');
   useEffect(()=>{
+    if(previewBlock){setResult(null);return;}
     if(issue)return;
     const ctrl=new AbortController();
     const timer=setTimeout(async()=>{
@@ -35,7 +36,7 @@ export default function AdvancedSettings({model,options:o,edit,issue,locked,refr
       catch(e){if(!ctrl.signal.aborted)setResult({key,model,error:errorText(e)});}
     },180);
     return()=>{clearTimeout(timer);ctrl.abort();};
-  },[key,model,issue]);
+  },[key,model,issue,previewBlock]);
   const current=result?.key===key&&result.model===model?result:null;
   const command=issue?'':current?.value?.command??'';
   async function rescan(){
@@ -61,6 +62,6 @@ export default function AdvancedSettings({model,options:o,edit,issue,locked,refr
     <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div></fieldset>
     <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}<label className="field">GPU layers<input value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>{num('draft_max','Draft maximum','1')}</div></fieldset>
     <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
-    <ExactCommand command={command} issue={issue||current?.error}/>
+    {previewBlock?<p className="field-help">{previewBlock}</p>:<ExactCommand command={command} issue={issue||current?.error}/>}
   </section>;
 }

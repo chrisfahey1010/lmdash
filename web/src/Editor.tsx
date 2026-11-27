@@ -28,6 +28,8 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
     &&sameOptions(options,{...fallback,...configuration.options});
   const edit=(delta:Partial<Options>)=>setOptions(o=>o?{...o,...delta}:o);
   const issue=options?optionIssue(options,model,engine):'';
+  const previewBlock=engine.basic?(libraryError?'Library status is stale. Refresh the model library.':
+    !engine.available?'Check engine compatibility in Help → Setup to preview the command.':''):'';
   const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file, then add it again or scan the configured folder.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'','llama.cpp',observedPort);
   const saveBlock=issue||(!model.available?'This model file is unavailable.':!engine.available?'llama-server is unavailable.':'');
   const mtpSupport=model.mtp==='present'&&engine.mtp;
@@ -72,7 +74,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
       </div>
     </div><p id={modeHelp} className="field-help">{engine.basic?'Engine default leaves the setting unchanged. ':''}Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
     <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':!engine.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p></div>
-    <AdvancedSettings options={options} model={model} edit={edit} issue={issue} locked={locked} refresh={refreshModel} basic={!!engine.basic}/></>}
+    <AdvancedSettings options={options} model={model} edit={edit} issue={issue} previewBlock={previewBlock} locked={locked} refresh={refreshModel} basic={!!engine.basic}/></>}
     </div><LaunchBar run={run} port={options?.port??''} block={controlIssue||block} disabled={!options||locked} unchanged={!!unchanged} onLaunch={()=>options&&onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options:{...options},preset_id:presetId||null})}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||saveBlock)&&<Alert>{saveError||saveBlock}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saving||!name.trim()||!!saveBlock}><Save/> Save as new preset</button></div></form></Modal>}</>;
 }

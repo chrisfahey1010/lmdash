@@ -25,8 +25,8 @@ from .services import (LEGACY_SERVICE_IDS, LEGACY_SOCKET_ID, PRIVATE_SOCKET_ID, 
 from .settings import (PUBLIC_SERVICES, FileSnapshot, ProfilePaths, PublicService, ReservationBusy, Settings,
                        UnsafeProfile, locked_config, locked_reservations, merge_config, publish_private,
                        read_config_file, validate_port)
-from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, _raw, _snapshot, apply, engine_candidates, plan,
-                    plan_engine_candidate)
+from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, _candidate_paths, _raw, _snapshot, apply,
+                    engine_candidates, plan, plan_engine_candidate)
 from .supervisor import Supervisor
 
 
@@ -112,7 +112,6 @@ class SetupDashboard:
         self._run_port_claimed = run_port_claimed
         self._saved_observation: Observation | None = None
         self._integration_checks: dict[PublicService, dict] = {}
-        self._verified_engine: tuple | None = None
         self._manual: _ManualPreview | None = None
         self._transaction = Lock()
         self._action_key = secrets.token_bytes(32)
@@ -377,20 +376,26 @@ class SetupDashboard:
         if candidate_id not in _CANDIDATE_LABELS:
             raise ValueError('Choose a listed engine candidate.')
         with self._transaction:
+            attempted = _candidate_paths(self._settings()).get(candidate_id)
             proposed = plan_engine_candidate(candidate_id, paths=self.paths)
+            if proposed.plan_id is not None:
+                attempted = Path(proposed.checks['change_llama_binary'].details['after'])
             result = self._apply(proposed)
             if result.status != 'ok':
+                self.llama.forget_confirmation(attempted)
                 check = next(iter(result.checks.values()))
                 return self._status(engine_issue=check)
-            selected = proposed.checks['change_llama_binary'].details['after']
-            deployed = self._settings().binary
-            if deployed != Path(selected):
-                return self._status(engine_issue=Check('conflict', 'plan_stale'))
-            self.llama.binary = deployed
+            settings = self._settings()
+            deployed = settings.registered_llama_binary
             verified = result.checks.get('llama_binary')
-            if verified is not None and verified.status == 'available':
-                self._verified_engine = _engine_identity(deployed)
-            self._prepare_manual(self._settings())
+            checked = verified.confirmation if verified else None
+            if checked is None or deployed != checked.path:
+                self.llama.forget_confirmation(attempted)
+                return self._status(engine_issue=Check('conflict', 'plan_stale'))
+            if not self.llama.accept_confirmation(checked.path, checked):
+                self.llama.forget_confirmation(attempted)
+                return self._status(engine_issue=Check('conflict', 'engine_candidate_changed'))
+            self._prepare_manual(settings)
             return self._status()
 
     def indexed_models_changed(self) -> None:
@@ -411,8 +416,9 @@ class SetupDashboard:
             return
         self._manual = None
         binary = settings.binary
-        if (self.supervisor.available or not self.llama.basic or binary is None
-                or self.llama.binary != binary or binary != settings.data / _STARTER_BINARY):
+        checked = self.llama.confirmed()
+        if (self.supervisor.available or not self.llama.basic or binary is None or checked is None or binary != checked.path
+                or binary != settings.data / _STARTER_BINARY):
             return
         identity = _engine_identity(binary)
         if identity is None or not _matches_asset(binary, _STARTER_ENGINE):
@@ -434,7 +440,9 @@ class SetupDashboard:
 
     def _manual_command(self, settings: Settings) -> str | None:
         manual = self._manual
-        if (manual is not None and manual.binary == _engine_identity(settings.binary)
+        checked = self.llama.confirmed() if manual is not None else None
+        if (manual is not None and checked is not None and checked.path == settings.binary
+                and manual.binary == _engine_identity(settings.binary)
                 and not self._reserved(manual.port, settings)
                 and files_current(manual.signatures)):
             return manual.command
@@ -451,13 +459,14 @@ class SetupDashboard:
             reason = engine_issue.reason
         elif configured is not None and configured.status != 'candidate':
             state, reason = configured.status, configured.reason
-        elif configured is not None and settings.binary is not None and settings.binary == self.llama.binary:
-            # A locally selected path is an explicit registration, not a newly
-            # discovered binary. Do not run even this binary on guide reads.
-            registered = _engine_identity(settings.binary)
-            state = 'available'
-            reason = ('engine_capabilities_verified' if registered and registered == self._verified_engine
-                      else 'engine_registered')
+        elif configured is not None:
+            checked = self.llama.confirmed()
+            if checked is not None and checked.path == settings.registered_llama_binary:
+                state, reason = 'available', 'engine_capabilities_verified'
+            elif settings.legacy and settings.binary == self.llama.binary:
+                state, reason = 'available', 'legacy_engine_configured'
+            else:
+                state, reason = 'candidate', 'engine_registered_unchecked'
         elif candidates:
             state, reason = 'candidate', 'engine_candidate_found'
         elif (settings.legacy and settings.binary is not None and os.access(settings.binary, os.X_OK)
@@ -475,7 +484,7 @@ class SetupDashboard:
                       'reason': 'gguf_available' if model_available else 'gguf_not_configured'},
             'supervisor': self.supervisor.describe(),
             'observation': self._observation(settings),
-            'manual_command': self._manual_command(settings),
+            'manual_command': self._manual_command(settings) if reason == 'engine_capabilities_verified' else None,
         }
 
     def status(self) -> dict:

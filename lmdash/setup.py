@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Literal, cast
 
-from .engine import supports_basic_cpu_launch
+from .engine import EngineConfirmation, file_identity, parse_capabilities, supports_basic_cpu_launch
 from .runs import run_port_claimed
 from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, ReservationBusy, Settings,
                        locked_config, locked_reservations, merge_config, profile_directory, publish_private,
@@ -39,6 +39,7 @@ class Check:
     action: str | None = None
     details: dict = field(default_factory=dict, repr=False)
     values: dict[str, int | None] | None = None
+    confirmation: EngineConfirmation | None = field(default=None, repr=False)
 
     def public(self, *, details: bool = False) -> dict:
         out = {'status': self.status, 'reason': self.reason, 'action': self.action}
@@ -217,11 +218,7 @@ def _inspect_binary(binary: Path) -> tuple[Check, Path | None, tuple[int, ...] |
         return Check('needs_input', 'engine_candidate_unexecutable', 'choose_engine', details), None, None
     if not stat.S_ISREG(info.st_mode) or info.st_mode & (stat.S_ISUID | stat.S_ISGID) or not os.access(path, os.X_OK):
         return Check('needs_input', 'engine_candidate_unexecutable', 'choose_engine', details), None, None
-    return Check('candidate', 'engine_candidate_found', 'validate_engine_on_apply', details), path, _engine_identity(info)
-
-
-def _engine_identity(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size)
+    return Check('candidate', 'engine_candidate_found', 'validate_engine_on_apply', details), path, file_identity(info)
 
 
 def _safe_engine_path(path: Path, *, owner: int | None) -> bool:
@@ -321,7 +318,7 @@ def _confirm_binary(path: Path, identity: tuple[int, ...]) -> Check:
         # Pin the validated inode across subprocess creation, not just the path.
         fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
         try:
-            if _engine_identity(os.fstat(fd)) != identity or not same_candidate():
+            if file_identity(os.fstat(fd)) != identity or not same_candidate():
                 return changed()
             version = _engine_output(path, fd, '--version')
             if not same_candidate():
@@ -337,9 +334,10 @@ def _confirm_binary(path: Path, identity: tuple[int, ...]) -> Check:
         return Check('unsupported', 'engine_probe_timed_out', 'choose_engine')
     except (ValueError, subprocess.SubprocessError):
         return Check('unsupported', 'engine_candidate_unsupported', 'choose_engine')
-    if not supports_basic_cpu_launch(version, help_text):
+    caps = parse_capabilities(version, help_text)
+    if not supports_basic_cpu_launch(caps):
         return Check('unsupported', 'engine_candidate_unsupported', 'choose_engine')
-    return Check('available', 'engine_capabilities_verified')
+    return Check('available', 'engine_capabilities_verified', confirmation=EngineConfirmation(path, identity, caps))
 
 
 def _check_choices(choices: SetupChoices, settings: Settings) -> dict[str, Check]:

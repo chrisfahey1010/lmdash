@@ -47,7 +47,9 @@ jobs:
       - name: Verify the production API and built UI together
         env:
           LMDASH_BROWSER_SMOKE: '1'
-        run: .venv/bin/pytest -qs tests/test_onboarding.py::test_blank_profile_starts_without_scanning_or_probing
+        run: |
+          .venv/bin/pytest -qs tests/test_onboarding.py::test_blank_profile_starts_without_scanning_or_probing \
+            tests/test_onboarding.py::test_source_setup_uses_checkout_cli
       - name: Build and verify candidate
         env:
           CANDIDATE_TAG: ${{ inputs.tag || github.ref_name }}

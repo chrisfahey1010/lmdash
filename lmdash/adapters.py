@@ -4,11 +4,12 @@ import json
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
-from .engine import build_argv, capabilities
+from .engine import EngineConfirmation, build_argv, capabilities
 
 LLAMA_CPP = 'llama.cpp'
+_CHECK_REQUIRED = 'Check engine compatibility in Help → Setup before previewing or launching.'
 
 
 def _llama_incompatibility(architecture, engine):
@@ -81,28 +82,66 @@ class LlamaCpp:
     id = LLAMA_CPP
 
     def __init__(self, library, binary, *, basic: bool = False, default_port: int = 8080,
-                 build=None, probe=capabilities):
+                 build=None, probe=capabilities, current_registration: Callable[[], Path | None] | None = None):
         self.library, self.binary = library, binary
         self.basic, self.default_port = basic, default_port
         self.build = build if build is not None else partial(build_argv, basic=basic, default_port=default_port)
         self.probe = probe
+        self._current_registration = current_registration
+        self._confirmation: EngineConfirmation | None = None
+
+    def accept_confirmation(self, binary: Path, confirmation: EngineConfirmation) -> bool:
+        if not confirmation.matches(binary):
+            return False
+        self.binary, self._confirmation = binary, confirmation
+        return True
+
+    def forget_confirmation(self, binary: Path | None) -> None:
+        if self._confirmation is not None and self._confirmation.path == binary:
+            self._confirmation = None
+
+    def confirmed(self) -> EngineConfirmation | None:
+        checked = self._confirmation
+        if checked is None:
+            return None
+        if self._current_registration is not None:
+            try:
+                if self._current_registration() != checked.path:
+                    return None
+            except (OSError, RuntimeError, ValueError):
+                return None
+        return checked if checked.matches(self.binary) and self._confirmation is checked else None
 
     def describe(self):
         if self.binary is None:
             info = {'available': False, 'version': None, 'detail': 'No llama.cpp executable configured.'}
-        else:
+        elif self._current_registration is None:
             info = self.probe(self.binary)
+        elif checked := self.confirmed():
+            info = checked.capabilities.describe(verified=True)
+        else:
+            info = {'available': False, 'version': None, 'detail': _CHECK_REQUIRED}
         return {**info, 'basic': True, 'default_port': self.default_port} if self.basic else info
 
     def models(self):
         return self.library.models()
 
     def spec(self, model, options):
-        if self.binary is None:
+        binary = self.binary
+        if binary is None:
             raise ValueError('No llama.cpp executable configured.')
-        if model.get('architecture') == 'inkling2' and (reason := _llama_incompatibility('inkling2', self.describe())):
+        checked = self.confirmed() if self._current_registration is not None else None
+        if self._current_registration is not None and checked is None:
+            raise ValueError(_CHECK_REQUIRED)
+        if (model.get('architecture') == 'inkling2' and
+                (reason := _llama_incompatibility('inkling2', checked.capabilities.describe() if checked else self.describe()))):
             raise ValueError(reason)
-        argv = self.build(self.binary, model, options)
+        if checked is None:
+            argv = self.build(binary, model, options)
+        else:
+            argv = self.build(checked.path, model, options, checked=checked)
+            if self.confirmed() is not checked:
+                raise ValueError(_CHECK_REQUIRED)
         return LaunchSpec(self.id, argv, argv[argv.index('--alias') + 1], int(options.get('port', self.default_port)))
 
 

@@ -28,6 +28,45 @@ def _help_options(output: str) -> tuple[set[str], bool]:
     return flags, mtp_type and '--spec-draft-n-max' in flags
 
 
+class LlamaCapabilities(NamedTuple):
+    version: str
+    flags: tuple[str, ...]
+    mtp: bool
+
+    def describe(self, *, verified: bool = False) -> dict:
+        version = self.version
+        if verified and not re.fullmatch(r'version: (?:\d+\.\d+\.\d+(?:-dev)? )?\(build \d+, commit [0-9a-f]+\)', version):
+            # A fork may print arbitrary text in --version. Never pass it through
+            # to a fresh dashboard; keep the original only for internal policy.
+            version = ''
+        return dict(available=True, version=version, flags=list(self.flags), mtp=self.mtp,
+                    reasoning_effort='--reasoning-effort' in self.flags)
+
+
+def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabilities:
+    flags, mtp = _help_options(help_output)
+    return LlamaCapabilities(_version_line(version_output), tuple(sorted(flags)), mtp)
+
+
+def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+class EngineConfirmation(NamedTuple):
+    path: Path
+    identity: tuple[int, ...]
+    capabilities: LlamaCapabilities
+
+    def matches(self, binary: Path | None) -> bool:
+        if self.path != binary:
+            return False
+        try:
+            return (self.path.resolve(strict=True) == self.path
+                    and tuple(file_signature(self.path)) == self.identity)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+
 @lru_cache(maxsize=16)
 def _probe(path, fingerprint):
     """Cache successful probes by executable identity, not just the pathname."""
@@ -37,11 +76,10 @@ def _probe(path, fingerprint):
                                 timeout=6, check=True, text=True, errors='replace')
         return result.stdout
 
-    version = _version_line(run('--version'))
-    flags, mtp = _help_options(run('--help'))
-    if not flags or not version:
+    result = parse_capabilities(run('--version'), run('--help'))
+    if not result.flags or not result.version:
         raise ValueError('llama-server returned no recognizable version or option declarations.')
-    return version, tuple(sorted(flags)), mtp
+    return result
 
 
 def capabilities(binary: Path) -> dict:
@@ -50,9 +88,7 @@ def capabilities(binary: Path) -> dict:
         st = path.stat()
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError('Not an executable file.')
-        version, flags, mtp = _probe(str(path), (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size))
-        return dict(available=True, version=version, mtp=mtp, flags=list(flags),
-                    reasoning_effort='--reasoning-effort' in flags)
+        return _probe(str(path), file_identity(st)).describe()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return dict(available=False, version='', mtp=False, flags=[], reasoning_effort=False,
                     error=f'Cannot probe llama-server at {binary}: {exc}')
@@ -125,7 +161,7 @@ def file_signature(path):
     st = Path(path).stat()
     if not stat.S_ISREG(st.st_mode):
         raise ValueError('not a regular file')
-    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+    return list(file_identity(st))
 
 
 def files_current(signatures):
@@ -196,12 +232,11 @@ def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | 
     yield _BasicFlag('disable bundled web UI', ('--no-webui', '--no-ui'), required=False)
 
 
-def supports_basic_cpu_launch(version_output: str, help_output: str) -> bool:
+def supports_basic_cpu_launch(caps: LlamaCapabilities) -> bool:
     """Check an approved probe's output against the basic text-only CPU policy."""
-    version = _version_line(version_output)
-    flags, _ = _help_options(help_output)
-    policy = _basic_flags(pinned=version == STARTER_VERSION, cpu=True, text_only=True)
-    return bool(version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
+    flags = set(caps.flags)
+    policy = _basic_flags(pinned=caps.version == STARTER_VERSION, cpu=True, text_only=True)
+    return bool(caps.version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
 
 
 def _basic_argv(executable, model, o, caps):
@@ -270,13 +305,17 @@ def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str
 
 
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
-               default_port: int = 8080) -> list[str]:
+               default_port: int = 8080, checked: EngineConfirmation | None = None) -> list[str]:
     o = validate_options(options, basic=basic, default_port=default_port)
     _validate_model_files(model, o)
-    caps = capabilities(binary)
-    if not caps['available']:
-        raise ValueError(caps['error'])
-    executable = str(Path(binary).expanduser().resolve())
+    if checked is not None:
+        caps = checked.capabilities.describe()
+        executable = str(checked.path)
+    else:
+        caps = capabilities(binary)
+        if not caps['available']:
+            raise ValueError(caps['error'])
+        executable = str(Path(binary).expanduser().resolve())
     if basic:
         return _basic_argv(executable, model, o, caps)
     argv = [executable, '-m', model['path'], '--alias', o['alias'],

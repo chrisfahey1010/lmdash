@@ -66,7 +66,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
           setup.engine=engineFailure;
           return route.fulfill({status:200,json:setup});
         }
-        setup.engine={state:'available',reason:'usable_engine',candidates:[]};
+        setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
         dashboard.engine.available=true;
         return route.fulfill({json:setup});
       }
@@ -75,7 +75,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   });
   if(!legacy){
     dashboard.models=model?[small]:[];dashboard.services=[];dashboard.engine.available=engine;
-    if(engine)setup.engine={state:'available',reason:'usable_engine',candidates:[]};
+    if(engine)setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
   return {dashboard,setup,requests,setupPosts,libraryPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
@@ -278,6 +278,44 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await expect(setup.getByRole('button',{name:'Preview & launch'})).toHaveCount(0);
   expect(f.setupPosts).toEqual([]);
   expect(f.requests.filter(request=>request.startsWith('Network:'))).toEqual([]);
+});
+
+test('checks a configured engine explicitly and enables preview without reloading',async({page})=>{
+  const f=await setupFixture(page,{model:true});
+  const configured={id:'configured',label:'Locally configured llama.cpp'};
+  const unchecked:SetupStatus['engine']={state:'candidate',reason:'engine_registered_unchecked',candidates:[configured]};
+  f.setup.engine=unchecked;
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const setup=guide(page);
+  const check=setup.getByRole('button',{name:'Check engine compatibility'});
+  const recheck=setup.getByRole('button',{name:'Check again'});
+  await expect(setup.getByRole('heading',{name:'Engine registered — not checked'})).toBeVisible();
+  await expect(page.getByText(/Help → Setup/).first()).toBeVisible();
+  await recheck.click();
+  await expect(setup.getByText('Setup and model library checked.')).toBeVisible();
+  expect(f.requests).not.toContain('POST /api/preview');
+  expect(f.setupPosts.map(post=>post.path)).toEqual(['/api/setup/recheck']);
+
+  f.failEngine({state:'unsupported',reason:'engine_candidate_unsupported',candidates:[configured]});
+  await check.press('Enter');
+  await expect(setup.getByRole('alert')).toContainText('did not pass the llama.cpp compatibility check');
+  await expect(recheck).toBeFocused();
+  await expect(check).toBeEnabled();
+
+  f.failEngine(null);
+  await check.press('Space');
+  await expect(setup.getByRole('heading',{name:'Engine ready'})).toBeVisible();
+  await expect.poll(()=>f.requests.filter(request=>request==='POST /api/preview').length).toBeGreaterThan(0);
+  expect(f.setupPosts.slice(1).map(post=>post.body)).toEqual([{candidate_id:'configured'},{candidate_id:'configured'}]);
+
+  f.setup.engine=unchecked;
+  f.dashboard.engine.available=false;
+  await recheck.click();
+  await expect(setup.getByRole('heading',{name:'Engine registered — not checked'})).toBeVisible();
+  await expect(page.getByText(/Help → Setup/).first()).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Exact command',exact:true})).toHaveCount(0);
 });
 
 for(const kind of ['source','bundle'] as const)test(`${kind} setup shows the commands for its installed CLI`,async({page})=>{
