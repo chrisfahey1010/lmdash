@@ -125,6 +125,19 @@ test('existing users open Setup on demand and can skip and resume using the keyb
   await expect(guide(page)).toBeVisible();
 });
 
+test('Help shows a read-only explanation for an existing unsafe-to-edit config',async({page})=>{
+  const f=await setupFixture(page,{legacy:true});
+  Object.assign(f.setup,{config_read_only:true});
+  await page.goto('/');
+  await page.getByRole('button',{name:'Help',exact:true}).click();
+  await page.getByRole('button',{name:'Setup',exact:true}).click();
+  await expect(guide(page).getByText(/Setup can’t safely edit this configuration/)).toBeVisible();
+  await expect(guide(page).getByRole('button',{name:'Connect a running server'})).toHaveCount(0);
+  await expect(guide(page).getByRole('button',{name:'Run a model on this computer'})).toHaveCount(0);
+  await guide(page).getByRole('button',{name:'Skip for now'}).click();
+  await expect(page.getByRole('button',{name:'Help',exact:true})).toBeFocused();
+});
+
 test('a fresh user who skips can resume even after a reload',async({page})=>{
   await setupFixture(page);
   await page.goto('/');

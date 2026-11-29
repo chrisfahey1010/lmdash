@@ -1,6 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Box,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type Status,type StrataModel} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,launchSupervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
@@ -104,7 +104,7 @@ export default function Dashboard(){
   },[notice]);
   const run=status.data?.run??null;
   const observedPort=status.data?.observation?.port;
-  const controlIssue=supervisorIssue(status.data?.supervisor);
+  const controlIssue=launchSupervisorIssue(status.data?.supervisor);
   const sources=lib.data?.models??[],entries=catalogEntries(lib.data);
   const defaultSource=choose(sources,null);
   const entry=entries.find(e=>e.id===last||includesTarget(e,last))??entries.find(e=>includesTarget(e,defaultSource));
@@ -137,7 +137,7 @@ export default function Dashboard(){
   async function checkedRun(old:Run,target:LaunchTarget){
     const {run:current,supervisor,observation}=await status.refresh();
     if(!sameRun(old,current))throw new Error(RUN_CHANGED);
-    const block=supervisorIssue(supervisor)||runtimeIssue(current,target.port,target.request.engine,observation?.port);
+    const block=launchSupervisorIssue(supervisor)||runtimeIssue(current,target.port,target.request.engine,observation?.port);
     if(block)throw new Error(block);
     return current;
   }
@@ -201,6 +201,8 @@ export default function Dashboard(){
       const s=await (a.kind==='service'?status.refreshCurrent():status.refresh());
       let notice:string;
       if(a.kind==='restore'){
+        const issue=launchSupervisorIssue(s.supervisor);
+        if(issue)throw new Error(issue);
         const saved=recoverable(s.run);
         if(!sameRun(a.run,s.run)||!saved||saved.name!==a.previous.name||saved.port!==a.previous.port||saved.engine!==a.previous.engine)throw new Error(RUN_CHANGED);
         await api('/restore',{expected_run_id:a.run.run_id});

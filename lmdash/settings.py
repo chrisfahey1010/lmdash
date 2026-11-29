@@ -206,6 +206,10 @@ def read_config_file(path: Path | str, *, directory: int | None = None,
         fd = os.open(path, flags, dir_fd=directory)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        if directory is not None and exc.errno == errno.ELOOP:
+            raise UnsafeProfile('Setup cannot edit a symbolic link used as config.toml.') from exc
+        raise
     with os.fdopen(fd, 'rb') as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode) or (directory is not None and (

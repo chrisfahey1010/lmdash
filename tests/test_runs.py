@@ -353,6 +353,31 @@ def run_manager(tmp_path, port, monkeypatch):
     return runs.Runs(tmp_path / 'state', port, legacy_observation=False, reservation_check=lambda _: False), manager
 
 
+def test_upgrade_keeps_legacy_run_lock_and_tightens_only_on_control(run_manager, port, monkeypatch):
+    from lmdash.runs import Runs
+    from lmdash.supervisor import Supervisor
+
+    runs, manager = run_manager
+    old = runs.launch([sys.executable], 'existing run', port)
+    lock = runs.state_dir / 'run.lock'
+    lock.chmod(0o644)
+    before = lock.stat()
+    upgraded = Runs(runs.state_dir, port, legacy_observation=True,
+                    supervisor=Supervisor('literal_argv_unsupported'))
+    assert upgraded.status()['run_id'] == old['run_id']
+    assert lock.stat().st_mode == before.st_mode
+
+    def stop_owned(record):
+        assert record['id'] == old['run_id']
+        info = lock.stat()
+        assert (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+        assert info.st_mode & 0o777 == 0o600
+        manager.props = {}
+
+    monkeypatch.setattr(upgraded, '_stop_owned', stop_owned)
+    assert upgraded.stop(old['run_id'])['state'] == 'idle'
+
+
 def test_clean_exit_releases_port_claim_without_writing_status(run_manager, port):
     from lmdash.runs import Runs
 

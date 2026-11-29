@@ -72,16 +72,20 @@ class Supervisor:
 
     @property
     def available(self) -> bool:
+        return self.reason != 'user_manager_unavailable'
+
+    @property
+    def launch_available(self) -> bool:
         return self.reason is None
 
     def describe(self) -> dict:
         return {'available': self.available, 'reason': self.reason}
 
-    def require(self) -> None:
+    def require(self, *, launch: bool = False) -> None:
         if self.reason == 'user_manager_unavailable':
             raise RuntimeError('Managed Start/Stop requires a working systemd user manager.')
-        if self.reason == 'literal_argv_unsupported':
-            raise RuntimeError('Managed Start/Stop requires systemd-run with literal argument support.')
+        if launch and self.reason == 'literal_argv_unsupported':
+            raise RuntimeError('Managed model launch requires systemd-run with literal argument support.')
 
     @classmethod
     def detect(cls):

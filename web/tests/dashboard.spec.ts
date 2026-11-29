@@ -32,6 +32,21 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   expect(f.posts.every(p=>p.marker==='1'&&p.content==='application/json')).toBeTruthy();
 });
 
+test('older systemd prevents model launch but preserves Stop for the owned run',async({page})=>{
+  const f=await fixture(page);f.run={...active};
+  await page.route('**/api/status',route=>route.fulfill({json:{run:f.run,services:f.services,gpu:null,
+    supervisor:{available:true,reason:'literal_argv_unsupported'}}}));
+  await page.goto('/');
+  await expect(page.getByRole('region',{name:'Active runtime'}).getByText(/systemd-run lacks literal argument support/)).toBeVisible();
+  await page.getByRole('button',{name:'Stop model'}).click();
+  await page.getByRole('button',{name:'Confirm stop'}).click();
+  await expect(page.getByRole('heading',{name:'No model running'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  expect(f.posts.filter(post=>['/stop','/launch','/restore'].includes(post.url)).map(post=>[post.url,post.data])).toEqual([
+    ['/stop',{expected_run_id:'owned-42'}]
+  ]);
+});
+
 test('refreshes projectors inline without discarding edits or selecting a file automatically',async({page})=>{
   const f=await fixture(page);await page.goto('/');
   await page.getByRole('button',{name:new RegExp(large.name)}).click();

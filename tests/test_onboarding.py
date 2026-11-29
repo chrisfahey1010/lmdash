@@ -291,6 +291,38 @@ def test_foreground_mutation_routes_cannot_control_workloads(tmp_path):
         assert list((Path(env['XDG_STATE_HOME']) / 'lmdash').iterdir()) == []
 
 
+def test_old_systemd_disables_launch_and_restore_but_keeps_existing_controls(monkeypatch):
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from lmdash.api import create_app
+    from lmdash import supervisor
+
+    monkeypatch.setattr(supervisor._listener_metadata, 'user_systemctl',
+                        lambda *_, **__: SimpleNamespace(returncode=0, stdout='254'))
+    monkeypatch.setattr(supervisor, '_output', lambda _: 'systemd-run --help')
+    manager = supervisor.Supervisor.detect()
+    seen = []
+    run_id = 'a' * 32
+    row = {'id': 'comfyui', 'actions': ['stop']}
+    runs = SimpleNamespace(supervisor=manager, status=lambda: {'managed': True},
+                           stop=lambda expected: seen.append(('stop', expected)) or {'stopped': True})
+    backend = SimpleNamespace(runs=runs, services=lambda: [row], gpu=lambda: None,
+                              control=lambda name, verb: seen.append((name, verb)) or row)
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://127.0.0.1:7878',
+                    headers={'X-LMDash-Request': '1'}) as client:
+        status = client.get('/api/status').json()
+        assert status['supervisor'] == {'available': True, 'reason': 'literal_argv_unsupported'}
+        assert status['services'] == [row]
+        for route, payload in [('/launch', {'model_id': 'fixture', 'options': {}}),
+                               ('/restore', {'expected_run_id': run_id})]:
+            response = client.post(f'/api{route}', json=payload)
+            assert response.status_code == 409 and 'literal argument' in response.json()['detail']
+        assert seen == []
+        assert client.post('/api/stop', json={'expected_run_id': run_id}).is_success
+        assert client.post('/api/services/comfyui/stop', json={}).is_success
+        assert seen == [('stop', run_id), ('comfyui', 'stop')]
+
+
 def test_supervisor_blocks_direct_run_mutations_before_touching_state(tmp_path):
     from lmdash.runs import Runs
     from lmdash.supervisor import Supervisor

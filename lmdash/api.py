@@ -160,9 +160,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise ValueError('Inference port is reserved for an optional integration.')
         return spec
 
-    def require_supervision():
+    def require_supervision(*, launch: bool = False):
         if supervisor := getattr(getattr(backend, 'runs', None), 'supervisor', None):
-            supervisor.require()
+            supervisor.require(launch=launch)
 
     def setup_controller():
         if setup is None:
@@ -291,7 +291,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post("/api/launch")
     def launch(data: Launch):
-        require_supervision()
+        require_supervision(launch=True)
         # Preview and execution share the same argv, including generated defaults.
         spec = command(data.model_id, data.options, data.engine)
         return backend.runs.launch(
@@ -307,7 +307,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post("/api/restore")
     def restore(data: Confirmation):
-        require_supervision()
+        require_supervision(launch=True)
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
             adapter = backend.engines.engine_for(saved.model_id)

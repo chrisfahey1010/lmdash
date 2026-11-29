@@ -99,6 +99,50 @@ def test_opening_guide_and_polling_do_not_scan_or_contact_an_occupied_default(pr
     assert list(settings.state.iterdir()) == []
 
 
+def test_linked_legacy_config_keeps_preview_and_refuses_setup_writes(profile, monkeypatch):
+    from lmdash.__main__ import assemble
+    from lmdash import setup_dashboard
+    from lmdash.settings import ProfilePaths
+
+    monkeypatch.setenv('PATH', os.defpath)
+    binary = fake_build(profile / 'llama-server')
+    root = profile / 'models'
+    gguf(root / 'Existing model.gguf')
+    path = ProfilePaths.load().config_path
+    target = profile / 'shared.toml'
+    reserved = spare_port()
+    raw = (f'model_root = "{root}"\nllama_binary = "{binary}"\ninference_port = {spare_port()}\n'
+           f'observe_llm_port = {reserved}\n').encode()
+    target.write_bytes(raw)
+    path.parent.mkdir(parents=True, mode=0o700)
+    path.symlink_to(target)
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    monkeypatch.setattr(setup_dashboard, 'services', lambda **_: [])
+    settings = Settings.load()
+    assert settings.legacy
+    backend = assemble(settings)
+    with TestClient(create_app(backend=backend, port=settings.port, setup=backend.setup),
+                    base_url=f'http://127.0.0.1:{settings.port}',
+                    headers={'X-LMDash-Request': '1'}) as client:
+        status = client.get('/api/setup/status')
+        assert status.is_success, status.text
+        assert status.json()['config_read_only'] is True
+        assert client.get('/api/status').json()['services_status'] == 'ready'
+        [model] = backend.library.models()
+        [preset] = backend.library.presets(model['id'])
+        preview = client.post('/api/preview', json={'model_id': model['id'],
+                              'options': {**preset['options'], 'port': settings.inference_port}})
+        assert preview.is_success, preview.text
+        assert preview.json()['port'] == settings.inference_port
+        blocked = client.post('/api/preview', json={'model_id': model['id'],
+                              'options': {**preset['options'], 'port': reserved}})
+        assert blocked.status_code == 422 and 'reserved' in blocked.json()['detail']
+        denied = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+        assert not denied.is_success
+        assert not (settings.state / 'setup-plans').exists()
+    assert path.is_symlink() and path.readlink() == target and target.read_bytes() == raw
+
+
 @contextmanager
 def model_api(payload):
     requests = []

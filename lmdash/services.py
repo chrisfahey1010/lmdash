@@ -19,7 +19,7 @@ from time import monotonic
 
 from . import _listener_metadata as metadata
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeReason, ProbeState, classify_listener, probe_metadata
-from .locks import private_lock_file
+from .locks import private_lock_file, privatize_legacy_lock
 from .runs import _bindable, _command, _json_get, _listeners, _owns_listeners, _show
 from .settings import (PrivateSocket, PublicService, legacy_integration_port, profile_directory,
                        require_outside_checkout, xdg)
@@ -572,7 +572,8 @@ def services(*, exclude=()) -> list[dict]:
     return [_inspect(i) for i in LEGACY_SERVICE_IDS if i not in exclude]
 
 
-def control(service_id: str, action: str, *, state_dir: Path | None = None, port_reserved=None) -> dict:
+def control(service_id: str, action: str, *, state_dir: Path | None = None,
+            port_reserved=None, migrate_legacy_lock: bool = False) -> dict:
     if service_id not in LEGACY_SERVICE_IDS or action not in ("start", "stop"):
         raise ValueError("Unknown service or action")
 
@@ -602,13 +603,15 @@ def control(service_id: str, action: str, *, state_dir: Path | None = None, port
     lockpath = lockdir / f"{service_id}.lock"
     require_outside_checkout(lockdir, lockpath)
     lockdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with private_lock_file(lockpath) as lock:
+    with private_lock_file(lockpath, allow_legacy=migrate_legacy_lock) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(
                 "A speech control operation is already in progress."
             ) from exc
+        if migrate_legacy_lock:
+            privatize_legacy_lock(lock)
         spec = _spec(service_id)
         require_unreserved(spec.port)
         row = _speech(spec)

@@ -1063,6 +1063,37 @@ def speech_lock_profile(tmp_path, monkeypatch):
     return services
 
 
+@pytest.mark.parametrize('kind', ['old-file', 'hardlink', 'symlink', 'writable', 'nonempty'])
+def test_legacy_speech_control_only_tightens_a_safe_empty_old_lock(tmp_path, speech_lock_profile, kind):
+    from lmdash.__main__ import assemble
+    from lmdash.settings import Settings
+
+    backend = assemble(Settings.load())
+    lock = tmp_path / 'state/lmdash/kokoro.lock'
+    target = tmp_path / 'unchanged'
+    target.touch()
+    target.chmod(0o644)
+    if kind == 'symlink':
+        lock.symlink_to(target)
+    elif kind == 'hardlink':
+        os.link(target, lock)
+    else:
+        lock.write_bytes(b'not a lock' if kind == 'nonempty' else b'')
+        lock.chmod(0o664 if kind == 'writable' else 0o644)
+    if kind != 'old-file':
+        before = lock.lstat()
+        with pytest.raises(RuntimeError, match='private regular lock'):
+            backend.control('kokoro', 'stop')
+        assert lock.lstat() == before
+        assert target.stat().st_mode & 0o777 == 0o644
+        return
+    before = lock.stat()
+    with pytest.raises(RuntimeError, match='fixture stopped control'):
+        backend.control('kokoro', 'stop')
+    after = lock.stat()
+    assert (after.st_dev, after.st_ino, after.st_mode & 0o777) == (before.st_dev, before.st_ino, 0o600)
+
+
 def test_assembled_speech_control_uses_validated_profile_state(tmp_path, monkeypatch, speech_lock_profile):
     from lmdash.__main__ import assemble
     from lmdash.settings import Settings

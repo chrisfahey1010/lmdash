@@ -1,5 +1,5 @@
 import {useLayoutEffect,useRef,useState} from 'react';
-import {api,errorText,type Observation,type SetupStatus} from './api';
+import {api,errorText,launchSupervisorIssue,type Observation,type SetupStatus} from './api';
 import {Alert} from './components';
 import {ReportedModels} from './Observation';
 import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
@@ -80,6 +80,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
   const existingEngine=data?.legacy&&data.engine.reason==='legacy_engine_configured';
   const unchecked=data?.engine.reason==='engine_registered_unchecked';
   const modelReady=data?.model.state==='available';
+  const launchIssue=launchSupervisorIssue(data?.supervisor);
 
   async function check(candidate?:string){
     if(busy)return;
@@ -127,9 +128,9 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
         </>}
       </li>
       <li>
-        <h4>{data.supervisor.available?'Preview & launch':'Start the server in a terminal'}</h4>
-        {!data.supervisor.available&&<p>Managed Start/Stop is unavailable in this session. You can still start a server yourself and connect without giving LMDash control.</p>}
-        {!(engineReady||existingEngine&&data.supervisor.available)||!modelReady?<p>Add a model file and check engine compatibility before starting a model.</p>:data.supervisor.available?
+        <h4>{launchIssue?'Start the server in a terminal':'Preview & launch'}</h4>
+        {launchIssue&&<p>{data.supervisor.available?launchIssue:'Managed Start/Stop is unavailable in this session.'} You can still start a server yourself and connect without giving LMDash control.</p>}
+        {!(engineReady||existingEngine&&!launchIssue)||!modelReady?<p>Add a model file and check engine compatibility before starting a model.</p>:!launchIssue?
           <>
             <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
             <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>
@@ -154,13 +155,15 @@ export default function Onboarding(props:Props){
   useLayoutEffect(()=>{if(!startLocal)title.current?.focus();},[startLocal]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
-    <p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>
+    {data?.config_read_only?<Alert>Setup can’t safely edit this configuration. The workspace still uses the settings it read at startup. To enable Setup changes, use a regular, user-owned <code>config.toml</code> and restart LMDash.</Alert>:<p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>}
     <div className="setup-actions">
-      <button aria-pressed={route==='connect'} onClick={()=>setRoute('connect')}>Connect a running server</button>
-      <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
+      {!data?.config_read_only&&<>
+        <button aria-pressed={route==='connect'} onClick={()=>setRoute('connect')}>Connect a running server</button>
+        <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
+      </>}
       <button onClick={onSkip}>Skip for now</button>
     </div>
-    {route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
-    {route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
+    {!data?.config_read_only&&route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
+    {!data?.config_read_only&&route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
   </section>;
 }

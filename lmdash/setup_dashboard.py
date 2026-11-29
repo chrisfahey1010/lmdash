@@ -236,6 +236,7 @@ class SetupDashboard:
 
         def compatibility_control(settings):
             return legacy_control(service, action, state_dir=self.paths.state,
+                                  migrate_legacy_lock=True,
                                   port_reserved=lambda port: self._integration_reserved(cast(PublicService, service), port, settings))
 
         def authorize(snapshot, port, evidence):
@@ -446,7 +447,7 @@ class SetupDashboard:
         self._manual = None
         binary = settings.binary
         checked = self.llama.confirmed()
-        if (self.supervisor.available or not self.llama.basic or binary is None or checked is None or binary != checked.path
+        if (self.supervisor.launch_available or not self.llama.basic or binary is None or checked is None or binary != checked.path
                 or binary != settings.data / _STARTER_BINARY):
             return
         identity = _engine_identity(binary)
@@ -478,7 +479,21 @@ class SetupDashboard:
         return None
 
     def _status(self, *, engine_issue: Check | None = None) -> dict:
-        settings = self._settings()
+        model_available = any(model['available'] for model in self.library.models())
+        model = {'state': 'available' if model_available else 'not_configured',
+                 'reason': 'gguf_available' if model_available else 'gguf_not_configured'}
+        try:
+            settings = self._settings()
+        except UnsafeProfile as exc:
+            boot = self._legacy_fallback(exc)
+            if boot is None or not boot.legacy:
+                raise
+            # Keep the existing workspace on boot settings. Do not use that
+            # fallback to authorize setup writes, candidate execution or probes.
+            return {'version': SCHEMA_VERSION, 'install_kind': self.install_kind, 'legacy': True,
+                    'config_read_only': True, 'engine': {'state': 'needs_input',
+                    'reason': 'config_not_editable', 'candidates': []}, 'model': model,
+                    'supervisor': self.supervisor.describe(), 'observation': None, 'manual_command': None}
         checks = engine_candidates(paths=self.paths)
         candidates = [{'id': key, 'label': label} for key, label in _CANDIDATE_LABELS.items()
                       if key in checks and checks[key].status == 'candidate']
@@ -503,14 +518,12 @@ class SetupDashboard:
             state, reason = 'available', 'legacy_engine_configured'
         else:
             state, reason = 'not_configured', 'engine_not_configured'
-        model_available = any(model['available'] for model in self.library.models())
         return {
             'version': SCHEMA_VERSION,
             'install_kind': self.install_kind,
             'legacy': settings.legacy,
             'engine': {'state': state, 'reason': reason, 'candidates': candidates},
-            'model': {'state': 'available' if model_available else 'not_configured',
-                      'reason': 'gguf_available' if model_available else 'gguf_not_configured'},
+            'model': model,
             'supervisor': self.supervisor.describe(),
             'observation': self._observation(settings),
             'manual_command': self._manual_command(settings) if reason == 'engine_capabilities_verified' else None,

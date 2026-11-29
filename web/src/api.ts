@@ -23,9 +23,10 @@ export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'l
 export type SetupStatus = {
   version:1;
   legacy:boolean;
+  config_read_only?:boolean;
   engine:{state:'not_configured'|'candidate'|'available'|'needs_input'|'unsupported';reason:string;candidates:{id:string;label:string}[]};
   model:{state:'not_configured'|'available';reason:string};
-  supervisor:{available:boolean;reason:string|null};
+  supervisor:Supervisor;
   observation:Observation|null;
   manual_command?:string|null;
   install_kind:'source'|'bundle';
@@ -34,7 +35,12 @@ export type Observation = {port:number;state:string;reason:string;model_ids:stri
 export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
-  return 'Managed Start/Stop unavailable · '+(supervisor.reason==='literal_argv_unsupported'?'systemd-run lacks literal argument support.':'no working systemd user manager.');
+  return 'Managed Start/Stop unavailable · no working systemd user manager.';
+}
+export function launchSupervisorIssue(supervisor?:Supervisor){
+  return supervisor?.reason==='literal_argv_unsupported'
+    ?'Managed model launch unavailable · systemd-run lacks literal argument support.'
+    :supervisorIssue(supervisor);
 }
 // A basic preset uses null (engine default) for optional server overrides.
 // The backend chooses the launch policy; options never select it.

@@ -19,7 +19,7 @@ from pathlib import Path
 from . import _listener_metadata
 from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
-from .locks import private_lock_file
+from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
 from .settings import locked_reservations
 from .strata import STRATA
@@ -375,9 +375,11 @@ class Runs:
         self._file = self.state_dir / "run.json"
 
     @contextmanager
-    def _lock(self):
-        with private_lock_file(self.state_dir / "run.lock") as lock:
+    def _lock(self, *, mutate: bool = False):
+        with private_lock_file(self.state_dir / "run.lock", allow_legacy=self.legacy_observation) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if mutate and self.legacy_observation:
+                privatize_legacy_lock(lock)
             yield
 
     def _reservation(self):
@@ -550,8 +552,8 @@ class Runs:
         identity: str | None = None,
         cwd: Path | None = None,
     ) -> dict:
-        self.supervisor.require()
-        with self._reservation(), self._lock():
+        self.supervisor.require(launch=True)
+        with self._reservation(), self._lock(mutate=True):
             self._require_unreserved(port)
             old = self._read()
             current = self._status(old)
@@ -569,8 +571,8 @@ class Runs:
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
-        self.supervisor.require()
-        with self._reservation(), self._lock():
+        self.supervisor.require(launch=True)
+        with self._reservation(), self._lock(mutate=True):
             old = self._read()
             current = self._status(old)
             if (
@@ -711,7 +713,7 @@ class Runs:
 
     def stop(self, expected_run_id: str) -> dict:
         self.supervisor.require()
-        with self._reservation(), self._lock():
+        with self._reservation(), self._lock(mutate=True):
             r = self._read()
             if (not r or expected_run_id != r['id'] or (r.get('port_released') is True
                     and not r.get('failure') and not r.get('submission_pending'))):

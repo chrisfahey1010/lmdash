@@ -35,7 +35,7 @@ Re-running `python3.12 install.py install` checks the same candidate without rep
 
 ### Install from source
 
-Requirements for a source build: Linux, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session; LMDash-managed workloads also need a `systemd-run` that supports literal arguments (`--expand-environment=no`).
+Requirements for a source build: Linux, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session. To launch, switch, or restore models from LMDash, `systemd-run` must also support literal arguments (`--expand-environment=no`). Without that flag, you can still stop an existing managed run and control supported integrations through the working user manager.
 
 ```sh
 ./install.sh
