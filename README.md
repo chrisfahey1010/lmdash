@@ -100,8 +100,9 @@ Restart the dashboard after changing configuration. An unversioned file or an ex
 ## Troubleshooting
 
 - **No models:** scan the configured GGUF root, use Add for llama.cpp files elsewhere, or prepare a Strata or Maya installation and refresh the library.
+- **A GGUF is still unavailable after restoring it:** choose **Recheck this file** on its Model library row. It updates the saved entry without replacing its presets. **Refresh library** does not re-inspect the file. See [Setup verification](SETUP.md#verify-in-the-dashboard).
 - **Launch failed:** inspect the run log. If a switch failed, **Restore previous configuration** offers to relaunch the prior run with its exact options after you confirm. LMDash rechecks the model, engine and port before starting it; saved presets stay unchanged. A model can fit on disk but not fit in VRAM alongside its context cache, a projector, or a speech model. Try a shorter context or select a smaller GGUF. No service is automatically evicted.
-- **Port occupied:** a known model server is shown separately from an unidentified listener. Stop it in its original launcher or choose another inference port in the engine's settings; never kill an arbitrary PID to clear a port.
+- **Port occupied:** **Observe-only server** means the listener on the runtime port still matches the last explicit connection check. LMDash cannot stop it. If the listener has changed, use **Test connection** in Setup to check again. To launch separately, choose an unused inference port; never kill an arbitrary PID to clear a port.
 - **Dashboard itself won’t open:** run `systemctl --user status lmdash.service` and `journalctl --user -u lmdash.service -n 80 --no-pager`. Run `.venv/bin/python -m lmdash url` for the configured URL.
 
 ## Develop and test

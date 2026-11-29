@@ -37,9 +37,13 @@ The dashboard's **Get started** guide is the default path. Use this page if you 
    - **Model folder:** Use **Set a model folder** in the Model library or plan `--model-root` on its own in the terminal. Choose a folder that contains models, not your home directory. After applying, restart only the dashboard instance for this profile, then explicitly choose **Scan folder** in the Model library. **Check again** does not reload the root or index files. For a single file or the pinned starter, **Add GGUF** works without setting a folder. Choose **CPU starter** and review the exact launch command before starting a model.
    - **External server:** Use **Help → Setup → Connect a running server → Test connection** or request the individual configured check with `~/.local/bin/lmdash doctor --json --check-endpoint observe-llm`. A model list verifies observation only, not inference.
 
+## Verify in the dashboard
+
 If an indexed GGUF is missing or has changed, restore any missing parts at their original paths and use **Recheck this file** on its Model library row. This re-inspects that entry in place and keeps its presets. **Refresh library** reloads the list without re-inspecting files.
 
 When an observe-only connection uses the runtime port, LMDash shows **Observe-only server** if the listening sockets still match the last explicit check. This is a local metadata match, not another model-list request, liveness check, or permission to control the server. If the listener changes or LMDash restarts, use **Test connection** again.
+
+## CLI status and safety
 
 | Status | Next action |
 | --- | --- |
