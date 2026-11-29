@@ -357,16 +357,20 @@ def test_fresh_managed_status_never_writes_run_state(tmp_path, monkeypatch):
     assert set(runs.state_dir.iterdir()) == {record}
 
 
-def test_fresh_maya_launch_blocks_unverified_standalone_port_without_probing(tmp_path, monkeypatch):
+@pytest.mark.parametrize('profile', ['fresh', 'legacy-probe-denied', 'legacy-probe-allowed'])
+def test_maya_launch_blocks_unverified_standalone_port_without_probing(tmp_path, monkeypatch, profile):
     from types import SimpleNamespace
     from lmdash import runs
 
     with listener() as (_, occupied):
         port = spare_port()
-        supervisor = runs.Runs(tmp_path / 'state', port, legacy_observation=False)
+        supervisor = runs.Runs(tmp_path / 'state', port, legacy_observation=profile != 'fresh',
+                               legacy_probe_allowed=lambda _: profile == 'legacy-probe-allowed')
         monkeypatch.setattr(runs, 'MAYA_PORT', occupied)
         monkeypatch.setattr(runs, '_show', lambda _: {'LoadState': 'not-found', 'ActiveState': 'inactive'})
+        monkeypatch.setattr(runs, 'socket_activation_excluded', lambda _: True)
         monkeypatch.setattr(runs, '_json_get', lambda *_: pytest.fail('Must leave the external listener untouched'))
+        monkeypatch.setattr(supervisor, '_write', lambda *_: pytest.fail('Must fail before publishing a run'))
 
         def command(args, **_):
             assert args == ['systemd-run', '--help'], 'A conflicting listener must block launch'
@@ -376,6 +380,33 @@ def test_fresh_maya_launch_blocks_unverified_standalone_port_without_probing(tmp
         with pytest.raises(RuntimeError, match='standalone Maya port is occupied'):
             supervisor.launch([sys.executable], 'fixture', port,
                               engine='maya', identity='fixture', cwd=tmp_path)
+
+
+@pytest.mark.parametrize('owned', [False, True])
+def test_maya_alternate_launch_requires_ownership_of_the_old_standalone_port(tmp_path, monkeypatch, owned):
+    from types import SimpleNamespace
+    from lmdash import runs
+
+    with listener() as (_, occupied):
+        port = spare_port()
+        runner = runs.Runs(tmp_path / 'state', port, legacy_observation=False)
+        old = {'id': 'a' * 32, 'port': occupied}
+        monkeypatch.setattr(runs, 'MAYA_PORT', occupied)
+        monkeypatch.setattr(runs, '_show', lambda _: {'ActiveState': 'inactive'})
+        monkeypatch.setattr(runs, '_command', lambda *_, **__: SimpleNamespace(stdout='--expand-environment='))
+        monkeypatch.setattr(runs, '_json_get', lambda *_: pytest.fail('No HTTP in the launch guard'))
+        monkeypatch.setattr(runs, '_owns_listeners', lambda pid, inodes: bool(inodes and pid == 321 and owned))
+        monkeypatch.setattr(runner, '_read', lambda: old)
+        monkeypatch.setattr(runner, '_status', lambda _: {'managed': True, 'run_id': old['id'], 'state': 'ready'})
+        monkeypatch.setattr(runner, '_describe', lambda record: {'MainPID': '321'} if record is old else {'LoadState': 'not-found'})
+
+        def stop(record):
+            assert record is old and owned
+            raise RuntimeError('verified owner reached the switch boundary')
+
+        monkeypatch.setattr(runner, '_stop_owned', stop)
+        with pytest.raises(RuntimeError, match='switch boundary' if owned else 'standalone Maya port is occupied'):
+            runner.launch([sys.executable], 'fixture', port, old['id'], engine='maya', identity='fixture', cwd=tmp_path)
 
 
 def test_legacy_fixture_keeps_preview_and_observes_without_a_user_manager(tmp_path, monkeypatch):

@@ -636,13 +636,16 @@ class Runs:
             standalone = (not current["managed"] and current.get("engine") == MAYA) or any(
                 _show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS
             )
-            if not standalone and (not current["managed"] or old["port"] != MAYA_PORT):
-                endpoint = self._observe_port(MAYA_PORT)
-                standalone = endpoint.get("engine") == MAYA
-                if not self.legacy_observation and endpoint["state"] == "conflict":
-                    raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
             if standalone:
                 raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
+            # An unverified listener may already be using the Maya GPU runtime.
+            # Do not use the passive status probe to decide whether launching is safe.
+            standalone_inodes = _listeners(MAYA_PORT)
+            if (standalone_inodes or not _bindable(MAYA_PORT)) and not (
+                standalone_inodes and old and current["managed"] and old["port"] == MAYA_PORT
+                and _owns_listeners(int(self._describe(old)["MainPID"]), standalone_inodes)
+            ):
+                raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
