@@ -361,7 +361,7 @@ def run_port_claimed(state: Path, port: int) -> bool:
 class Runs:
     def __init__(
         self, state_dir: Path, default_port: int = 8080, *, observed_ports=(),
-        legacy_observation=True, supervisor=Supervisor(), reservation_check=None,
+        legacy_observation=True, supervisor=Supervisor(), reservation_check=None, legacy_probe_allowed=None,
     ):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
@@ -371,6 +371,7 @@ class Runs:
         self.legacy_observation = legacy_observation
         self.supervisor = supervisor
         self._reserved = reservation_check
+        self._legacy_probe_allowed = legacy_probe_allowed
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         self._file = self.state_dir / "run.json"
 
@@ -457,8 +458,11 @@ class Runs:
         return idle
 
     def _observe_port(self, port: int):
-        return _unmanaged(port, legacy_probe=(self.legacy_observation
-                           and (self._reserved is None or not self._reserved(port))))
+        probe = False
+        if self.legacy_observation:
+            probe = (self._legacy_probe_allowed(port) if self._legacy_probe_allowed is not None
+                     else self._reserved is None or not self._reserved(port))
+        return _unmanaged(port, legacy_probe=probe)
 
     def _status(self, r):
         if not r:

@@ -57,7 +57,7 @@ def assemble(settings: Settings):
     runs = Runs(settings.state, default_port=settings.inference_port,
                 observed_ports=LEGACY_OBSERVED_PORTS if settings.legacy else (),
                 legacy_observation=settings.legacy, supervisor=supervisor,
-                reservation_check=setup.integration_port_reserved)
+                reservation_check=setup.integration_port_reserved, legacy_probe_allowed=setup.legacy_probe_allowed)
     return SimpleNamespace(
         root=settings.root,
         library=lib,

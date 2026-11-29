@@ -427,8 +427,9 @@ def test_legacy_fixture_keeps_preview_and_observes_without_a_user_manager(tmp_pa
         inference_port = inference.server_port
         port = spare_port()
         config = Path(env['XDG_CONFIG_HOME']) / 'lmdash/config.toml'
-        config.parent.mkdir(parents=True)
+        config.parent.mkdir(parents=True, mode=0o700)
         config.write_text(f'llama_binary = "{binary}"\nport = {port}\ninference_port = {inference_port}\n')
+        config.chmod(0o600)
         real_get = runs._json_get
 
         def private_get(probe_port, path):

@@ -151,7 +151,20 @@ class SetupDashboard:
             settings = self._legacy_fallback(exc)
             if settings is None or not settings.legacy:
                 raise RuntimeError('The local port reservations could not be verified.') from exc
+        return self._port_reserved_in_config(port, settings)
+
+    @staticmethod
+    def _port_reserved_in_config(port: int, settings: Settings) -> bool:
         return port in (*settings.integration_ports(legacy_defaults=True), settings.observe_llm_port)
+
+    def legacy_probe_allowed(self, port: int) -> bool:
+        # Boot settings suffice for launch reservations, but never authorize
+        # passive HTTP to an unowned listener when the profile cannot be read safely.
+        try:
+            settings = self._settings()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return self._legacy(settings) and not self._port_reserved_in_config(port, settings)
 
     def _integration_reserved(self, service: PublicService, port: int, settings: Settings) -> bool:
         if port in (self.port, self.llama.default_port, *settings.integration_conflicts(service)):

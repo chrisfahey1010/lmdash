@@ -143,6 +143,32 @@ def test_linked_legacy_config_keeps_preview_and_refuses_setup_writes(profile, mo
     assert path.is_symlink() and path.readlink() == target and target.read_bytes() == raw
 
 
+@pytest.mark.parametrize('kind', ['symlink', 'writable-directory'])
+def test_unsafe_config_does_not_authorize_passive_http_to_an_unowned_listener(profile, monkeypatch, kind):
+    from lmdash.__main__ import assemble
+    from lmdash import runs
+    from lmdash.settings import ProfilePaths
+
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    monkeypatch.setattr(runs, 'socket_activation_excluded', lambda _: True)
+    attempted = []
+    monkeypatch.setattr(runs, '_json_get', lambda port, path: attempted.append((port, path)) or {})
+    with listener() as (_, port):
+        config = ProfilePaths.load().config_path
+        config.parent.mkdir(parents=True, mode=0o700)
+        if kind == 'symlink':
+            target = profile / 'linked.toml'
+            target.write_text(f'inference_port = {port}\n')
+            config.symlink_to(target)
+        else:
+            config.write_text(f'inference_port = {port}\n')
+            config.parent.chmod(0o770)
+        backend = assemble(Settings.load())
+        status = backend.runs.status()
+        assert (status['state'], status['port'], status['managed']) == ('conflict', port, False)
+        assert attempted == []
+
+
 @contextmanager
 def model_api(payload):
     requests = []
