@@ -1,5 +1,5 @@
 import {useId,useState,type ReactNode} from 'react';
-import {Layers3,RefreshCw,SlidersHorizontal} from 'lucide-react';
+import {Layers3,RefreshCw} from 'lucide-react';
 import {api,engineIds,engineLabel,errorText,type Engine,type EngineId,type ModelEntry,type Run,type StrataModel} from './api';
 import {Alert} from './components';
 import LaunchBar from './LaunchBar';
@@ -42,8 +42,7 @@ export function SetupLaunch({entry,engine,status,choice,run,locked,refresh}:Setu
     }
     catch(e){setIssue(errorText(e));}finally{setWorking(false);}
   }
-  return <section className="panel editor" aria-label="Launch configuration">
-    <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">{engineLabel[engine]}</span></div>
+  return <>
     <div className="editor-scroll">
       <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{entry.name}</h3></div></div>
       <div className="form-group"><div className="group-heading"><h3>Launch preset</h3></div><p className="field-help">Select a launch target to load its presets.</p></div>
@@ -56,5 +55,5 @@ export function SetupLaunch({entry,engine,status,choice,run,locked,refresh}:Setu
       </div>
     </div>
     <LaunchBar run={run} port="" block="" disabled unchanged={false} onLaunch={()=>{}}/>
-  </section>;
+  </>;
 }

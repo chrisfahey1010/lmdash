@@ -11,13 +11,17 @@ BASELINE = dict(alias="Qwen3.5-9B-Uncensored", context=65000, cache_k="q4_0",
 FLAGS = ("-m --alias -c -ctk -ctv --jinja --reasoning --reasoning-preserve -ngl -np "
          "--temp --top-k --top-p --min-p --repeat-penalty -fa --metrics --cors-origins "
          "--host --port --mmproj --reasoning-budget --reasoning-effort --spec-type --spec-draft-n-max").split()
+BASIC = dict(alias='local model', context=2048, gpu_layers='0', port=31677)
+CORE_FLAGS = ['-m', '--alias', '--host', '--port', '-c', '-ngl']
+STARTER_FLAGS = ['-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui']
 
 
-def fake_build(path, flags=FLAGS, types="none,draft-mtp"):
+def fake_build(path, flags=FLAGS, types="none,draft-mtp", *, version='version: test (build 1)', marker=None):
     help_text = "\n".join(flag + (" " + types if flag == "--spec-type" else " N")
                           for flag in flags)
-    path.write_text("#!/usr/bin/env python3\nimport sys\n"
-                    "if sys.argv[1:] == ['--version']: print('version: test (build 1)', file=sys.stderr)\n"
+    log = '' if marker is None else f'with open({str(marker)!r}, "a") as out: out.write(" ".join(sys.argv[1:]) + "\\n")\n'
+    path.write_text("#!/usr/bin/env python3\nimport sys\n" + log +
+                    f"if sys.argv[1:] == ['--version']: print({version!r}, file=sys.stderr)\n"
                     f"elif sys.argv[1:] == ['--help']: print({help_text!r})\n"
                     "else: sys.exit(1)\n")
     path.chmod(0o700)
@@ -32,17 +36,108 @@ def inputs(tmp_path):
     return binary, dict(path=str(path), mtp="absent", available=True, projectors=[])
 
 
-def test_verified_9b_argv(inputs):
+@pytest.mark.parametrize('layers', ['all', '00'])
+def test_verified_9b_argv(inputs, layers):
     from lmdash.engine import build_argv
     binary, model = inputs
-    assert build_argv(binary, model, BASELINE) == [
+    assert build_argv(binary, model, dict(BASELINE, gpu_layers=layers)) == [
         str(binary), "-m", model["path"], "--alias", "Qwen3.5-9B-Uncensored",
         "-c", "65000", "-ctk", "q4_0", "-ctv", "q4_0", "--jinja", "--reasoning",
-        "off", "--reasoning-preserve", "-ngl", "all", "-np", "1", "--temp", "1.0",
+        "off", "--reasoning-preserve", "-ngl", layers, "-np", "1", "--temp", "1.0",
         "--top-k", "20", "--top-p", "0.95", "--min-p", "0", "--repeat-penalty",
         "1.0", "-fa", "on", "--metrics", "--cors-origins", "localhost", "--host",
         "127.0.0.1", "--port", "8080",
     ]
+
+
+def test_basic_gguf_launch_works_with_supported_core_flags(inputs):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    fake_build(binary, CORE_FLAGS)
+    assert build_argv(binary, model, BASIC, basic=True) == [
+        str(binary), '-m', model['path'], '--alias', 'local model',
+        '--host', '127.0.0.1', '--port', '31677', '-c', '2048', '-ngl', '0',
+    ]
+
+
+def test_basic_launch_uses_advertised_starter_defaults_not_advanced_flags(inputs):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    fake_build(binary, [*FLAGS, *STARTER_FLAGS])
+    argv = build_argv(binary, model, BASIC, basic=True)
+    assert argv == [
+        str(binary), '-m', model['path'], '--alias', 'local model', '--host', '127.0.0.1',
+        '--port', '31677', '-c', '2048', '-ngl', '0', '-np', '1', '-t', '4', '-tb', '4',
+        '--threads-http', '2', '--offline', '--no-webui',
+    ]
+
+
+def test_basic_launch_uses_known_advertised_aliases(inputs):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    fake_build(binary, ['--model', '--alias', '--host', '--port', '--ctx-size', '--n-gpu-layers',
+                        '--parallel', '--threads', '--threads-batch', '--no-ui'])
+    assert build_argv(binary, model, BASIC, basic=True) == [
+        str(binary), '--model', model['path'], '--alias', 'local model', '--host', '127.0.0.1',
+        '--port', '31677', '--ctx-size', '2048', '--n-gpu-layers', '0', '--parallel', '1',
+        '--threads', '4', '--threads-batch', '4', '--no-ui',
+    ]
+
+
+@pytest.mark.parametrize('layers', ['0', '00', '000', '0000'])
+@pytest.mark.parametrize('missing', [None, '--offline', '--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'])
+def test_pinned_cpu_build_requires_explicit_cpu_and_offline_flags(inputs, missing, layers):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    pinned = ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj']
+    fake_build(binary, [flag for flag in [*CORE_FLAGS, *STARTER_FLAGS, *pinned] if flag != missing])
+    binary.write_text(binary.read_text().replace('test (build 1)', '1.0.0-dev (build 12359, commit b1b770d90)'))
+    options = dict(BASIC, gpu_layers=layers)
+    if missing:
+        with pytest.raises(ValueError, match=f'Unsupported.*{missing}'):
+            build_argv(binary, model, options, basic=True)
+        return
+    argv = build_argv(binary, model, options, basic=True)
+    assert argv[argv.index('-ngl') + 1] == layers
+    assert argv[argv.index('--device') + 1] == 'none'
+    assert {'--offline', '--no-kv-offload', '--no-op-offload', '--no-mmproj'} <= set(argv)
+
+
+def test_basic_launch_never_drops_required_cpu_offload_setting(inputs):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    fake_build(binary, CORE_FLAGS[:-1])
+    with pytest.raises(ValueError, match=r'Unsupported.*GPU layers.*-ngl'):
+        build_argv(binary, model, BASIC, basic=True)
+
+
+@pytest.mark.parametrize('options, flag', [
+    ({'cache_k': 'f16'}, '-ctk'), ({'cache_v': 'f16'}, '-ctv'),
+    ({'reasoning': 'off'}, '--reasoning'), ({'reasoning_budget': 0}, '--reasoning-budget'),
+    ({'reasoning_effort': 'low'}, '--reasoning-effort'), ({'temperature': 0}, '--temp'),
+    ({'top_k': 0}, '--top-k'), ({'top_p': 0}, '--top-p'), ({'min_p': 0}, '--min-p'),
+    ({'repeat_penalty': 1}, '--repeat-penalty'), ({'mtp': True}, '--spec-type'),
+    ({'projector': '<projector>'}, '--mmproj'),
+])
+def test_basic_launch_rejects_explicit_unsupported_features(inputs, tmp_path, options, flag):
+    from lmdash.engine import build_argv
+
+    binary, model = inputs
+    projector = tmp_path / 'vision projector.gguf'
+    projector.touch()
+    model.update(mtp='present', projectors=[str(projector)], reasoning_effort={'levels': ['low']})
+    if 'projector' in options:
+        options = {'projector': str(projector)}
+    fake_build(binary, CORE_FLAGS)
+    with pytest.raises(ValueError, match='Unsupported.*' + flag):
+        build_argv(binary, model, dict(BASIC, **options), basic=True)
+    fake_build(binary)
+    assert flag in build_argv(binary, model, dict(BASIC, **options), basic=True)
 
 
 def test_probe_uses_help_and_detects_replaced_build(inputs):

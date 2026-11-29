@@ -1,0 +1,14 @@
+.model-row:has(+.model-recheck) { border-bottom: 0; }
+.model-recheck {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .65rem;
+  padding: 0 .9rem .75rem calc(var(--pad) + .6rem);
+  border-bottom: 1px solid #e1e6de;
+  color: #526157;
+  font-size: .74rem;
+}
+.model-recheck button { font-size: .74rem; }
+.model-recheck button[aria-disabled='true'] { opacity: .6; cursor: default; }
+.model-recheck button svg { width: .85rem; height: .85rem; }

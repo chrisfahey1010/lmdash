@@ -2,7 +2,7 @@
 
 import shlex
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -12,8 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
+from .settings import PublicService, ReservationBusy
 from .strata import STRATA
 from .telemetry import ram_info
+
+if TYPE_CHECKING:
+    from .setup_dashboard import SetupDashboard
 
 
 class Input(BaseModel):
@@ -50,7 +54,20 @@ class Add(Input):
     path: str = Field(min_length=1, max_length=4096)
 
 
-def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI:
+class SetupPort(Input):
+    port: int = Field(ge=1024, le=65535)
+
+
+class SetupEngine(Input):
+    candidate_id: str = Field(min_length=1, max_length=32)
+
+
+class ServiceAction(Input):
+    expected_action_token: str | None = Field(None, min_length=1, max_length=128)
+
+
+def create_app(*, backend, port: int, static_dir: Path | None = None,
+               setup: 'SetupDashboard | None' = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
@@ -139,7 +156,46 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
+        if setup is not None and setup.integration_port_reserved(spec.port):
+            raise ValueError('Inference port is reserved for an optional integration.')
         return spec
+
+    def require_supervision(*, launch: bool = False):
+        if supervisor := getattr(getattr(backend, 'runs', None), 'supervisor', None):
+            supervisor.require(launch=launch)
+
+    def setup_controller():
+        if setup is None:
+            raise HTTPException(404, 'Local setup is unavailable.')
+        return setup
+
+    @app.get('/api/setup/status')
+    def setup_status():
+        return setup_controller().status()
+
+    @app.post('/api/setup/recheck')
+    def setup_recheck(_data: Input):
+        return setup_controller().recheck()
+
+    @app.post('/api/setup/engine')
+    def setup_engine(data: SetupEngine):
+        return setup_controller().register_engine(data.candidate_id)
+
+    @app.post('/api/setup/test-connection')
+    def setup_test_connection(data: SetupPort):
+        return setup_controller().test_connection(data.port)
+
+    @app.post('/api/setup/connect')
+    def setup_connect(data: SetupPort):
+        return setup_controller().connect(data.port)
+
+    @app.post('/api/setup/integrations/{service_id}/test')
+    def setup_test_integration(service_id: PublicService, data: SetupPort):
+        return setup_controller().integration(service_id, data.port, save=False)
+
+    @app.post('/api/setup/integrations/{service_id}/connect')
+    def setup_connect_integration(service_id: PublicService, data: SetupPort):
+        return setup_controller().integration(service_id, data.port, save=True)
 
     @app.get("/api/library")
     def library():
@@ -147,23 +203,37 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
         return {
             "models": models,
             "model_entries": model_entries(models, engines),
-            "root": str(backend.root),
+            "root": str(backend.root) if backend.root is not None else None,
             "engine": engines[LLAMA_CPP],
             "engines": engines,
         }
 
     @app.post("/api/library/scan")
     def scan():
-        return {"result": backend.library.scan()}
+        result = backend.library.scan()
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"result": result}
 
     @app.post("/api/library/add")
     def add(data: Add):
-        return {"model": backend.library.add(data.path)}
+        model = backend.library.add(data.path)
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"model": model}
 
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
         _, item = gguf_source(model_id)
-        return {"model": backend.library.add(item["path"])}
+        try:
+            model = backend.library.add(item["path"])
+        except ValueError as exc:
+            if item.get('file_issue') in ('missing', 'unreadable'):
+                raise ValueError(item['error']) from exc
+            raise
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"model": model}
 
     @app.post("/api/library/{entry_id}/strata-check")
     def check_strata(entry_id: str):
@@ -221,6 +291,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/launch")
     def launch(data: Launch):
+        require_supervision(launch=True)
         # Preview and execution share the same argv, including generated defaults.
         spec = command(data.model_id, data.options, data.engine)
         return backend.runs.launch(
@@ -236,10 +307,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/restore")
     def restore(data: Confirmation):
+        require_supervision(launch=True)
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
-            if saved.model_id.startswith(f'{STRATA}:') and 'port' not in saved.options:
-                # Older Strata runs did not persist their inherited port in options.
+            adapter = backend.engines.engine_for(saved.model_id)
+            if adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
+                # An omitted option inherited the launch-time default, not today's.
                 saved.options['port'] = previous_port
             return command(saved.model_id, saved.options, saved.engine)
         return backend.runs.restore(
@@ -249,6 +322,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.post("/api/stop")
     def stop(data: Confirmation):
+        require_supervision()
         return backend.runs.stop(data.expected_run_id)
 
     @app.get("/api/logs")
@@ -257,15 +331,46 @@ def create_app(*, backend, port: int, static_dir: Path | None = None) -> FastAPI
 
     @app.get("/api/status")
     def status():
-        return {
-            "run": backend.runs.status(),
-            "services": backend.services(),
+        try:
+            rows = backend.services()
+        except ReservationBusy:
+            rows, services_status = None, 'busy'
+        except OSError:
+            rows, services_status = None, 'unavailable'
+        else:
+            services_status = 'unavailable' if rows is None else 'ready'
+        rows = rows or []
+        run = backend.runs.status()
+        result = {
+            "run": run,
+            "services": rows,
+            "services_status": services_status,
             "gpu": backend.gpu(),
             "ram": ram_info(),
         }
+        if supervisor := getattr(backend.runs, 'supervisor', None):
+            result["supervisor"] = supervisor.describe()
+            if not supervisor.available:
+                result["services"] = [{**row, "actions": []} for row in rows]
+        if setup is not None:
+            observation = result['observation'] = setup.observation()
+            # Keep the raw run and its launch guards unchanged. Only reconcile an
+            # unowned collision on the exact port of the saved, matched listener.
+            if (observation and observation['state'] == 'reachable' and run.get('state') == 'conflict'
+                    and run.get('managed') is False and run.get('run_id') is None
+                    and run.get('port') == observation['port'] and setup.observation_matches_listener(observation)):
+                result['observed_runtime'] = True
+        return result
 
     @app.post("/api/services/{service_id}/{action}")
-    def service_action(service_id: str, action: str):
+    def service_action(service_id: str, action: str, data: ServiceAction):
+        require_supervision()
+        if backend.control is None:
+            raise HTTPException(404, "No service controls configured.")
+        if setup is not None:
+            return setup.service_control(service_id, action, data.expected_action_token)
+        if data.expected_action_token is not None:
+            raise RuntimeError('The integration changed. Refresh status before confirming again.')
         return backend.control(service_id, action)
 
     if static_dir is not None:

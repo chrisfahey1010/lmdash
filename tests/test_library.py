@@ -48,6 +48,43 @@ def test_catalog_seeds_and_persists_verified_9b(tmp_path):
     assert reopened.presets(model['id']) == [preset]
 
 
+def test_rescan_preserves_legacy_model_identity_and_uncustomized_presets(tmp_path):
+    import json
+    from lmdash.engine import build_argv
+    from lmdash.library import Library
+    from test_engine import fake_build
+
+    db, root = tmp_path / 'legacy.sqlite3', tmp_path / 'models'
+    model_file = gguf(root / 'Demo model.gguf')
+    lib = Library(db, root)
+    model = lib.add(str(model_file))
+    [seed] = lib.presets(model['id'])
+    model['name'] = 'Saved Demo display name'
+    # A snapshot of an older automatic seed: same reserved name but older
+    # values, plus a historical MTP recommendation that current metadata rejects.
+    unchanged = {**seed, 'options': {**seed['options'], 'alias': 'private-demo',
+                                      'context': 3072, 'port': 26547}}
+    retired = {**seed, 'id': 'fixture-mtp', 'name': 'Suggested MTP · untested',
+               'options': {**seed['options'], 'mtp': True}}
+    with lib._db() as sql:
+        sql.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model['id']))
+        sql.execute('UPDATE presets SET options=? WHERE id=?', (json.dumps(unchanged['options']), seed['id']))
+        sql.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
+                    (retired['id'], retired['model_id'], retired['name'], json.dumps(retired['options'])))
+        assert [r[0] for r in sql.execute('SELECT customized FROM presets')] == [0, 0]
+
+    binary = fake_build(tmp_path / 'llama-server')
+    command = build_argv(binary, model, unchanged['options'])
+    reopened = Library(db, root)
+    assert reopened.scan()['scanned'] == 1
+    assert reopened.presets(model['id']) == [unchanged, retired]
+    assert reopened.models() == [model]
+    assert build_argv(binary, reopened.models()[0], reopened.presets(model['id'])[0]['options']) == command
+    basic = Library(db, root, basic=True, default_port=31677)
+    assert basic.scan()['scanned'] == 1
+    assert basic.models() == [model] and basic.presets(model['id']) == [unchanged, retired]
+
+
 def test_shards_are_one_entry_and_a_missing_part_blocks_launch(tmp_path):
     from lmdash.library import Library
     root = tmp_path / 'root'
@@ -154,12 +191,16 @@ def test_catalog_reports_explicit_template_effort_not_a_filename_guess(tmp_path)
 
 
 def test_external_file_removal_and_replacement_invalidate_cached_evidence(tmp_path):
+    from lmdash.engine import build_argv
     from lmdash.library import Library
+    from test_engine import fake_build
     root, db = tmp_path / 'scan', tmp_path / 'db'
     root.mkdir()
     other = gguf(tmp_path / 'external' / 'Mixed.gguf', layers=1, tensors=('blk.10.nextn.norm.weight',))
     lib = Library(db, root)
     model = lib.add(str(other))
+    saved = lib.presets(model['id'])
+    draft = next(p['options'] for p in saved if p['options']['mtp'])
     other.unlink()
     assert not Library(db, root).models()[0]['available']
     gguf(other)
@@ -167,7 +208,9 @@ def test_external_file_removal_and_replacement_invalidate_cached_evidence(tmp_pa
     lib.scan()
     [fresh] = lib.models()
     assert fresh['id'] == model['id'] and fresh['available'] and fresh['mtp'] == 'absent'
-    assert all(not p['options']['mtp'] for p in lib.presets(fresh['id']))
+    assert lib.presets(fresh['id']) == saved
+    with pytest.raises(ValueError, match='MTP requires verified'):
+        build_argv(fake_build(tmp_path / 'llama-server'), fresh, draft)
 
 
 def test_malformed_gguf_keeps_catalog_usable_and_does_not_claim_absence(tmp_path):

@@ -80,15 +80,18 @@ def api(install, tmp_path, spare_port, monkeypatch):
     # Use real transient test units, but never consult the workstation's model endpoints or units.
     with socket.socket() as standalone:
         standalone.bind(('127.0.0.1', 0))
-        monkeypatch.setattr(runtime, 'MAYA_PORT', standalone.getsockname()[1])
-        monkeypatch.setattr(runtime, 'STANDALONE_UNITS', ('lmdash-test-maya-standalone.service',))
-        runs = Runs(tmp_path / 'private state', default_port=spare_port)
-        engines = EngineCatalog(LlamaCpp(library, Path('/nonexistent'), probe=lambda _: {'available': False}), maya)
-        backend = SimpleNamespace(root=tmp_path, library=library, engines=engines, runs=runs,
-                                  services=lambda: [], gpu=lambda: None)
-        with TestClient(create_app(backend=backend, port=7878), base_url='http://127.0.0.1:7878',
-                        headers={'X-LMDash-Request': '1'}) as client:
-            yield client, backend
+        standalone_port = standalone.getsockname()[1]
+    # The stand-in port is unoccupied; holding a bound fixture socket would
+    # itself be a conflict, even if that socket did not listen.
+    monkeypatch.setattr(runtime, 'MAYA_PORT', standalone_port)
+    monkeypatch.setattr(runtime, 'STANDALONE_UNITS', ('lmdash-test-maya-standalone.service',))
+    runs = Runs(tmp_path / 'private state', default_port=spare_port)
+    engines = EngineCatalog(LlamaCpp(library, Path('/nonexistent'), probe=lambda _: {'available': False}), maya)
+    backend = SimpleNamespace(root=tmp_path, library=library, engines=engines, runs=runs,
+                              services=lambda: [], gpu=lambda: None)
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://127.0.0.1:7878',
+                    headers={'X-LMDash-Request': '1'}) as client:
+        yield client, backend
 
 
 @pytest.fixture

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -11,13 +12,18 @@ import socket
 import subprocess
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import _listener_metadata
+from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
+from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
+from .settings import locked_reservations
 from .strata import STRATA
+from .supervisor import Supervisor
 
 
 @dataclass(frozen=True)
@@ -60,8 +66,24 @@ def _identity(record):
     return argv[argv.index("--alias") + 1] if "--alias" in argv else None
 
 
+class _SubmissionRejected(RuntimeError):
+    """The start request was definitively not queued."""
+
+
 def _command(argv, timeout: float = 5):
+    submitting = argv[0] == 'systemd-run'
+    env = None
+    if submitting:
+        if argv == ['systemd-run', '--help']:
+            env = {'PATH': os.defpath, 'LC_ALL': 'C'}
+        else:
+            try:
+                env = _listener_metadata.user_manager_environment()
+            except OSError as exc:
+                raise _SubmissionRejected('systemd-run: local user manager is unavailable') from exc
     try:
+        if argv[:2] == ['systemctl', '--user']:
+            return _listener_metadata.user_systemctl(argv[2:], timeout=timeout)
         return subprocess.run(
             argv,
             check=False,
@@ -70,16 +92,19 @@ def _command(argv, timeout: float = 5):
             errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise RuntimeError(f"{argv[0]}: {exc}") from exc
+        error = (_SubmissionRejected if submitting and isinstance(exc, OSError)
+                 and exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ENOEXEC, errno.EACCES} else RuntimeError)
+        raise error(f"{argv[0]}: {exc}") from exc
 
 
 def _show(unit):
-    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient"
-    p = _command(["systemctl", "--user", "show", "--no-pager", "-p", keys, unit])
+    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job"
+    p = _command(["systemctl", "--user", "show", "--all", "-p", keys, unit], timeout=2)
     props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
-    if props.get("Id") != unit or (
+    if props.get("Id") != unit or not {'Job', 'LoadState', 'ActiveState'} <= props.keys() or (
         p.returncode and props.get("LoadState") != "not-found"
     ):
         raise RuntimeError(p.stderr.strip() or f"Cannot inspect {unit}")
@@ -185,7 +210,7 @@ def _bindable(port):
             return False
 
 
-def _unmanaged(port):
+def _unmanaged(port, *, legacy_probe):
     view = {
         "state": "idle",
         "name": None,
@@ -196,13 +221,16 @@ def _unmanaged(port):
     }
     if not _listeners(port) and _bindable(port):
         return view
+    conflict = {**view, "state": "conflict", "detail": f"Local port {port} is occupied; identity unverified."}
+    if not legacy_probe or not socket_activation_excluded(port):
+        return conflict
     health = _json_get(port, "/health")
     if health.get("status") == "ok" and health.get("service") == STRATA:
         name = health.get("model")
         return {**view, "state": "external", "engine": STRATA,
                 "name": name if isinstance(name, str) else None,
                 "detail": "External Strata endpoint; observe only."}
-    names = _ids(port) if health.get("status") == "ok" else []
+    names = _ids(port) if health.get("status") == "ok" and socket_activation_excluded(port) else []
     if _maya_health(health) and MAYA_MODEL in names:
         return {**view, "state": "external", "engine": MAYA, "name": MAYA_MODEL,
                 "detail": "External Maya endpoint; observe only."}
@@ -213,10 +241,7 @@ def _unmanaged(port):
             detail="External model endpoint; observe only.",
         )
     else:
-        view.update(
-            state="conflict",
-            detail=f"Local port {port} is occupied; identity unverified.",
-        )
+        return conflict
     return view
 
 
@@ -269,31 +294,109 @@ def _previous(record):
     return None
 
 
+def _run_unit(state: Path, record):
+    # Isolate independent dashboards and temporary test profiles.
+    profile = hashlib.sha256(os.fsencode(state)).hexdigest()[:12]
+    return f'lmdash-{profile}-{record["id"]}.service'
+
+
+def _describe_owned_unit(unit, record):
+    props = _show(unit)
+    if props['LoadState'] == 'not-found':
+        if props['ActiveState'] != 'inactive' or props.get('MainPID', '0') != '0':
+            raise RuntimeError('Inconsistent unit metadata; cannot verify ownership')
+    elif (
+        props['LoadState'] != 'loaded' or props.get('Transient') != 'yes'
+        or props.get('Description') != 'LMDash ' + record['owner']
+    ):
+        raise RuntimeError('Unit ownership mismatch; refusing control')
+    return props
+
+
+def _inactive_without_job(props):
+    # A nonexistent unit may omit its service-specific MainPID property.
+    missing = props.get('LoadState') == 'not-found'
+    return (props.get('ActiveState') == 'inactive' and props.get('Job') == ''
+            and (missing or props.get('LoadState') == 'loaded')
+            and props.get('MainPID', '0' if missing else None) == '0')
+
+
+def _submission_rejected(result):
+    # A generic nonzero result can mean the request was sent but its reply or
+    # start-job result was lost. Recognize pre-dispatch local connect failures
+    # and explicit StartTransientUnit errors, never a lost reply or timeout.
+    prefix = 'Failed to start transient service unit: '
+    diagnostic = result.stderr.strip()
+    if result.returncode != 1:
+        return False
+    if _listener_metadata.local_manager_connect_failed(diagnostic):
+        return True
+    if not diagnostic.startswith(prefix):
+        return False
+    detail = diagnostic.removeprefix(prefix)
+    return detail in {'Access denied', 'Interactive authentication required.'} or re.fullmatch(
+        r'Cannot set property [A-Za-z0-9]+, or unknown property\.'
+        r'(?:\nHint: --expand-environment=no is not supported by old systemd)?', detail,
+    ) is not None
+
+
+def run_port_claimed(state: Path, port: int) -> bool:
+    record = Runs._read_record(state / 'run.json')
+    if record is None or record['port'] != port:
+        return False
+    if record.get('submission_pending'):
+        return True
+    if record.get('port_released') is True:
+        return False
+    if record.get('failure'):
+        return True
+    # Status remains read-only. Recheck the exact unit under the caller's
+    # reservation lock instead of depending on a poll to retire the claim.
+    try:
+        return not _inactive_without_job(_describe_owned_unit(_run_unit(state.resolve(), record), record))
+    except (OSError, RuntimeError):
+        return True
+
+
 class Runs:
-    def __init__(self, state_dir: Path, default_port: int = 8080, *, observed_ports=()):
+    def __init__(
+        self, state_dir: Path, default_port: int = 8080, *, observed_ports=(),
+        legacy_observation=True, supervisor=Supervisor(), reservation_check=None, legacy_probe_allowed=None,
+    ):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
             raise ValueError("Invalid default port")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.default_port = default_port
+        self.legacy_observation = legacy_observation
+        self.supervisor = supervisor
+        self._reserved = reservation_check
+        self._legacy_probe_allowed = legacy_probe_allowed
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
-        # Distinct namespaces for independent dashboards and temporary test fixtures.
-        self._prefix = (
-            "lmdash-"
-            + hashlib.sha256(os.fsencode(self.state_dir)).hexdigest()[:12]
-            + "-"
-        )
         self._file = self.state_dir / "run.json"
 
     @contextmanager
-    def _lock(self):
-        with (self.state_dir / "run.lock").open("a+b") as lock:
+    def _lock(self, *, mutate: bool = False):
+        with private_lock_file(self.state_dir / "run.lock", allow_legacy=self.legacy_observation) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if mutate and self.legacy_observation:
+                privatize_legacy_lock(lock)
             yield
 
+    def _reservation(self):
+        return locked_reservations(self.state_dir) if self._reserved is not None else nullcontext()
+
+    def _require_unreserved(self, port: int):
+        if self._reserved is not None and self._reserved(port):
+            raise ValueError('Inference port is reserved for an optional integration or observation.')
+
     def _read(self):
+        return self._read_record(self._file)
+
+    @staticmethod
+    def _read_record(path: Path):
         try:
-            record = json.loads(self._file.read_text())
+            record = json.loads(path.read_text())
             if not isinstance(record, dict) or not all(
                 re.fullmatch("[a-f0-9]{32}", record.get(k, "")) for k in ("id", "owner")
             ):
@@ -332,23 +435,21 @@ class Runs:
         finally:
             os.close(fd)
 
+    def port_claimed(self, port: int) -> bool:
+        """Leave an unsettled recorded run's port to Runs, including during submission."""
+        return run_port_claimed(self.state_dir, port)
+
     def _unit(self, r):
-        return self._prefix + r["id"] + ".service"
+        return _run_unit(self.state_dir, r)
 
     def _describe(self, r):
-        props = _show(self._unit(r))
-        if props["LoadState"] != "not-found" and (
-            props.get("Transient") != "yes"
-            or props.get("Description") != "LMDash " + r["owner"]
-        ):
-            raise RuntimeError("Unit ownership mismatch; refusing control")
-        return props
+        return _describe_owned_unit(self._unit(r), r)
 
     def _observe(self, last_port=None):
         ports = dict.fromkeys((last_port, *self.observed_ports)) if last_port else self.observed_ports
         idle = None
         for port in ports:
-            view = _unmanaged(port)
+            view = self._observe_port(port)
             if view["state"] != "idle":
                 return view
             if port == self.default_port:
@@ -356,11 +457,18 @@ class Runs:
         assert idle is not None  # observed_ports always contains default_port
         return idle
 
+    def _observe_port(self, port: int):
+        probe = False
+        if self.legacy_observation:
+            probe = (self._legacy_probe_allowed(port) if self._legacy_probe_allowed is not None
+                     else self._reserved is None or not self._reserved(port))
+        return _unmanaged(port, legacy_probe=probe)
+
     def _status(self, r):
         if not r:
             return self._observe()
         props = self._describe(r)
-        if props["ActiveState"] == "inactive" and not r.get("failure"):
+        if _inactive_without_job(props) and not r.get('failure') and not r.get('submission_pending'):
             return self._observe(r["port"])
         engine = r.get("engine", LLAMA_CPP)
         view: dict = {
@@ -374,25 +482,33 @@ class Runs:
             view["configuration"] = configuration
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
-            if not r.get("failure"):
+            if self.legacy_observation and not r.get("failure"):
                 r["failure"] = detail
                 self._write(r)
-            view.update(state="failed", detail=r["failure"])
+            view.update(state="failed", detail=r.get("failure") or detail)
         elif props["ActiveState"] == "inactive":
-            view.update(state="failed", detail=r["failure"])
+            if failure := r.get('failure'):
+                view.update(state="failed", detail=failure)
+            else:
+                view.update(state="loading", detail="Waiting for the user manager to confirm submission.")
         else:
             view.update(
                 state="loading", detail="Waiting for model health and identity."
             )
             inodes = _listeners(r["port"])
             pid = int(props.get("MainPID", "0"))
-            if inodes and not _owns_listeners(pid, inodes):
+            if inodes and self._reserved is not None and self._reserved(r['port']):
+                view.update(state="conflict", detail="Listener port is reserved; no health check sent.")
+            elif inodes and not socket_activation_excluded(r["port"]):
+                view.update(state="conflict", detail="Listener may be socket-activated; no health check sent.")
+            elif inodes and not _owns_listeners(pid, inodes):
                 view.update(
                     state="conflict",
                     detail="Listener is not owned by the managed server.",
                 )
             elif inodes and _POLICIES[engine].ready(health := _json_get(r["port"], "/health")):
-                names = _ids(r["port"])
+                names = (_ids(r["port"]) if socket_activation_excluded(r["port"])
+                         and inodes == _listeners(r["port"]) and _owns_listeners(pid, inodes) else [])
                 identity = _identity(r)
                 if names and (identity is None or identity in names):
                     if inodes == _listeners(r["port"]) and _owns_listeners(pid, inodes):
@@ -410,18 +526,23 @@ class Runs:
         return view
 
     def status(self) -> dict:
-        with self._lock():
-            try:
-                return self._status(self._read())
-            except RuntimeError as exc:
-                return {
-                    "state": "unknown",
-                    "managed": False,
-                    "name": None,
-                    "run_id": None,
-                    "port": self.default_port,
-                    "detail": str(exc),
-                }
+        try:
+            with self._reservation():
+                if not self.supervisor.available:
+                    return self._observe()
+                # The ownership file is atomically replaced. Fresh profiles
+                # read a complete snapshot without creating lock files.
+                with self._lock() if self.legacy_observation else nullcontext():
+                    return self._status(self._read())
+        except (OSError, RuntimeError) as exc:
+            return {
+                "state": "unknown",
+                "managed": False,
+                "name": None,
+                "run_id": None,
+                "port": self.default_port,
+                "detail": str(exc),
+            }
 
     def launch(
         self,
@@ -435,7 +556,9 @@ class Runs:
         identity: str | None = None,
         cwd: Path | None = None,
     ) -> dict:
-        with self._lock():
+        self.supervisor.require(launch=True)
+        with self._reservation(), self._lock(mutate=True):
+            self._require_unreserved(port)
             old = self._read()
             current = self._status(old)
             if expected_run_id is not None and current["run_id"] != expected_run_id:
@@ -452,7 +575,8 @@ class Runs:
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
-        with self._lock():
+        self.supervisor.require(launch=True)
+        with self._reservation(), self._lock(mutate=True):
             old = self._read()
             current = self._status(old)
             if (
@@ -475,6 +599,7 @@ class Runs:
                                        configuration, spec.engine, spec.model_name, spec.cwd)
 
     def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd):
+        self._require_unreserved(port)
         _validate(argv, name, port, engine)
         if engine not in _POLICIES or (engine != LLAMA_CPP and not identity):
             raise ValueError("Invalid inference engine or missing expected model ID.")
@@ -507,12 +632,20 @@ class Runs:
             and _owns_listeners(int(self._describe(old)["MainPID"]), inodes)
         ):
             raise RuntimeError(f"Local port {port} is occupied; refusing launch.")
-        if engine == MAYA and (
-            (not current["managed"] and current.get("engine") == MAYA)
-            or any(_show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS)
-            or ((not current["managed"] or old["port"] != MAYA_PORT) and _unmanaged(MAYA_PORT).get("engine") == MAYA)
-        ):
-            raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
+        if engine == MAYA:
+            standalone = (not current["managed"] and current.get("engine") == MAYA) or any(
+                _show(unit)["ActiveState"] not in {"inactive", "failed"} for unit in STANDALONE_UNITS
+            )
+            if standalone:
+                raise RuntimeError("Standalone Maya is running; stop it outside LMDash before launching managed Maya.")
+            # An unverified listener may already be using the Maya GPU runtime.
+            # Do not use the passive status probe to decide whether launching is safe.
+            standalone_inodes = _listeners(MAYA_PORT)
+            if (standalone_inodes or not _bindable(MAYA_PORT)) and not (
+                standalone_inodes and old and current["managed"] and old["port"] == MAYA_PORT
+                and _owns_listeners(int(self._describe(old)["MainPID"]), standalone_inodes)
+            ):
+                raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
@@ -521,14 +654,18 @@ class Runs:
                 r["previous"] = {**{key: old[key] for key in ("configuration", "name", "port")},
                                  "engine": old.get("engine", LLAMA_CPP)}
             self._stop_owned(old)
+        r['submission_pending'] = True
         self._write(r)  # Write ownership before submission, not after process startup.
         if _listeners(port) or not _bindable(port):
             r["failure"] = f"Local port {port} became occupied; refusing launch."
+            r.pop('submission_pending', None)
+            r['port_released'] = True  # No submission was attempted.
             self._write(r)
             raise RuntimeError(r["failure"])
         cmd = [
             "systemd-run",
             "--user",
+            "--no-ask-password",
             "--quiet",
             "--unit=" + self._unit(r),
             "--description=LMDash " + r["owner"],
@@ -543,36 +680,58 @@ class Runs:
         try:
             p = _command(cmd, timeout=15)
             if p.returncode:
-                raise RuntimeError(p.stderr.strip() or "Transient unit submission failed")
+                error = _SubmissionRejected if _submission_rejected(p) else RuntimeError
+                raise error(p.stderr.strip() or "Transient unit submission failed")
         except RuntimeError as exc:
+            if isinstance(exc, _SubmissionRejected):
+                r.pop('submission_pending', None)
+                try:
+                    props = self._describe(r)
+                    if props.get('LoadState') == 'not-found' and _inactive_without_job(props):
+                        r['port_released'] = True
+                except (OSError, RuntimeError):
+                    pass  # Keep the claim until an exact Stop can verify settlement.
             r["failure"] = str(exc)[:2000]
             self._write(r)
             raise
+        r.pop('submission_pending', None)
+        self._write(r)
         return self._status(r)
 
     def _stop_owned(self, r):
         props = self._describe(r)
+        load = props.get('LoadState')
+        if (props.get('Job') != '' or load not in {'loaded', 'not-found'}
+                or (load == 'not-found' and (r.get('submission_pending') or not _inactive_without_job(props)))):
+            raise RuntimeError('Run submission or another job is unconfirmed; refusing to release its port.')
         if props["ActiveState"] != "inactive":
             verb = "reset-failed" if props["ActiveState"] == "failed" else "stop"
             policy = _POLICIES[r.get("engine", LLAMA_CPP)]
             p = _command(["systemctl", "--user", verb, self._unit(r)], timeout=policy.stop_seconds + 7)
             if p.returncode:
                 raise RuntimeError(p.stderr.strip() or "Stop failed")
-            if self._describe(r)["ActiveState"] != "inactive":
-                raise RuntimeError("Unit has not stopped; refusing to replace it")
+            props = self._describe(r)
+        if not _inactive_without_job(props):
+            raise RuntimeError("Unit has not stopped; refusing to replace it")
         r.pop("failure", None)
+        r.pop('submission_pending', None)
+        r['port_released'] = True
         self._write(r)
 
     def stop(self, expected_run_id: str) -> dict:
-        with self._lock():
+        self.supervisor.require()
+        with self._reservation(), self._lock(mutate=True):
             r = self._read()
-            if not r or expected_run_id != r["id"] or not self._status(r)["managed"]:
+            if (not r or expected_run_id != r['id'] or (r.get('port_released') is True
+                    and not r.get('failure') and not r.get('submission_pending'))):
                 raise RuntimeError("Run changed or is not owned")
             self._stop_owned(r)
             return self._status(r)
 
     def logs(self) -> list[str]:
-        with self._lock():
+        if not self.supervisor.available:
+            return []
+        with self._lock() if self.legacy_observation else nullcontext():
             r = self._read()
             if not r:
                 return []

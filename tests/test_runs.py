@@ -312,8 +312,285 @@ def test_clean_exit_reconciles_without_phantom_run(supervisor, port):
         [sys.executable, "-c", "import time; time.sleep(.2)"], "exits cleanly", port
     )
     until(lambda: Runs(supervisor.state_dir, port).status()["state"] == "idle")
+    assert supervisor.stop(attempt["run_id"])["state"] == "idle"
     with pytest.raises(RuntimeError):
         supervisor.stop(attempt["run_id"])
+
+
+@pytest.fixture
+def run_manager(tmp_path, port, monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdash import runs
+
+    manager = SimpleNamespace(unit=None, props={}, execute=runs._command, unavailable=False)
+
+    def submit(argv):
+        manager.unit = next(arg.removeprefix('--unit=') for arg in argv if arg.startswith('--unit='))
+        description = next(arg.removeprefix('--description=') for arg in argv if arg.startswith('--description='))
+        manager.props = dict(LoadState='loaded', ActiveState='active', Job='', MainPID='0',
+                             Transient='yes', Description=description)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    manager.submit = submit
+
+    def command(argv, **_):
+        if argv == ['systemd-run', '--help']:
+            return subprocess.CompletedProcess(argv, 0, '--expand-environment=', '')
+        if argv[0] == 'systemd-run':
+            return manager.submit(argv)
+        if argv[:3] == ['systemctl', '--user', 'show']:
+            if manager.unavailable:
+                raise RuntimeError('manager unavailable')
+            unit = argv[-1]
+            props = manager.props if unit == manager.unit and manager.props else dict(
+                LoadState='not-found', ActiveState='inactive', Job='')
+            return subprocess.CompletedProcess(argv, int(props['LoadState'] == 'not-found'),
+                                               '\n'.join(f'{key}={value}' for key, value in dict(Id=unit, **props).items()), '')
+        pytest.fail(f'unexpected supervisor control or HTTP request: {argv}')
+
+    monkeypatch.setattr(runs, '_command', command)
+    return runs.Runs(tmp_path / 'state', port, legacy_observation=False, reservation_check=lambda _: False), manager
+
+
+def test_upgrade_keeps_legacy_run_lock_and_tightens_only_on_control(run_manager, port, monkeypatch):
+    from lmdash.runs import Runs
+    from lmdash.supervisor import Supervisor
+
+    runs, manager = run_manager
+    old = runs.launch([sys.executable], 'existing run', port)
+    lock = runs.state_dir / 'run.lock'
+    lock.chmod(0o644)
+    before = lock.stat()
+    upgraded = Runs(runs.state_dir, port, legacy_observation=True,
+                    supervisor=Supervisor('literal_argv_unsupported'))
+    assert upgraded.status()['run_id'] == old['run_id']
+    assert lock.stat().st_mode == before.st_mode
+
+    def stop_owned(record):
+        assert record['id'] == old['run_id']
+        info = lock.stat()
+        assert (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino)
+        assert info.st_mode & 0o777 == 0o600
+        manager.props = {}
+
+    monkeypatch.setattr(upgraded, '_stop_owned', stop_owned)
+    assert upgraded.stop(old['run_id'])['state'] == 'idle'
+
+
+def test_clean_exit_releases_port_claim_without_writing_status(run_manager, port):
+    from lmdash.runs import Runs
+
+    runs, manager = run_manager
+    runs.launch([sys.executable], 'exits cleanly', port)
+    assert runs.port_claimed(port)
+    record = runs.state_dir / 'run.json'
+    before = record.read_bytes()
+    manager.props = {}  # Exact, now-collected transient unit, as reported by the manager.
+    restarted = Runs(runs.state_dir, port, legacy_observation=False)
+    assert restarted.status()['state'] == 'idle'
+    assert not restarted.port_claimed(port)
+    assert record.read_bytes() == before
+
+
+@pytest.mark.parametrize('operation', ['port claim', 'supervisor detection'])
+def test_missing_private_manager_never_contacts_ambient_tcp_bus(tmp_path, port, monkeypatch, operation):
+    import os
+    import shutil
+    from select import select
+    from threading import Thread
+
+    from lmdash.runs import Runs
+    from lmdash.supervisor import Supervisor
+
+    if shutil.which('systemctl', path=os.defpath) is None:
+        pytest.skip('needs the real systemctl client')
+    monkeypatch.setenv('PATH', os.defpath)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    runner = Runs(tmp_path / 'state', port, legacy_observation=False)
+    runner._write({'id': 'a' * 32, 'owner': 'b' * 32, 'name': 'fixture', 'port': port, 'argv': ['fixture']})
+    connections = []
+    with socket.socket() as bus:
+        bus.bind(('127.0.0.1', 0))
+        bus.listen()
+        bus.settimeout(.5)
+        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', f'tcp:host=127.0.0.1,port={bus.getsockname()[1]}')
+
+        def count_connection():
+            try:
+                conn, address = bus.accept()
+            except TimeoutError:
+                return
+            with conn:
+                connections.append(address)
+
+        worker = Thread(target=count_connection)
+        worker.start()
+        try:
+            if operation == 'port claim':
+                assert runner.port_claimed(port)
+            else:
+                assert Supervisor.detect().reason == 'user_manager_unavailable'
+        finally:
+            worker.join(timeout=1)
+        assert not connections and not select([bus], [], [], 0)[0]
+
+
+def test_exact_stop_reconciles_collected_unit_without_dispatch(run_manager, port):
+    runs, manager = run_manager
+    started = runs.launch([sys.executable], 'exited', port)
+    manager.props = {}
+    with pytest.raises(RuntimeError, match='Run changed'):
+        runs.stop('a' * 32)
+    result = runs.stop(started['run_id'])
+    assert result['state'] == 'idle' and result['run_id'] is None
+    with pytest.raises(RuntimeError, match='Run changed'):
+        runs.stop(started['run_id'])
+
+
+@pytest.mark.parametrize('diagnostic', [
+    'Access denied',
+    'Cannot set property ExecStartEx, or unknown property.\n'
+    'Hint: --expand-environment=no is not supported by old systemd',
+])
+def test_explicit_manager_rejection_releases_claim(run_manager, port, diagnostic):
+    from lmdash.runs import Runs
+
+    runs, manager = run_manager
+
+    def denied(argv):
+        assert runs.port_claimed(port), 'reserve before invoking systemd-run'
+        return subprocess.CompletedProcess(argv, 1, '', f'Failed to start transient service unit: {diagnostic}\n')
+
+    manager.submit = denied
+    with pytest.raises(RuntimeError, match='Failed to start transient service unit'):
+        runs.launch([sys.executable], 'rejected', port)
+    restarted = Runs(runs.state_dir, port, legacy_observation=False)
+    failed = restarted.status()
+    assert failed['state'] == 'failed' and diagnostic in failed['detail']
+    assert not restarted.port_claimed(port)
+    assert restarted.stop(failed['run_id'])['state'] == 'idle'
+
+
+def test_systemd_run_missing_at_submission_is_not_pending(run_manager, port, tmp_path, monkeypatch):
+    from lmdash import _listener_metadata
+
+    runs, manager = run_manager
+    monkeypatch.setattr(_listener_metadata, 'user_manager_environment', lambda: {'PATH': str(tmp_path / 'empty-bin')})
+    manager.submit = manager.execute
+    with pytest.raises(RuntimeError, match='systemd-run'):
+        runs.launch([sys.executable], 'client disappeared', port)
+    assert not runs.port_claimed(port)
+
+
+def test_real_systemd_run_predispatch_disconnect_waits_for_exact_readback(run_manager, port, monkeypatch):
+    import os
+    import shutil
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from urllib.parse import quote_from_bytes
+
+    runs, manager = run_manager
+    if shutil.which('systemd-run', path=os.defpath) is None:
+        pytest.skip('needs the real systemd-run client')
+
+    with TemporaryDirectory(prefix='sd-') as runtime, socket.socket(socket.AF_UNIX) as marker_socket:
+        marker = Path(runtime) / 'systemd/private'
+        marker.parent.mkdir()
+        marker_socket.bind(str(marker))
+        monkeypatch.setenv('PATH', os.defpath)
+        monkeypatch.setenv('XDG_RUNTIME_DIR', runtime)
+        monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', 'tcp:host=127.0.0.1,port=1')
+
+        invoke = subprocess.run
+
+        def disconnect_before_exec(argv, **kwargs):
+            assert argv[0] == 'systemd-run' and '--user' in argv
+            assert kwargs['env']['XDG_RUNTIME_DIR'] == runtime
+            assert kwargs['env']['DBUS_SESSION_BUS_ADDRESS'] == 'unix:path=' + quote_from_bytes(os.fsencode(marker))
+            marker.unlink()  # Validated path disappears before systemd-run connects.
+            manager.unavailable = True
+            return invoke(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, 'run', disconnect_before_exec)
+        manager.submit = manager.execute
+        with pytest.raises(RuntimeError, match=r'Failed to connect to .*bus.*: No such file or directory'):
+            runs.launch([sys.executable], 'manager went away', port)
+
+    record = runs._read()
+    assert not record.get('submission_pending'), 'the request never went to a manager'
+    assert runs.port_claimed(port), 'no manager yet, no readback'
+    manager.unavailable = False
+    manager.unit = runs._unit(record)
+    manager.props = dict(LoadState='loaded', ActiveState='inactive', Job='', MainPID='0',
+                         Description='different owner', Transient='yes')
+    with pytest.raises(RuntimeError, match='ownership mismatch'):
+        runs.stop(record['id'])
+    assert runs.port_claimed(port)
+    manager.props = {}
+    with pytest.raises(RuntimeError, match='Run changed'):
+        runs.stop('f' * 32)
+    assert runs.stop(record['id'])['state'] == 'idle'
+    assert not runs.port_claimed(port)
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'unrecognized rejection'])
+def test_ambiguous_submission_retains_claim_without_touching_listener(run_manager, port, failure):
+    from select import select
+
+    from lmdash.runs import Runs
+
+    runs, manager = run_manager
+
+    def lose_reply(argv):
+        if failure == 'timeout':
+            raise RuntimeError('systemd-run timed out') from subprocess.TimeoutExpired(argv, 15)
+        return subprocess.CompletedProcess(argv, 1, '', 'Failed to start transient service unit: Connection reset by peer\n')
+
+    manager.submit = lose_reply
+    with pytest.raises(RuntimeError):
+        runs.launch([sys.executable], 'might have queued', port)
+    restarted = Runs(runs.state_dir, port, legacy_observation=False)
+    with socket.socket() as foreign:
+        foreign.bind(('127.0.0.1', port))
+        foreign.listen()
+        failed = restarted.status()
+        assert failed['state'] == 'failed' and failed['run_id']
+        assert restarted.port_claimed(port)
+        with pytest.raises(RuntimeError, match='unconfirmed'):
+            restarted.stop(failed['run_id'])
+        assert restarted.port_claimed(port)
+        assert not select([foreign], [], [], 0)[0]
+
+
+@pytest.mark.parametrize('change', [
+    dict(Job='19'), dict(MainPID='42'), dict(Description='wrong owner'),
+    dict(LoadState='not-found', ActiveState='active'),
+])
+def test_unsettled_unit_metadata_keeps_claim(run_manager, port, change):
+    runs, manager = run_manager
+    submitted = runs.launch([sys.executable], 'settlement unknown', port)
+    manager.props['ActiveState'] = 'inactive'
+    manager.props.update(change)
+    assert runs.port_claimed(port)
+    with pytest.raises(RuntimeError):
+        runs.stop(submitted['run_id'])
+    assert runs.port_claimed(port)
+
+
+def test_not_found_unit_cannot_authorize_a_probe(run_manager, port, monkeypatch):
+    import os
+
+    import lmdash.runs as runtime
+
+    runs, manager = run_manager
+    runs.launch([sys.executable], 'does not own the listener', port)
+    monkeypatch.setattr(runtime, 'socket_activation_excluded', lambda _: True)
+    with socket.socket() as foreign:
+        foreign.bind(('127.0.0.1', port))
+        foreign.listen()
+        manager.props.update(LoadState='not-found', MainPID=str(os.getpid()), Description='wrong owner')
+        assert runs.status()['state'] == 'unknown'
 
 
 def test_stopping_alternate_port_rediscovers_default_external(supervisor, server, port):

@@ -1,0 +1,169 @@
+import {useLayoutEffect,useRef,useState} from 'react';
+import {api,errorText,launchSupervisorIssue,type Observation,type SetupStatus} from './api';
+import {Alert} from './components';
+import {ReportedModels} from './Observation';
+import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
+import ExactCommand from './ExactCommand';
+import LocalSetupPlan,{ModelFolderPlan} from './LocalSetupPlan';
+import './onboarding.css';
+
+export type SetupDestination='add'|'scan'|'preview';
+type Props={
+  startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
+  refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
+  onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
+};
+
+function engineRegistrationIssue(reason:string){
+  switch(reason){
+    case 'engine_candidate_missing':return 'This candidate is no longer installed.';
+    case 'engine_candidate_unexecutable':return 'This candidate is no longer executable.';
+    case 'engine_candidate_unsupported':return 'This candidate did not pass the llama.cpp compatibility check.';
+    case 'engine_candidate_not_trusted':return 'LMDash could not verify this candidate’s source. Review it before registering it from the terminal.';
+    case 'engine_probe_timed_out':return 'This candidate did not respond before the engine check timed out.';
+    case 'engine_candidate_changed':return 'This candidate changed during the check. Review it and try again.';
+    case 'config_busy':return 'LMDash configuration is busy. Try registering the engine again.';
+    case 'config_not_accessible':case 'config_not_editable':case 'config_not_writable':
+      return 'LMDash could not update its configuration to register this engine.';
+    case 'plan_stale':return 'Setup changed before this engine could be registered. Check again.';
+    default:return 'LMDash could not register this engine. Try another candidate or check again.';
+  }
+}
+
+function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refreshObservation:Props['refreshObservation']}){
+  const [entered,setEntered]=useState<string|undefined>(),[tested,setTested]=useState<Observation|null>(null);
+  const [busy,setBusy]=useState<'test-connection'|'connect'|null>(null),[error,setError]=useState('');
+  const [confirmed,setConfirmed]=useState(false);
+  const input=useRef<HTMLInputElement>(null);
+  useLayoutEffect(()=>{input.current?.focus();},[]);
+  const value=entered??(saved?String(saved.port):'');
+  const port=Number(value);
+  const valid=/^\d{1,5}$/.test(value)&&port>=1024&&port<=65535;
+  const canConfirm=tested?.port===port&&tested.state==='reachable'&&!confirmed;
+  async function request(action:'test-connection'|'connect'){
+    if(busy||!valid||action==='connect'&&!canConfirm)return;
+    setError('');setTested(null);setConfirmed(false);setBusy(action);
+    try{
+      const result=await api<Observation>(`/setup/${action}`,{port});
+      setTested(result);
+      await refreshObservation();
+      setConfirmed(action==='connect'&&result.state==='reachable');
+    }catch(e){setError(errorText(e));}finally{setBusy(null);}
+  }
+  return <section className="setup-route" aria-labelledby="setup-server-title">
+    <h3 id="setup-server-title">Connect a running server</h3>
+    <p>Use the port of a running llama.cpp or Ollama server on this computer (127.0.0.1). LMDash can read an OpenAI-compatible model list but cannot start or stop the server.</p>
+    <form onSubmit={e=>{e.preventDefault();void request('test-connection');}}>
+      <label className="field setup-port">Local server port<input ref={input} type="text" inputMode="numeric" placeholder="e.g. 8080" value={value} aria-describedby="setup-port-help" onChange={e=>{setEntered(e.target.value);setTested(null);setConfirmed(false);setError('');}} readOnly={!!busy}/></label>
+      <p id="setup-port-help" className="field-help">Enter a number from 1024 to 65535, not a URL.</p>
+      <div className="setup-actions">
+        <button disabled={!!busy||!valid}>Test connection</button>
+        <button className="primary" type="button" disabled={!!busy||!valid||!canConfirm} onClick={()=>void request('connect')}>Connect (observe-only)</button>
+      </div>
+    </form>
+    {error&&<Alert>{error}</Alert>}
+    <div className="setup-result" role="status">
+      {busy?<p>{busy==='connect'?'Saving and checking the connection…':'Checking the model list…'}</p>:tested&&<>
+        {tested.state==='reachable'&&<strong>{confirmed?'Connected (observe-only)':'Model API found. Select Connect to save this check.'}</strong>}
+        <ReportedModels observation={tested}/>
+      </>}
+    </div>
+  </section>;
+}
+
+function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onCheck,onUseEngine,onJump,onConnectRoute}:
+  Pick<Props,'data'|'error'|'canScan'|'needsModelFolder'|'canPreview'|'locked'|'onCheck'|'onUseEngine'|'onJump'>&{onConnectRoute:()=>void}){
+  const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
+  const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
+  useLayoutEffect(()=>{title.current?.focus();},[]);
+  const engineReady=data?.engine.state==='available'&&data.engine.reason==='engine_capabilities_verified';
+  const existingEngine=data?.legacy&&data.engine.reason==='legacy_engine_configured';
+  const unchecked=data?.engine.reason==='engine_registered_unchecked';
+  const modelReady=data?.model.state==='available';
+  const launchIssue=launchSupervisorIssue(data?.supervisor);
+
+  async function check(candidate?:string){
+    if(busy)return;
+    setIssue('');setNotice('');setBusy(true);
+    try{
+      if(candidate!==undefined){
+        const {engine}=await onUseEngine(candidate);
+        if(engine.state==='available'&&engine.reason==='engine_capabilities_verified')setNotice('Engine check complete.');
+        else setIssue(engineRegistrationIssue(engine.reason));
+      }else{await onCheck();setNotice('Setup and model library checked.');}
+    }catch(e){setIssue(errorText(e));}
+    finally{setBusy(false);}
+  }
+
+  return <section className="setup-route" aria-labelledby="setup-local-title">
+    <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
+    <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
+    {data&&<ol className="setup-steps">
+      <li>
+        <h4>{engineReady?'Engine ready':existingEngine?'Existing engine configuration':unchecked?'Engine registered — not checked':'Get llama.cpp'}</h4>
+        {engineReady?<p>The selected llama.cpp binary passed the compatibility check.</p>:<>
+          {existingEngine&&<p>You can keep using your existing launch configuration.</p>}
+          {data.engine.candidates.length>0?<>
+            <p>{unchecked?'Check the configured binary before previewing or starting a model.':'Choose a candidate to check its compatibility.'}</p>
+            <ul className="setup-candidates">{data.engine.candidates.map(({id,label})=><li key={id}>
+              <span>{label}</span><button aria-disabled={busy} aria-description={label} onClick={()=>{if(!busy){recheck.current?.focus();void check(id);}}}>{id==='configured'?'Check engine compatibility':'Use this engine'}</button>
+            </li>)}</ul>
+          </>:!existingEngine&&<>
+            {data.engine.state==='unsupported'&&<p>This engine cannot be used here. Check the build and platform before trying again.</p>}
+            {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
+            <EngineRecipe/>
+          </>}
+          <LocalSetupPlan installKind={data.install_kind} target="engine"/>
+        </>}
+      </li>
+      <li>
+        <h4>{modelReady?'Model ready':'Get a model'}</h4>
+        {modelReady?<p>The library has a usable GGUF file.</p>:<>
+          <ModelRecipe/>
+          <div className="setup-actions">
+            <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
+            {canScan&&<button disabled={locked||busy} onClick={()=>onJump('scan')}>Scan configured folder</button>}
+          </div>
+          {needsModelFolder&&<ModelFolderPlan installKind={data.install_kind}/>}
+        </>}
+      </li>
+      <li>
+        <h4>{launchIssue?'Start the server in a terminal':'Preview & launch'}</h4>
+        {launchIssue&&<p>{data.supervisor.available?launchIssue:'Managed Start/Stop is unavailable in this session.'} You can still start a server yourself and connect without giving LMDash control.</p>}
+        {!(engineReady||existingEngine&&!launchIssue)||!modelReady?<p>Add a model file and check engine compatibility before starting a model.</p>:!launchIssue?
+          <>
+            <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
+            <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>
+            <StarterTest/>
+          </>:<>
+            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/><StarterTest/></>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
+            <div className="setup-actions"><button onClick={onConnectRoute}>Connect the server from your terminal</button></div>
+          </>}
+      </li>
+    </ol>}
+    {!data&&!error&&<p role="status">Checking what is installed…</p>}
+    {(issue||error)&&<Alert>{issue||error}</Alert>}
+    <div className="setup-actions"><button ref={recheck} aria-disabled={busy} onClick={()=>void check()}>Check again</button></div>
+    <p className="setup-result" role="status">{busy?'Checking setup…':notice}</p>
+  </section>;
+}
+
+export default function Onboarding(props:Props){
+  const {startLocal,data,refreshObservation,onSkip}=props;
+  const title=useRef<HTMLHeadingElement>(null);
+  const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
+  useLayoutEffect(()=>{if(!startLocal)title.current?.focus();},[startLocal]);
+  return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
+    <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
+    {data?.config_read_only?<Alert>Setup can’t safely edit this configuration. The workspace still uses the settings it read at startup. To enable Setup changes, use a regular, user-owned <code>config.toml</code> and restart LMDash.</Alert>:<p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>}
+    <div className="setup-actions">
+      {!data?.config_read_only&&<>
+        <button aria-pressed={route==='connect'} onClick={()=>setRoute('connect')}>Connect a running server</button>
+        <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
+      </>}
+      <button onClick={onSkip}>Skip for now</button>
+    </div>
+    {!data?.config_read_only&&route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
+    {!data?.config_read_only&&route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
+  </section>;
+}

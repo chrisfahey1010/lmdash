@@ -1,0 +1,81 @@
+# Set up LMDash from the terminal
+
+The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. After [installing the release candidate](README.md#install-a-linux-release-candidate), use `~/.local/bin/lmdash` from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
+
+1. **Check prerequisites without writing anything.** No executable candidates are run; no services or HTTP endpoints are contacted.
+
+   ```sh
+   ~/.local/bin/lmdash setup preflight --json
+   ```
+
+   Before a source build, preflight also works with `python3 -B -m lmdash` from the checkout (Python 3.11 or newer, no virtual environment). Without `systemd --user`, run the dashboard in the foreground; observing a supported server does not require a user manager.
+
+2. **Review exactly one chosen change or group of changes.** To observe an already-running llama.cpp or Ollama server, read its port from its own launcher and substitute it below (this example uses `18080`). To register a local llama.cpp binary and an optional directory containing existing models, substitute your own **absolute paths**. A root is not required to add a single GGUF in the dashboard.
+
+   ```sh
+   ~/.local/bin/lmdash setup plan --json --observe-llm-port 18080
+   ```
+
+   ```sh
+   ~/.local/bin/lmdash setup plan --json --details \
+     --llama-binary '/absolute/path/to/llama-server' \
+     --model-root '/absolute/path/to/model folder'
+   ```
+
+   `--details` displays private paths; leave it off in transcripts sent to a hosted agent. If you approve the displayed changes, substitute the exact returned `plan_id`:
+
+   ```sh
+   ~/.local/bin/lmdash setup apply '<plan_id>'
+   ~/.local/bin/lmdash doctor --json
+   ```
+
+   Decline by **not** running `apply`. The preview writes only a private receipt under the LMDash state directory. Apply updates configuration only; it doesn't install software, scan your library, start a model, or take over another process. Register a binary only if you trust its source: explicit approval runs that binary's help and version checks. Other llama.cpp builds may set different device and network defaults; only the pinned CPU recipe is tested here.
+
+3. **Open the dashboard and verify.** Run `~/.local/bin/lmdash url`, then `~/.local/bin/lmdash serve` and visit that URL.
+
+   - **llama.cpp:** In **Help → Setup → Run a model on this computer**, choose **Check again** to discover a CLI registration, then **Check engine compatibility** for the configured binary. **Check again** does not execute it. A versioned profile shows **Engine ready** only after an explicit check of the current binary in that dashboard process. Restarting the dashboard or replacing the binary requires a new check; it does not stop an existing inference run. Legacy profiles keep their existing launch path.
+   - **Model folder:** Use **Set a model folder** in the Model library or plan `--model-root` on its own in the terminal. Choose a folder that contains models, not your home directory. After applying, restart only the dashboard instance for this profile, then explicitly choose **Scan folder** in the Model library. **Check again** does not reload the root or index files. For a single file or the pinned starter, **Add GGUF** works without setting a folder. Choose **CPU starter** and review the exact launch command before starting a model.
+   - **External server:** Use **Help → Setup → Connect a running server → Test connection** or request the individual configured check with `~/.local/bin/lmdash doctor --json --check-endpoint observe-llm`. A model list verifies observation only, not inference.
+
+## Verify in the dashboard
+
+If an indexed GGUF is missing or has changed, restore any missing parts at their original paths and use **Recheck this file** on its Model library row. This re-inspects that entry in place and keeps its presets. **Refresh library** reloads the list without re-inspecting files.
+
+When an observe-only connection uses the runtime port, LMDash shows **Observe-only server** if the listening sockets still match the last explicit check. This is a local metadata match, not another model-list request, liveness check, or permission to control the server. If the listener changes or LMDash restarts, use **Test connection** again.
+
+## CLI status and safety
+
+| Status | Next action |
+| --- | --- |
+| `not_configured` | Choose a port or path, or leave the optional item unset. |
+| `candidate` | Review the source or listener, then explicitly confirm or test it. |
+| `available` / `reachable` | Proceed; reachability is not proof of a model response. |
+| `needs_input` | Follow the reported `action`. Don't guess at a directory, port, or permission. |
+| `conflict` | Make a new plan if stale. Choose another port or use the original owner's controls; never stop an unknown process to clear it. |
+| `unsupported` | Leave the option unset or follow the reported local fix. |
+
+JSON is one versioned object on stdout. Exit codes: `0` succeeded (optional items may be missing), `2` needs a choice or conflict resolution, `1` operation error. Stop before installing anything unless you've reviewed the source, version, cost, and destination. Never stop the model serving your setup agent to make room for a test. LMDash is loopback-only and intended for a single-user workstation; that does not make local commands or outputs private from other processes or from a hosted agent you share them with.
+
+## Optional integrations
+
+In **Help → Optional integrations**, enter the port of a service you already run on `127.0.0.1`. **Test connection** checks metadata without saving. **Connect (observe-only)** checks it again, then saves only the port. Runtime shows the latest explicit check for that saved port; after a dashboard restart, test it again. Setup never starts a service, and choosing a port does not authorize contact with an unidentified or socket-activated listener.
+
+| Integration | Recognized process and read-only HTTP contract |
+| --- | --- |
+| ComfyUI | Direct Python `main.py` in a `ComfyUI` checkout with `server.py` and `comfy/`. `GET /system_stats`: a JSON object with a `system` object and `devices` array. A verified check offers an **Open ComfyUI** link. |
+| Kokoro | Direct Python `kokoro_server.py` wrapper. `GET /health`: a JSON object with `status: "ok"` and a nonblank, printable `voice_default` string of at most 256 characters. |
+| Parakeet | Direct Python `hermes_parakeet_server.py` wrapper. `GET /health`: a JSON object with `ok: true`, an integer `pid` matching the sole verified listener process, and a nonblank, printable `model_dir` string of at most 4096 characters. |
+
+Checks require a listener owned by the dashboard user and a recognized process (or the locally authorized ComfyUI unit for managed status). They accept HTTP 200 and UTF-8 JSON, with a one-second HTTP deadline, a 64 KiB body limit and an 80 KiB wire limit; no proxy, redirects, or compression. Setup does not submit speech, audio, images, or workflows. These metadata contracts were exercised with synthetic services. They do not imply compatibility with other wrappers or prove synthesis, transcription, or image generation; there is no tested speech installation recipe here.
+
+From the terminal, use `setup plan --json --comfyui-port <port>`, review and apply the receipt, then run `doctor --json --check-endpoint comfyui`. The plan and apply do not contact the listener. Regular `doctor` does not probe it either.
+
+**Existing installs:** Browser Connect and CLI setup do not replace existing managed or implicit legacy controls. On an unversioned profile, an old `comfyui_port` by itself still leaves legacy ComfyUI Start/Stop intact. To replace those controls with observation, edit `${XDG_CONFIG_HOME:-$HOME/.config}/lmdash/config.toml` locally: set `comfyui_port` and `comfyui_observe_only = true`, without `comfyui_unit`. On a legacy profile, setting `kokoro_port` or `parakeet_port` locally opts that service out of its legacy wrapper controls. Do not add `version = 1` merely to enable an integration.
+
+**Advanced local controls:** See [the example TOML](examples/config.example.toml). Set `comfyui_unit` and `comfyui_port` locally to opt in to controls for an existing `systemd --user` service. Start requires an inactive, loaded unit and a free, non-socket-activated port. Stop requires an identified listener owned by the current unit invocation. The optional `[private_socket]` mapping takes an exclusive `.socket`/`.service` pair. Runtime checks unit metadata only; **Ready on demand** does not contact the socket. Start targets the socket; Stop targets both units. Use a Unix socket or a TCP port distinct from the dashboard, inference, and integration ports: a unit-name mapping does not declare a numeric port reservation. Setup does not install or modify unit files.
+
+Clients confirming either new managed action must send the original eligible row's `action_token` from `GET /api/status` as `expected_action_token` in the JSON POST to `/api/services/{id}/{action}`. The token binds the current dashboard, private config revision, requested action, and unit/invocation evidence; it is not a credential. If the action is stale or unconfirmed, refresh and check the original unit locally before retrying. Legacy controls still accept `{}`. Known or unverified socket activation blocks compatibility health probes too. Process, listener, and systemd metadata are heuristic evidence, not authentication or an atomic guarantee against port or unit handoff.
+
+`GET /api/status` includes `services_status`. Only `ready` with no rows means there are no connected integrations. `busy` means a profile operation is in progress; `unavailable` means no fresh service snapshot could be read. Keep any last-known rows visible in those cases, but don't offer actions from them. Recheck always opens the saved service and port; it doesn't send a probe until you choose **Test connection**.
+
+Within one profile, cooperating setup writers and workload controls share a nonblocking lock on the private state directory, acquired before the separate config or per-run/service lock. An in-flight run retains its port. When the manager verifies a clean exit, a status check can recognize that the port is no longer reserved without changing the run record. An exact, verified Stop can reconcile the retained record. Uncertain submission or ownership stays reserved; don't clear the record to make an operation succeed. This coordination does not bind the kernel port or serialize manual edits, external processes, independent profiles, or systemd actions outside LMDash.

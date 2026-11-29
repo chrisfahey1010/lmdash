@@ -1,6 +1,6 @@
 """Local GGUF catalog. Only inspect metadata and the tensor directory, never weights."""
 from contextlib import contextmanager
-from functools import lru_cache
+from functools import lru_cache, partial
 import hashlib
 from itertools import chain
 import json
@@ -14,6 +14,21 @@ import uuid
 from .engine import REASONING_LEVELS, file_signature, files_current, validate_options
 from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
+
+
+def _model_file_issue(model):
+    changed = False
+    for path in model['shards']:
+        try:
+            if file_signature(path) != model['file_signatures'].get(path):
+                changed = True
+        except (FileNotFoundError, NotADirectoryError):
+            return 'missing', 'A model file is missing. Restore it at its saved path, then recheck it.'
+        except (OSError, ValueError):
+            return 'unreadable', 'A model file cannot be read. Check the file and its permissions, then recheck it.'
+    if changed:
+        return 'changed', 'File changed since it was added. Recheck it to use the current file.'
+    return None
 
 
 def _reasoning_effort(template):
@@ -140,6 +155,7 @@ _ALIASES = {
         ('Qwen3.8 27B Uncensored · Q4_K_P', 'Qwen3.8-27B-Uncensored'),
 }
 _BASELINE, _PLAIN, _MTP = 'Verified 9B baseline', 'Suggested · untested', 'Suggested MTP · untested'
+_CPU_STARTER = 'CPU starter'
 
 
 def _parts(file):
@@ -203,9 +219,12 @@ def _projectors(directory, model_stem):
     return compatible
 
 
-def _seed(stem, model):
-    verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
+def _seed(stem, model, *, basic, default_port):
     fallback = re.sub(r'[^\w.+\-]+', '-', stem).strip('-.+')[:128] or 'local-model'
+    if basic:
+        return {_CPU_STARTER: validate_options(dict(alias=fallback, context=2048, gpu_layers='0'),
+                                               basic=True, default_port=default_port)}
+    verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
     alias = _ALIASES.get(stem, (stem, fallback))[1]
     options = dict(alias=alias,
                    context=65000 if verified else 8192, cache_k='q4_0' if verified else 'q8_0',
@@ -219,9 +238,15 @@ def _seed(stem, model):
 
 
 class Library:
-    def __init__(self, db_path: Path, root: Path):
-        self.db_path, self.root = Path(db_path), Path(root).expanduser().resolve()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Path, root: Path | None, *, basic: bool = False, default_port: int = 8080):
+        self.db_path = Path(db_path)
+        self.root = Path(root).expanduser().resolve() if root is not None else None
+        self.basic, self.default_port = basic, default_port
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            pass  # Leave original catalog permissions and contents intact.
         with self._db() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
@@ -298,7 +323,7 @@ class Library:
         else:
             mtp, evidence = 'absent', 'No positive nextn_predict_layers or .nextn. tensor found in the GGUF directory.'
         model_id = hashlib.sha256(str(file).encode()).hexdigest()
-        display = _ALIASES.get(name, (name,))[0]
+        display = name if self.basic else _ALIASES.get(name, (name,))[0]
         model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
                      architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
                      file_signatures=signatures, shards=list(map(str, parts)),
@@ -306,20 +331,24 @@ class Library:
                      projectors=sorted(candidates), projector_signatures=candidates)
         if problems:
             model['error'] = '; '.join(problems)
-        seeds = _seed(name, model)
         with self._db() as db:
-            db.execute('INSERT INTO models VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-                       (model_id, json.dumps(model)))
-            for label, options in seeds.items():
-                db.execute('''INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)
-                           ON CONFLICT(model_id, name) DO UPDATE SET options=excluded.options
-                           WHERE presets.customized=0''',
-                           (str(uuid.uuid4()), model_id, label, json.dumps(options)))
-            for stale in {_BASELINE, _PLAIN, _MTP} - seeds.keys():
-                db.execute('DELETE FROM presets WHERE model_id=? AND name=? AND customized=0', (model_id, stale))
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute('SELECT data FROM models WHERE id=?', (model_id,)).fetchone()
+            if prior is not None:
+                # Refresh evidence, not identity or presets. Automatic seeds
+                # from earlier releases are pinned just like user-saved rows.
+                model['name'] = json.loads(prior['data'])['name']
+                db.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model_id))
+            else:
+                db.execute('INSERT INTO models VALUES (?, ?)', (model_id, json.dumps(model)))
+                for label, options in _seed(name, model, basic=self.basic, default_port=self.default_port).items():
+                    db.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
+                               (str(uuid.uuid4()), model_id, label, json.dumps(options)))
         return model
 
     def scan(self):
+        if self.root is None:
+            raise ValueError('No GGUF folder configured. Add a GGUF by path first, or configure a model folder.')
         seen, errors = set(), []
         external = (Path(p) for m in self.models() if not Path(m['path']).is_relative_to(self.root)
                     for p in m['shards'] if Path(p).is_file())
@@ -338,9 +367,10 @@ class Library:
         with self._db() as db:
             models = [json.loads(r[0]) for r in db.execute('SELECT data FROM models')]
         for model in models:
-            if not files_current(model['file_signatures']):
-                reason = 'File missing or changed since inspection. Rescan the library.'
-                model.update(available=False, mtp='unknown', mtp_evidence=reason, error=reason, reasoning_effort=None)
+            if (issue := _model_file_issue(model)) is not None:
+                kind, reason = issue
+                model.update(available=False, mtp='unknown', mtp_evidence=reason,
+                             error=reason, file_issue=kind, reasoning_effort=None)
             elif 'reasoning_effort' not in model:  # Catalogs indexed before effort support.
                 model['reasoning_effort'] = None
                 if model['available']:
@@ -352,13 +382,12 @@ class Library:
                                    if files_current({p: model['projector_signatures'][p]})]
         return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))
 
-    @staticmethod
-    def _preset_store(model_id):
+    def _preset_store(self, model_id):
         if model_id.startswith('strata:'):
             return 'strata_presets', validate_overrides
         if model_id.startswith('maya:'):
             return 'maya_presets', validate_maya_overrides
-        return 'presets', validate_options
+        return 'presets', partial(validate_options, basic=self.basic, default_port=self.default_port)
 
     def presets(self, model_id: str) -> list[dict]:
         table, _ = self._preset_store(model_id)
@@ -370,9 +399,12 @@ class Library:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or not name.isprintable():
             raise ValueError('Preset name must contain 1–100 printable characters.')
         name = name.strip()
-        if name.casefold() in {s.casefold() for s in (_BASELINE, _PLAIN, _MTP)}:
-            raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
         table, validate = self._preset_store(model_id)
+        reserved = (_BASELINE, _PLAIN, _MTP)
+        if table == 'presets' and self.basic:
+            reserved += (_CPU_STARTER,)
+        if name.casefold() in {s.casefold() for s in reserved}:
+            raise ValueError('Choose a different name; that name is reserved for a supplied preset.')
         options = validate(options)
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')

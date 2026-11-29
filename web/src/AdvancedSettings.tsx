@@ -15,19 +15,20 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   if(o.projector&&!m.projectors.includes(o.projector))return 'The saved projector is unavailable. Refresh projectors or choose None.';
   if(o.reasoning_effort&&(!engine.reasoning_effort||!m.reasoning_effort?.levels.includes(o.reasoning_effort)))return 'The saved effort is no longer supported. Choose Model default.';
   if(o.reasoning_budget!=null&&(!Number.isInteger(o.reasoning_budget)||Number(o.reasoning_budget)<0||Number(o.reasoning_budget)>Number(o.context)))return 'Reasoning budget must be between 0 and the context length, or blank.';
-  for(const [key,label] of [['temperature','Temperature'],['top_k','Top K'],['top_p','Top P'],['min_p','Min P'],['repeat_penalty','Repeat penalty']] as const){if(typeof o[key]!=='number'||!Number.isFinite(o[key]))return `Enter a number for ${label}.`;}
+  for(const [key,label] of [['temperature','Temperature'],['top_k','Top K'],['top_p','Top P'],['min_p','Min P'],['repeat_penalty','Repeat penalty']] as const){if(engine.basic&&o[key]===null)continue;if(typeof o[key]!=='number'||!Number.isFinite(o[key]))return `Enter a number for ${label}.`;}
   return '';
 }
 
-type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;locked:boolean;refresh:()=>Promise<void>};
+type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean};
 const basename=(path:string)=>path.split('/').at(-1)||path;
 
-export default function AdvancedSettings({model,options:o,edit,issue,locked,refresh}:Props){
+export default function AdvancedSettings({model,options:o,edit,issue,previewBlock,locked,refresh,basic}:Props){
   const heading=useId(),projectorHelp=useId(),budgetHelp=useId();
   const key=JSON.stringify(o);
   const [result,setResult]=useState<{key:string;model:LlamaModel;value?:Preview;error?:string}|null>(null);
   const [scanning,setScanning]=useState(false),[scanIssue,setScanIssue]=useState(''),[scanNote,setScanNote]=useState('');
   useEffect(()=>{
+    if(previewBlock){setResult(null);return;}
     if(issue)return;
     const ctrl=new AbortController();
     const timer=setTimeout(async()=>{
@@ -35,16 +36,19 @@ export default function AdvancedSettings({model,options:o,edit,issue,locked,refr
       catch(e){if(!ctrl.signal.aborted)setResult({key,model,error:errorText(e)});}
     },180);
     return()=>{clearTimeout(timer);ctrl.abort();};
-  },[key,model,issue]);
+  },[key,model,issue,previewBlock]);
   const current=result?.key===key&&result.model===model?result:null;
   const command=issue?'':current?.value?.command??'';
   async function rescan(){
     setScanning(true);setScanIssue('');setScanNote('');
     try{await refresh();setScanNote('Projector list refreshed.');}catch(e){setScanIssue(errorText(e));}finally{setScanning(false);}
   }
-  const num=(key:keyof Options,label:string,step='any')=><label className="field">{label}<input type="number" step={step} value={String(o[key]??'')} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined} onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:''):Number(e.target.value)})}/></label>;
+  const num=(key:keyof Options,label:string,step='any')=>{
+    const optional=basic&&key!=='port'&&key!=='draft_max';
+    return <label className="field">{label}<input type="number" step={step} value={String(o[key]??'')} placeholder={optional?'Engine default':undefined} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined} onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:optional?null:''):Number(e.target.value)})}/></label>;
+  };
   const caches=['f32','f16','bf16','q8_0','q5_0','q5_1','q4_0','q4_1','iq4_nl'];
-  const cache=(key:'cache_k'|'cache_v',label:string)=><label className="field">{label}<select value={o[key]} onChange={e=>edit({[key]:e.target.value})}>{Array.from(new Set([...caches,o[key]])).map(v=><option key={v}>{v}</option>)}</select></label>;
+  const cache=(key:'cache_k'|'cache_v',label:string)=><label className="field">{label}<select value={o[key]??''} onChange={e=>edit({[key]:e.target.value||null})}>{basic&&<option value="">Engine default</option>}{Array.from(new Set(o[key]?[...caches,o[key]]:caches)).map(v=><option key={v}>{v}</option>)}</select></label>;
   return <section className="advanced-settings" aria-labelledby={heading}>
     <div className="group-heading"><h3 id={heading}>Advanced settings</h3><span className="field-help">Next launch only</span></div>
     <div className="vision-settings">
@@ -58,6 +62,6 @@ export default function AdvancedSettings({model,options:o,edit,issue,locked,refr
     <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div></fieldset>
     <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}<label className="field">GPU layers<input value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>{num('draft_max','Draft maximum','1')}</div></fieldset>
     <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
-    <ExactCommand command={command} issue={issue||current?.error}/>
+    {previewBlock?<p className="field-help">{previewBlock}</p>:<ExactCommand command={command} issue={issue||current?.error}/>}
   </section>;
 }

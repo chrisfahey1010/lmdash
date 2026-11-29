@@ -77,6 +77,7 @@ def test_end_to_end_api_contract():
         assert {key: value for key, value in status.items() if key != "ram"} == {
             "run": {"state": "idle"},
             "services": [],
+            "services_status": "ready",
             "gpu": None,
         }
         assert c.get("/api/logs").json()["lines"] == ["line"]
@@ -116,6 +117,125 @@ def test_end_to_end_api_contract():
 
 
 from fastapi.testclient import TestClient
+
+def test_basic_cpu_preset_previews_exactly_the_argv_launched(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_engine import CORE_FLAGS, fake_build
+    from test_library import gguf
+
+    root, inference_port, dashboard_port = tmp_path / 'models', 31677, 31678
+    library = Library(tmp_path / 'db', root, basic=True, default_port=inference_port)
+    # Even a model that historically got an advanced alias/preset and has a
+    # projector or MTP available should get the same CPU/text-only defaults.
+    stem = 'Qwen3.5-9B-HauhauCS-Q4_K_M'
+    path = gguf(root / f'{stem}.gguf', layers=1, tensors=('blk.64.nextn.eh_proj.weight',))
+    gguf(root / 'mmproj-F16.gguf', arch='clip')
+    binary = fake_build(tmp_path / 'llama-server', CORE_FLAGS)
+    llama = LlamaCpp(library, binary, basic=True, default_port=inference_port)
+    launches = []
+
+    def launch(argv, name, port, _, *, engine, identity, configuration):
+        launches.append((argv, name, port, engine, identity, configuration))
+        return {'state': 'loading'}
+
+    backend = SimpleNamespace(library=library, root=root, engines=EngineCatalog(llama),
+                              runs=SimpleNamespace(launch=launch))
+    with TestClient(create_app(backend=backend, port=dashboard_port),
+                    base_url=f'http://127.0.0.1:{dashboard_port}', headers={'X-LMDash-Request': '1'}) as c:
+        engine = c.get('/api/library').json()['engine']
+        assert engine['basic'] is True and engine['default_port'] == inference_port
+        added = c.post('/api/library/add', json={'path': str(path)})
+        assert added.is_success, added.text
+        model = added.json()['model']
+        assert model['name'] == stem and model['projectors'] and model['mtp'] == 'present'
+        [preset] = c.get(f"/api/presets/{model['id']}").json()['presets']
+        assert preset['name'] == 'CPU starter'
+        options = preset['options']
+        assert options == dict(alias=stem, context=2048, gpu_layers='0', port=inference_port,
+                               mtp=False, draft_max=2, projector='', reasoning=None,
+                               cache_k=None, cache_v=None, temperature=None, top_k=None,
+                               top_p=None, min_p=None, repeat_penalty=None)
+        body = {'model_id': model['id'], 'options': options}
+        preview = c.post('/api/preview', json=body)
+        assert preview.is_success, preview.text
+        value = preview.json()
+        argv = [str(binary), '-m', str(path), '--alias', stem, '--host', '127.0.0.1',
+                '--port', str(inference_port), '-c', '2048', '-ngl', '0']
+        assert value['argv'] == shlex.split(value['command']) == argv
+        assert value['model_name'] == stem and value['port'] == inference_port
+        assert c.post('/api/preview', json={**body, 'options': {k: v for k, v in options.items() if k != 'port'}}).json() == value
+        assert c.post('/api/launch', json=body).json() == {'state': 'loading'}
+        assert launches == [(argv, stem, inference_port, 'llama.cpp', stem, body)]
+        copy = c.post(f"/api/presets/{model['id']}", json={'name': 'CPU duplicate', 'options': options})
+        assert copy.is_success, copy.text
+        assert copy.json()['preset']['options'] == options
+        assert c.post('/api/library/scan', json={}).is_success
+        assert c.get(f"/api/presets/{model['id']}").json()['presets'] == [preset, copy.json()['preset']]
+
+
+def test_model_preview_and_launch_refuse_an_explicit_integration_port(tmp_path, monkeypatch):
+    import sys
+    from lmdash.__main__ import assemble
+    from lmdash.api import create_app
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+    from test_engine import BASIC, CORE_FLAGS, fake_build
+    from test_library import gguf
+    from test_onboarding import listener, private_profile
+
+    env = private_profile(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    bin_dir = Path(env['PATH'])
+    bin_dir.mkdir()
+    (bin_dir / 'python3').symlink_to(sys.executable)
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor())
+    settings = Settings.load()
+    settings.initialize()
+    binary = fake_build(tmp_path / 'llama-server', CORE_FLAGS)
+    with listener() as (_, dashboard), listener() as (_, inference), listener() as (_, integration):
+        settings.config_path.write_text(f'version = 1\nport = {dashboard}\ninference_port = {inference}\n'
+                                        f'kokoro_port = {integration}\nllama_binary = "{binary}"\n')
+    backend = assemble(Settings.load())
+    model = backend.library.add(str(gguf(tmp_path / 'model.gguf')))
+    launched = []
+    backend.runs.launch = lambda *args, **kwargs: launched.append(args) or {'state': 'loading'}
+    with TestClient(create_app(backend=backend, port=dashboard, setup=backend.setup),
+                    base_url=f'http://127.0.0.1:{dashboard}', headers={'X-LMDash-Request': '1'}) as client:
+        checked = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+        assert checked.is_success and checked.json()['engine']['reason'] == 'engine_capabilities_verified'
+        body = {'model_id': model['id'], 'options': dict(BASIC, port=integration)}
+        for route in ('preview', 'launch'):
+            response = client.post('/api/' + route, json=body)
+            assert response.status_code == 422 and 'integration' in response.json()['detail']
+        assert not launched
+
+
+def test_basic_api_distinguishes_missing_engine_from_unsupported_feature_without_launch(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_engine import BASIC, CORE_FLAGS, fake_build
+    from test_library import gguf
+
+    library = Library(tmp_path / 'db', None, basic=True)
+    model = library.add(str(gguf(tmp_path / 'model.gguf')))
+    binary = tmp_path / 'llama-server'
+    backend = SimpleNamespace(library=library, engines=EngineCatalog(LlamaCpp(library, binary, basic=True)))
+    with TestClient(create_app(backend=backend, port=31678), base_url='http://127.0.0.1:31678',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        body = {'model_id': model['id'], 'options': dict(BASIC, cache_v='q8_0')}
+        missing = c.post('/api/preview', json=body)
+        assert missing.status_code == 422 and 'Cannot probe llama-server' in missing.json()['detail']
+        fake_build(binary, CORE_FLAGS)
+        unsupported = c.post('/api/preview', json=body)
+        assert unsupported.status_code == 422
+        assert 'Unsupported llama-server feature: value cache type.' in unsupported.json()['detail']
+        # No supervisor exists in this fixture: rejected input must never reach it.
+        assert c.post('/api/launch', json=body).json() == unsupported.json()
+        for selector in ('basic', 'legacy'):
+            options = dict(BASIC, **{selector: True})
+            assert c.post('/api/preview', json={**body, 'options': options}).json()['detail'] == f'Unknown options: {selector}'
 
 
 def test_save_overwrites_selected_preset_by_id_and_save_as_never_overwrites(tmp_path):
@@ -178,6 +298,46 @@ def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_libra
         assert preview.is_success, preview.text
         argv = preview.json()['argv']
         assert argv[argv.index('--mmproj') + 1] == str(projector)
+
+
+def test_restored_gguf_is_rechecked_in_place_without_scanning_or_changing_presets(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_engine import fake_build
+    from test_library import gguf
+
+    root = tmp_path / 'models'
+    library = Library(tmp_path / 'db', root, basic=True)
+    file = gguf(root / 'model.gguf')
+    model_id = library.add(str(file))['id']
+    presets = library.presets(model_id)
+    gguf(root / 'unrelated.gguf')
+    backend = SimpleNamespace(library=library, root=root,
+                              engines=EngineCatalog(LlamaCpp(library, fake_build(tmp_path / 'llama-server'))))
+    saved = file.read_bytes()
+    file.unlink()
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        def only_model():
+            [model] = c.get('/api/library').json()['models']
+            assert model['id'] == model_id
+            return model
+
+        missing = only_model()
+        assert not missing['available'] and missing['file_issue'] == 'missing'
+        endpoint = f'/api/library/{model_id}/refresh'
+        failed = c.post(endpoint, json={})
+        assert failed.status_code == 422
+        assert 'restore' in failed.json()['detail'].lower()
+        file.write_bytes(saved)
+        changed = only_model()
+        assert not changed['available'] and changed['file_issue'] == 'changed'
+        assert only_model() == changed
+        repaired = c.post(endpoint, json={})
+        assert repaired.is_success, repaired.text
+        assert only_model()['available']
+        assert not only_model().get('file_issue')
+        assert library.presets(model_id) == presets
 
 
 def test_local_only_and_no_cross_origin_actions():

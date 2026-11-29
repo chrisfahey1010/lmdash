@@ -1,10 +1,70 @@
 """Construct local llama-server argv. This module does not launch inference."""
+from collections.abc import Iterator
 from functools import lru_cache
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+from typing import Any, NamedTuple
+
+STARTER_VERSION = 'version: 1.0.0-dev (build 12359, commit b1b770d90)'
+
+
+def _version_line(output: str) -> str:
+    lines = [s.strip() for s in output.splitlines() if s.strip()]
+    return next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
+
+
+def _help_options(output: str) -> tuple[set[str], bool]:
+    flags, mtp_type = set(), False
+    for line in output.splitlines():
+        # Only recognize declarations, not flags casually mentioned in help prose.
+        if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line.lstrip()):
+            names = re.findall(r'-[\w-]+', declaration[1])
+            flags.update(names)
+            if '--spec-type' in names:
+                mtp_type = bool(re.search(r'(?<![\w-])draft-mtp(?![\w-])', line))
+    return flags, mtp_type and '--spec-draft-n-max' in flags
+
+
+class LlamaCapabilities(NamedTuple):
+    version: str
+    flags: tuple[str, ...]
+    mtp: bool
+
+    def describe(self, *, verified: bool = False) -> dict:
+        version = self.version
+        if verified and not re.fullmatch(r'version: (?:\d+\.\d+\.\d+(?:-dev)? )?\(build \d+, commit [0-9a-f]+\)', version):
+            # A fork may print arbitrary text in --version. Never pass it through
+            # to a fresh dashboard; keep the original only for internal policy.
+            version = ''
+        return dict(available=True, version=version, flags=list(self.flags), mtp=self.mtp,
+                    reasoning_effort='--reasoning-effort' in self.flags)
+
+
+def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabilities:
+    flags, mtp = _help_options(help_output)
+    return LlamaCapabilities(_version_line(version_output), tuple(sorted(flags)), mtp)
+
+
+def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+
+class EngineConfirmation(NamedTuple):
+    path: Path
+    identity: tuple[int, ...]
+    capabilities: LlamaCapabilities
+
+    def matches(self, binary: Path | None) -> bool:
+        if self.path != binary:
+            return False
+        try:
+            return (self.path.resolve(strict=True) == self.path
+                    and tuple(file_signature(self.path)) == self.identity)
+        except (OSError, RuntimeError, ValueError):
+            return False
 
 
 @lru_cache(maxsize=16)
@@ -16,21 +76,10 @@ def _probe(path, fingerprint):
                                 timeout=6, check=True, text=True, errors='replace')
         return result.stdout
 
-    version_text, help_text = run('--version'), run('--help')
-    lines = [s.strip() for s in version_text.splitlines() if s.strip()]
-    version = next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
-    flags, mtp_type = set(), False
-    for line in help_text.splitlines():
-        # Only recognize declarations, not flags casually mentioned in help prose.
-        declaration = re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line)
-        if declaration:
-            names = re.findall(r'-[\w-]+', declaration[1])
-            flags.update(names)
-            if '--spec-type' in names:
-                mtp_type = bool(re.search(r'(?<![\w-])draft-mtp(?![\w-])', line))
-    if not flags or not version:
+    result = parse_capabilities(run('--version'), run('--help'))
+    if not result.flags or not result.version:
         raise ValueError('llama-server returned no recognizable version or option declarations.')
-    return version, tuple(sorted(flags)), mtp_type and '--spec-draft-n-max' in flags
+    return result
 
 
 def capabilities(binary: Path) -> dict:
@@ -39,9 +88,7 @@ def capabilities(binary: Path) -> dict:
         st = path.stat()
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError('Not an executable file.')
-        version, flags, mtp = _probe(str(path), (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size))
-        return dict(available=True, version=version, mtp=mtp, flags=list(flags),
-                    reasoning_effort='--reasoning-effort' in flags)
+        return _probe(str(path), file_identity(st)).describe()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return dict(available=False, version='', mtp=False, flags=[], reasoning_effort=False,
                     error=f'Cannot probe llama-server at {binary}: {exc}')
@@ -54,23 +101,33 @@ _CACHES = 'f32 f16 bf16 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1'.split()
 _CHOICE = {'cache_k': _CACHES, 'cache_v': _CACHES, 'reasoning': ('off', 'on', 'auto')}
 REASONING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _REQUIRED = (_INTEGER.keys() | _REAL.keys() | _CHOICE.keys() | {'alias', 'gpu_layers', 'mtp', 'projector'}) - {'port'}
+_BASIC_REQUIRED = {'alias', 'context', 'gpu_layers'}
+_ENGINE_DEFAULT_FIELDS = _REAL.keys() | _CHOICE.keys() | {'top_k'}
 
 
-def validate_options(options: dict) -> dict:
+def validate_options(options: dict, *, basic: bool = False, default_port: int = 8080) -> dict:
     """Strict JSON types and bounded values, shared with preset storage."""
     if not isinstance(options, dict):
         raise ValueError('Options must be an object.')
     extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort'})
-    missing = _REQUIRED - options.keys()
+    missing = (_BASIC_REQUIRED if basic else _REQUIRED) - options.keys()
     if extra or missing:
         raise ValueError(('Unknown options: ' + ', '.join(sorted(map(str, extra)))) if extra else
                          ('Missing options: ' + ', '.join(sorted(missing))))
-    o = {'port': 8080, **options}
+    o: dict[str, Any] = {'port': default_port}
+    if basic:
+        o.update(dict.fromkeys(_ENGINE_DEFAULT_FIELDS))
+        o.update(mtp=False, projector='', draft_max=2)
+    o.update(options)
     for key, (low, high) in {**_INTEGER, **_REAL}.items():
+        if basic and key in _ENGINE_DEFAULT_FIELDS and o[key] is None:
+            continue
         types = (int,) if key in _INTEGER else (int, float)
         if type(o[key]) not in types or not low <= o[key] <= high:
             raise ValueError(f'{key} must be {"an integer" if key in _INTEGER else "a number"} from {low} to {high}.')
     for key, values in _CHOICE.items():
+        if basic and o[key] is None:
+            continue
         if o[key] not in values:
             raise ValueError(f'{key} must be one of: {", ".join(values)}.')
     if type(o['mtp']) is not bool:
@@ -104,7 +161,7 @@ def file_signature(path):
     st = Path(path).stat()
     if not stat.S_ISREG(st.st_mode):
         raise ValueError('not a regular file')
-    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size]
+    return list(file_identity(st))
 
 
 def files_current(signatures):
@@ -114,8 +171,116 @@ def files_current(signatures):
         return False
 
 
-def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
-    o = validate_options(options)
+class UnsupportedLlamaFeature(ValueError):
+    """The executable could be probed but does not advertise a required option."""
+
+
+def _model_options(model, o, caps, *, basic):
+    """File-specific opt-ins; preserve the legacy order and validation."""
+    if o['mtp']:
+        if model.get('mtp') != 'present':
+            raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
+        if not caps['mtp']:
+            message = 'This llama-server build does not advertise draft-mtp with --spec-draft-n-max.'
+            if basic:
+                raise UnsupportedLlamaFeature(f'Unsupported MTP (--spec-type): {message}')
+            raise ValueError(message)
+        yield 'MTP', '--spec-type', 'draft-mtp'
+        yield 'MTP draft limit', '--spec-draft-n-max', o['draft_max']
+    if o['projector']:
+        yield 'vision projector', '--mmproj', o['projector']
+    if o.get('reasoning_budget') is not None:
+        yield 'reasoning budget', '--reasoning-budget', o['reasoning_budget']
+    if (effort := o.get('reasoning_effort')) is not None:
+        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
+            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
+        yield 'reasoning effort', '--reasoning-effort', effort
+
+
+class _BasicFlag(NamedTuple):
+    feature: str
+    names: tuple[str, ...]
+    value: str | int | None = None
+    required: bool = True
+
+
+def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | None = None,
+                 options: dict | None = None) -> Iterator[_BasicFlag]:
+    """Semantic flags, in launch order. Registration checks the same requirements."""
+    o = {} if options is None else options
+    # Never infer model identity, loopback address, context, or offload from defaults.
+    yield _BasicFlag('local model file', ('-m', '--model'), model_path)
+    yield _BasicFlag('served alias', ('--alias',), o.get('alias'))
+    yield _BasicFlag('loopback binding', ('--host',), '127.0.0.1')
+    yield _BasicFlag('inference port', ('--port',), o.get('port'))
+    yield _BasicFlag('context length', ('-c', '--ctx-size'), o.get('context'))
+    yield _BasicFlag('GPU layers', ('-ngl', '--gpu-layers', '--n-gpu-layers'), o.get('gpu_layers'))
+
+    # The tested starter promises explicit CPU, text-only, and offline settings.
+    # Other builds can retain their own device, networking, slot, and UI defaults.
+    if cpu:
+        yield _BasicFlag('disable device offload', ('--device', '-dev'), 'none', pinned)
+        yield _BasicFlag('disable KV offload', ('--no-kv-offload', '-nkvo'), required=pinned)
+        yield _BasicFlag('disable operation offload', ('--no-op-offload',), required=pinned)
+    if pinned and text_only:
+        yield _BasicFlag('text-only mode', ('--no-mmproj',))
+    yield _BasicFlag('parallel slots', ('-np', '--parallel'), 1, False)
+    yield _BasicFlag('inference threads', ('-t', '--threads'), 4, False)
+    yield _BasicFlag('batch threads', ('-tb', '--threads-batch'), 4, False)
+    yield _BasicFlag('HTTP threads', ('--threads-http',), 2, False)
+    yield _BasicFlag('offline mode', ('--offline',), required=pinned)
+    yield _BasicFlag('disable bundled web UI', ('--no-webui', '--no-ui'), required=False)
+
+
+def supports_basic_cpu_launch(caps: LlamaCapabilities) -> bool:
+    """Check an approved probe's output against the basic text-only CPU policy."""
+    flags = set(caps.flags)
+    policy = _basic_flags(pinned=caps.version == STARTER_VERSION, cpu=True, text_only=True)
+    return bool(caps.version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
+
+
+def _basic_argv(executable, model, o, caps):
+    argv, flags = [executable], set(caps['flags'])
+    pinned = caps.get('version') == STARTER_VERSION
+
+    def add(feature, value, *names, required=True):
+        for name in names:
+            if name in flags:
+                argv.append(name)
+                if value is not None:
+                    argv.append(str(value))
+                return
+        if required:
+            raise UnsupportedLlamaFeature(
+                f'Unsupported llama-server feature: {feature}. This build does not advertise {" or ".join(names)}.'
+            )
+
+    # Every validated numeric spelling of zero needs the same CPU protections;
+    # leave the caller's literal value in the argv and saved options.
+    layers = o['gpu_layers']
+    cpu = layers != 'all' and int(layers) == 0
+    for item in _basic_flags(pinned=pinned, cpu=cpu, text_only=not o['projector'],
+                             model_path=model['path'], options=o):
+        add(item.feature, item.value, *item.names, required=item.required)
+
+    for key, label, *names in (
+        ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),
+        ('cache_v', 'value cache type', '-ctv', '--cache-type-v'),
+        ('reasoning', 'thinking mode', '--reasoning'),
+        ('temperature', 'temperature', '--temp'),
+        ('top_k', 'top K', '--top-k'),
+        ('top_p', 'top P', '--top-p'),
+        ('min_p', 'min P', '--min-p'),
+        ('repeat_penalty', 'repeat penalty', '--repeat-penalty'),
+    ):
+        if o[key] is not None:
+            add(label, o[key], *names)
+    for label, flag, value in _model_options(model, o, caps, basic=True):
+        add(label, value, flag)
+    return argv
+
+
+def _validate_model_files(model, o):
     if not model.get('available') or not all(_readable(p) for p in [model.get('path'), *model.get('shards', [])]):
         raise ValueError('Model unavailable: a model file or shard is missing, unreadable or invalid.')
     if not files_current(model.get('file_signatures', {})):
@@ -125,10 +290,35 @@ def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
     if o['projector'] and 'projector_signatures' in model:
         if not files_current({o['projector']: model['projector_signatures'].get(o['projector'])}):
             raise ValueError('The selected projector has changed since inspection. Rescan before launching.')
-    caps = capabilities(binary)
-    if not caps['available']:
-        raise ValueError(caps['error'])
-    argv = [str(Path(binary).expanduser().resolve()), '-m', model['path'], '--alias', o['alias'],
+
+
+def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str]:
+    """Format the tested foreground command after the caller checks both asset hashes."""
+    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
+                         basic=True, default_port=port)
+    _validate_model_files(model, o)
+    # These exact spellings were checked against the b12359 Linux x64 CPU bundle.
+    # Do not use this static capability set for other builds or advanced options.
+    flags = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
+             '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+    return _basic_argv(str(binary.resolve()), model, o, {'version': STARTER_VERSION, 'flags': flags})
+
+
+def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
+               default_port: int = 8080, checked: EngineConfirmation | None = None) -> list[str]:
+    o = validate_options(options, basic=basic, default_port=default_port)
+    _validate_model_files(model, o)
+    if checked is not None:
+        caps = checked.capabilities.describe()
+        executable = str(checked.path)
+    else:
+        caps = capabilities(binary)
+        if not caps['available']:
+            raise ValueError(caps['error'])
+        executable = str(Path(binary).expanduser().resolve())
+    if basic:
+        return _basic_argv(executable, model, o, caps)
+    argv = [executable, '-m', model['path'], '--alias', o['alias'],
             '-c', str(o['context']), '-ctk', o['cache_k'], '-ctv', o['cache_v'],
             '--jinja', '--reasoning', o['reasoning'], '--reasoning-preserve',
             '-ngl', o['gpu_layers'], '-np', '1', '--temp', str(o['temperature']),
@@ -136,20 +326,8 @@ def build_argv(binary: Path, model: dict, options: dict) -> list[str]:
             str(o['min_p']), '--repeat-penalty', str(o['repeat_penalty']), '-fa',
             'on', '--metrics', '--cors-origins', 'localhost', '--host', '127.0.0.1',
             '--port', str(o['port'])]
-    if o['mtp']:
-        if model.get('mtp') != 'present':
-            raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
-        if not caps['mtp']:
-            raise ValueError('This llama-server build does not advertise draft-mtp with --spec-draft-n-max.')
-        argv.extend(['--spec-type', 'draft-mtp', '--spec-draft-n-max', str(o['draft_max'])])
-    if o['projector']:
-        argv.extend(['--mmproj', o['projector']])
-    if o.get('reasoning_budget') is not None:
-        argv.extend(['--reasoning-budget', str(o['reasoning_budget'])])
-    if (effort := o.get('reasoning_effort')) is not None:
-        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
-            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
-        argv.extend(['--reasoning-effort', effort])
+    for _, flag, value in _model_options(model, o, caps, basic=False):
+        argv.extend([flag, str(value)])
     missing = [s for s in argv if s.startswith('-') and s not in caps['flags']]
     if missing:
         raise ValueError('llama-server does not advertise: ' + ', '.join(missing))

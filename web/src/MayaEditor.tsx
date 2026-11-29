@@ -1,5 +1,5 @@
 import {useEffect,useId,useState,type ReactNode} from 'react';
-import {Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
+import {Layers3,Save,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,sameMayaOverrides,type Engine,type MayaModel,type MayaOptions,type MayaOverrides,type MayaPreset,type MayaPreview,type MayaSettings,type Run} from './api';
 import {Alert,Modal} from './components';
 import ExactCommand from './ExactCommand';
@@ -65,8 +65,8 @@ function useMayaPreview(model:MayaModel,request:string,delay:number){
   return request&&result?.model===model&&result.request===request?result:undefined;
 }
 
-type Props={model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
-export default function MayaEditor({model,modelName,engine,libraryError,run,locked,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
+export default function MayaEditor({model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [initialRun]=useState(()=>run?.managed&&run.engine==='maya'&&run.configuration?.model_id===model.id?run.configuration:undefined);
   const [draft,setDraft]=useState<MayaDraft|null>(rememberedDraft??null);
@@ -99,7 +99,7 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,lock
   const previewIssue=localIssue||current?.error;
   const base=presets?.find(p=>p.id===draft?.presetId),presetId=base?.id??'';
   const dirty=!!validation||!sameMayaOverrides(overrides,base?.options??{});
-  const block=preview?runtimeIssue(run,preview.port,'maya'):'';
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'maya',observedPort):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='maya'&&run.state!=='failed'&&configuration?.model_id===model.id&&!!options
     &&configuration.options.revision===options.revision&&run.port===preview?.port&&presetId===(configuration.preset_id??'')
@@ -140,8 +140,7 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,lock
   function choiceField<K extends keyof typeof choices>(key:K,label:string){
     return <label className="field">{label}<select aria-describedby={helpId} value={fields[key]??''} disabled={disableFields} onChange={e=>edit({[key]:e.target.value||undefined})}><option value="">{native(settings?.[key])}</option>{choices[key].map(value=><option key={value}>{value}</option>)}</select></label>;
   }
-  return <section className="panel editor" aria-label="Launch configuration">
-    <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">Maya</span></div>
+  return <>
     <div className="editor-scroll">
       <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3></div></div>
       <div className="form-group">
@@ -184,5 +183,5 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,lock
       if(preview&&options)onLaunch({engine:'maya',model_id:model.id,name:model.name,options,preset_id:presetId||null,preview});
     }}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={()=>{if(!saving){setSaveAs(false);setSaveError('');}}}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these overrides for <strong>{model.name}</strong>. The native configuration stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||previewIssue)&&<Alert>{saveError||previewIssue}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={()=>setSaveAs(false)}>Cancel</button><button className="preset-save" disabled={saveBlocked||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}
-  </section>;
+  </>;
 }

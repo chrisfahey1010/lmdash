@@ -1,33 +1,36 @@
-import {useEffect,useId,useState,type ReactNode} from 'react';
-import {Box,CircuitBoard,FileBox,Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
+import {useEffect,useId,useMemo,useState,type ReactNode} from 'react';
+import {CircuitBoard,FileBox,Layers3,Save,SquareStack} from 'lucide-react';
 import {api,defaults,errorText,gib,preferred,presetPath,sameOptions,type Engine,type LaunchConfiguration,type LlamaModel,type Options,type Preset,type Run} from './api';
 import {Alert,Modal,titleCase} from './components';
 import AdvancedSettings,{optionIssue} from './AdvancedSettings';
 import LaunchBar from './LaunchBar';
 import {runtimeIssue,type LaunchRequest} from './launch';
-function launchPreset(config:LaunchConfiguration, model:LlamaModel, presets:Preset[]){
+function launchPreset(config:LaunchConfiguration, fallback:Options, presets:Preset[]){
   if(config.preset_id!==undefined)return presets.find(p=>p.id===config.preset_id);
   // Older runs have options but no preset ID. Match by values when possible.
-  const initial={...defaults(model),...config.options};
-  return preferred(presets.filter(p=>sameOptions({...defaults(model),...p.options},initial)))??preferred(presets);
+  const initial={...fallback,...config.options};
+  return preferred(presets.filter(p=>sameOptions({...fallback,...p.options},initial)))??preferred(presets);
 }
 export type LlamaDraft={options:Options;presetId:string};
-type Props={model:LlamaModel;modelName:string;engine:Engine;run:Run|null;locked:boolean;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void;engineChoice:ReactNode;rememberedDraft?:LlamaDraft;onDraft:(draft:LlamaDraft)=>void};
-export default function Editor({model,modelName,engine,run,locked,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft}:Props){
+type Props={model:LlamaModel;modelName:string;engine:Engine;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void;engineChoice:ReactNode;rememberedDraft?:LlamaDraft;onDraft:(draft:LlamaDraft)=>void};
+export default function Editor({model,modelName,engine,run,observedPort,locked,controlIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft}:Props){
   const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId();
   const [initialLaunch]=useState(()=>(run?.engine??'llama.cpp')==='llama.cpp'&&run?.configuration?.model_id===model.id?run.configuration:undefined);
   const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[saveAs,setSaveAs]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
   const [initialDraft]=useState(()=>rememberedDraft);
-  useEffect(()=>{const ctrl=new AbortController();setProblem('');api<{presets:Preset[]}>(presetPath(model.id),undefined,ctrl.signal).then(r=>{if(ctrl.signal.aborted)return;const p=initialLaunch?launchPreset(initialLaunch,model,r.presets):preferred(r.presets);setPresets(r.presets);setPresetId(initialDraft?.presetId??p?.id??'');setOptions(initialDraft?.options??{...defaults(model),...(initialLaunch?.options??p?.options)});}).catch(e=>{if(!ctrl.signal.aborted)setProblem(errorText(e));});return()=>ctrl.abort();},[model.id,retry,initialLaunch,initialDraft]);
+  const fallback=useMemo(()=>defaults(model,engine.basic,engine.default_port),[model.name,engine.basic,engine.default_port]);
+  useEffect(()=>{const ctrl=new AbortController();setProblem('');api<{presets:Preset[]}>(presetPath(model.id),undefined,ctrl.signal).then(r=>{if(ctrl.signal.aborted)return;const p=initialLaunch?launchPreset(initialLaunch,fallback,r.presets):preferred(r.presets);setPresets(r.presets);setPresetId(initialDraft?.presetId??p?.id??'');setOptions(initialDraft?.options??{...fallback,...(initialLaunch?.options??p?.options)});}).catch(e=>{if(!ctrl.signal.aborted)setProblem(errorText(e));});return()=>ctrl.abort();},[model.id,retry,initialLaunch,initialDraft,fallback]);
   useEffect(()=>{if(options)onDraft({options,presetId});},[options,presetId,onDraft]);
-  const base=presets.find(p=>p.id===presetId),dirty=!!options&&!!base&&!sameOptions({...defaults(model),...base.options},options);
+  const base=presets.find(p=>p.id===presetId),dirty=!!options&&!!base&&!sameOptions({...fallback,...base.options},options);
   const configuration=run?.configuration;
   const unchanged=!!options&&run?.managed&&(run.engine??'llama.cpp')==='llama.cpp'&&run.state!=='failed'&&configuration?.model_id===model.id
-    &&presetId===(launchPreset(configuration,model,presets)?.id??'')
-    &&sameOptions(options,{...defaults(model),...configuration.options});
+    &&presetId===(launchPreset(configuration,fallback,presets)?.id??'')
+    &&sameOptions(options,{...fallback,...configuration.options});
   const edit=(delta:Partial<Options>)=>setOptions(o=>o?{...o,...delta}:o);
   const issue=options?optionIssue(options,model,engine):'';
-  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file and scan again.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'');
+  const previewBlock=engine.basic?(libraryError?'Library status is stale. Refresh the model library.':
+    !engine.available?'Check engine compatibility in Help → Setup to preview the command.':''):'';
+  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Use Recheck this file in the Model library.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'','llama.cpp',observedPort);
   const saveBlock=issue||(!model.available?'This model file is unavailable.':!engine.available?'llama-server is unavailable.':'');
   const mtpSupport=model.mtp==='present'&&engine.mtp;
   const effort=model.reasoning_effort;
@@ -46,11 +49,12 @@ export default function Editor({model,modelName,engine,run,locked,libraryError,r
       setPresets(items);setPresetId(p.id);setSaveAs(false);
     }catch(e){setSaveError(errorText(e));}finally{setSaving(false);}
   }
-  return <section className="panel editor" aria-label="Launch configuration"><div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">llama.cpp</span></div><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
+  return <><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
+    {!model.available&&model.error&&<Alert>{model.error} Use <strong>Recheck this file</strong> in the Model library.</Alert>}
     {problem&&<><Alert>{problem}</Alert><button onClick={()=>setRetry(v=>v+1)}>Retry presets</button></>}{!options&&!problem&&<p className="muted">Loading presets…</p>}{options&&
     <div className="form-group"><div className="group-heading"><h3>Launch preset</h3>{dirty&&<span className="modified">Modified</span>}</div>
       <div className="preset-row">
-        <label className="preset-select"><SquareStack/><select aria-label="Saved preset" value={presetId} disabled={locked||saving} onChange={e=>{const p=presets.find(v=>v.id===e.target.value);setPresetId(p?.id??'');setOptions({...defaults(model),...p?.options});setSaveError('');}}>{!presetId&&<option value="">Unsaved configuration</option>}{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <label className="preset-select"><SquareStack/><select aria-label="Saved preset" value={presetId} disabled={locked||saving} onChange={e=>{const p=presets.find(v=>v.id===e.target.value);setPresetId(p?.id??'');setOptions({...fallback,...p?.options});setSaveError('');}}>{!presetId&&<option value="">Unsaved configuration</option>}{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
         <div className="preset-actions">
           <button className="preset-save" title={base?`Save changes to ${base.name}`:'Select a saved preset to overwrite'} onClick={()=>void savePreset(false)} disabled={!dirty||!!saveBlock||locked||saving}><Save/> Save</button>
           <button className="preset-save" title="Save current options as a new preset" onClick={()=>{setName('');setSaveError('');setSaveAs(true);}} disabled={locked||saving}>Save As</button>
@@ -62,18 +66,18 @@ export default function Editor({model,modelName,engine,run,locked,libraryError,r
     {options&&<>
     <div className="form-group common"><div className="group-heading"><h3>Common overrides</h3></div><div className="field-grid common-fields">
       <label className="field">Context length<div className="unit-input"><input aria-label="Context length" type="number" min="1" step="1" value={options.context} onChange={e=>edit({context:e.target.value===''?'':Number(e.target.value)})}/><span>tokens</span></div></label>
-      <label className="field">Thinking mode<select aria-describedby={modeHelp} value={options.reasoning} onChange={e=>{const reasoning=e.target.value as Options['reasoning'];edit(reasoning==='off'?{reasoning,reasoning_effort:undefined}:{reasoning});}}><option value="auto">Auto · follow template</option><option value="on">On · enable thinking</option><option value="off">Off · disable thinking</option></select></label>
+      <label className="field">Thinking mode<select aria-describedby={modeHelp} value={options.reasoning??''} onChange={e=>{const reasoning=(e.target.value||null) as Options['reasoning'];edit(reasoning==='off'?{reasoning,reasoning_effort:undefined}:{reasoning});}}>{engine.basic&&<option value="">Engine default</option>}<option value="auto">Auto · follow template</option><option value="on">On · enable thinking</option><option value="off">Off · disable thinking</option></select></label>
       <label className="field">Default reasoning effort<select aria-describedby={effortHelp} value={savedEffort??''} disabled={options.reasoning==='off'||(!levels.length&&!savedEffort)} onChange={e=>edit({reasoning_effort:e.target.value||undefined})}><option value="">Model default{effort?` (${effort.default})`:''}</option>{savedEffort&&!levels.includes(savedEffort)&&<option value={savedEffort}>Unavailable: {savedEffort}</option>}{levels.map(level=><option key={level} value={level}>{level==='xhigh'?'XHigh':titleCase(level)}</option>)}</select></label>
       <div className="mtp-field">
         <label className="field">MTP<span className="mtp-switch"><input className="switch" type="checkbox" role="switch" aria-describedby={mtpHelp} checked={options.mtp} disabled={!mtpSupport&&!options.mtp} onChange={e=>edit({mtp:e.target.checked})}/></span></label>
         <p id={mtpHelp} className="field-help">{model.mtp==='absent'?'No MTP tensors in this file.':model.mtp==='unknown'?'File capability is unverified.':!engine.mtp?'Engine support is unconfirmed.':'MTP support detected.'}</p>
       </div>
-    </div><p id={modeHelp} className="field-help">Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
+    </div><p id={modeHelp} className="field-help">{engine.basic?'Engine default leaves the setting unchanged. ':''}Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
     <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':!engine.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p></div>
-    <AdvancedSettings options={options} model={model} edit={edit} issue={issue} locked={locked} refresh={refreshModel}/></>}
-    </div><LaunchBar run={run} port={options?.port??''} block={block} disabled={!options||locked} unchanged={!!unchanged} onLaunch={()=>options&&onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options:{...options},preset_id:presetId||null})}/>
-    {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||saveBlock)&&<Alert>{saveError||saveBlock}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saving||!name.trim()||!!saveBlock}><Save/> Save as new preset</button></div></form></Modal>}</section>;
+    <AdvancedSettings options={options} model={model} edit={edit} issue={issue} previewBlock={previewBlock} locked={locked} refresh={refreshModel} basic={!!engine.basic}/></>}
+    </div><LaunchBar run={run} port={options?.port??''} block={controlIssue||block} disabled={!options||locked} unchanged={!!unchanged} onLaunch={()=>options&&onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options:{...options},preset_id:presetId||null})}/>
+    {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||saveBlock)&&<Alert>{saveError||saveBlock}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saving||!name.trim()||!!saveBlock}><Save/> Save as new preset</button></div></form></Modal>}</>;
 }
-export function NoModel({loaded,openLibrary,strata}:{loaded:boolean;openLibrary?:()=>void;strata?:boolean}){
-  return <section className="panel editor no-model" aria-label="Launch configuration"><Box/><h2>{loaded?'No model selected':'Waiting for the library'}</h2><p>Add a local GGUF or scan the library to configure a launch.</p>{loaded&&openLibrary&&<><p>{strata?'Save a profile in Strata, then refresh the model library.':'Refresh the model library to discover an installed Maya model.'}</p><button className="open-library" onClick={openLibrary}>Open model library</button></>}</section>;
+export function NoModel({loaded,openLibrary,strata,canScan}:{loaded:boolean;openLibrary?:()=>void;strata?:boolean;canScan:boolean}){
+  return <><p>{canScan?'Add a local GGUF or scan the library to configure a launch.':'Add a local GGUF to the model library to configure a launch.'}</p>{loaded&&openLibrary&&<><p>{strata?'Save a profile in Strata, then refresh the model library.':'Refresh the model library to discover an installed Maya model.'}</p><button className="open-library" onClick={openLibrary}>Open model library</button></>}</>;
 }

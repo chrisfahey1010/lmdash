@@ -1,5 +1,5 @@
 import {useEffect,useId,useState,type ReactNode} from 'react';
-import {Layers3,Save,SlidersHorizontal,SquareStack} from 'lucide-react';
+import {Layers3,Save,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,type Engine,type Run,type StrataModel,type StrataOptions,type StrataOverrides,type StrataPreset,type StrataPreview} from './api';
 import {Alert,Modal} from './components';
 import ExactCommand from './ExactCommand';
@@ -64,8 +64,8 @@ function sameOverrides(a:StrataOverrides,b:StrataOverrides){
   return numberKeys.every(key=>a[key]===b[key])&&a.kv===b.kv&&a.drafting===b.drafting;
 }
 
-type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;locked:boolean;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
-export default function StrataEditor({model,modelName,engine,libraryError,run,locked,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
+export default function StrataEditor({model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [draft,setDraft]=useState<StrataDraft>(()=>{
     const initial=run?.managed&&run.engine==='strata'&&run.configuration?.model_id===model.id?run.configuration:undefined;
@@ -97,7 +97,7 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,lo
   const preview=current?.preview;
   const settings=native?.preview?.settings;
   const previewIssue=issue||validation||current?.error;
-  const block=preview?runtimeIssue(run,preview.port,'strata'):'';
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'strata',observedPort):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='strata'&&run.state!=='failed'&&configuration?.model_id===model.id&&configuration.options.revision===revision
     &&run.port===preview?.port&&presetId===(configuration.preset_id??'')&&sameOverrides(overrides,configuration.options as StrataOverrides);
@@ -130,8 +130,7 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,lo
     const {label,unit}: {label:string;unit?:string}=numbers[key];
     return <label className="field"><span>{label}{unit&&<small className="field-help"> ({unit})</small>}</span><input aria-describedby={helpId} inputMode="numeric" value={draft.fields[key]??''} disabled={disableFields} placeholder={baseline?.toLocaleString(undefined,{useGrouping:key!=='port'})??(native||issue?'Not reported':'Loading…')} onChange={e=>edit({[key]:e.target.value})}/></label>;
   }
-  return <section className="panel editor" aria-label="Launch configuration">
-    <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">Strata</span></div>
+  return <>
     <div className="editor-scroll">
       <div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3></div></div>
       <div className="form-group">
@@ -172,5 +171,5 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,lo
       if(preview&&options)onLaunch({engine:'strata',model_id:model.id,name:model.name,options,preset_id:presetId||null,preview});
     }}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these overrides for <strong>{model.name}</strong>. The native profile stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||previewIssue)&&<Alert>{saveError||previewIssue}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saveBlocked||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}
-  </section>;
+  </>;
 }
