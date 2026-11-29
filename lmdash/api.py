@@ -225,7 +225,15 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
         _, item = gguf_source(model_id)
-        return {"model": backend.library.add(item["path"])}
+        try:
+            model = backend.library.add(item["path"])
+        except ValueError as exc:
+            if item.get('file_issue') in ('missing', 'unreadable'):
+                raise ValueError(item['error']) from exc
+            raise
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {"model": model}
 
     @app.post("/api/library/{entry_id}/strata-check")
     def check_strata(entry_id: str):
@@ -332,8 +340,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         else:
             services_status = 'unavailable' if rows is None else 'ready'
         rows = rows or []
+        run = backend.runs.status()
         result = {
-            "run": backend.runs.status(),
+            "run": run,
             "services": rows,
             "services_status": services_status,
             "gpu": backend.gpu(),
@@ -344,7 +353,13 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
         if setup is not None:
-            result['observation'] = setup.observation()
+            observation = result['observation'] = setup.observation()
+            # Keep the raw run and its launch guards unchanged. Only reconcile an
+            # unowned collision on the exact port of the saved, matched listener.
+            if (observation and observation['state'] == 'reachable' and run.get('state') == 'conflict'
+                    and run.get('managed') is False and run.get('run_id') is None
+                    and run.get('port') == observation['port'] and setup.observation_matches_listener(observation)):
+                result['observed_runtime'] = True
         return result
 
     @app.post("/api/services/{service_id}/{action}")

@@ -30,7 +30,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
   const issue=options?optionIssue(options,model,engine):'';
   const previewBlock=engine.basic?(libraryError?'Library status is stale. Refresh the model library.':
     !engine.available?'Check engine compatibility in Help → Setup to preview the command.':''):'';
-  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Restore the file, then add it again or scan the configured folder.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'','llama.cpp',observedPort);
+  const block=libraryError?'Library status is stale. Refresh the model library.':!model.available?'This model file is unavailable. Use Recheck this file in the Model library.':!engine.available?engine.detail||engine.error||'llama-server is unavailable. Check the configured engine.':issue||runtimeIssue(run,options?.port??'','llama.cpp',observedPort);
   const saveBlock=issue||(!model.available?'This model file is unavailable.':!engine.available?'llama-server is unavailable.':'');
   const mtpSupport=model.mtp==='present'&&engine.mtp;
   const effort=model.reasoning_effort;
@@ -50,7 +50,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
     }catch(e){setSaveError(errorText(e));}finally{setSaving(false);}
   }
   return <><div className="editor-scroll"><div className="selection"><div className="selection-mark"><Layers3/></div><div className="selection-info"><span className="kicker">Selected model</span><h3>{modelName}</h3><p className="selection-meta"><span><CircuitBoard/>{model.architecture||'Unknown architecture'}</span><span><FileBox/>{gib(model.size_bytes)}</span></p></div><code className="model-path" title={model.path}>{model.path}</code></div>
-    {!model.available&&model.error&&<Alert>{model.error} Restore all model parts in the same folder, then add the file again or scan the configured folder.</Alert>}
+    {!model.available&&model.error&&<Alert>{model.error} Use <strong>Recheck this file</strong> in the Model library.</Alert>}
     {problem&&<><Alert>{problem}</Alert><button onClick={()=>setRetry(v=>v+1)}>Retry presets</button></>}{!options&&!problem&&<p className="muted">Loading presets…</p>}{options&&
     <div className="form-group"><div className="group-heading"><h3>Launch preset</h3>{dirty&&<span className="modified">Modified</span>}</div>
       <div className="preset-row">

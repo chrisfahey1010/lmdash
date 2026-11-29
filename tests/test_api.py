@@ -300,6 +300,46 @@ def test_refresh_one_models_projectors_preserves_presets_and_does_not_scan_libra
         assert argv[argv.index('--mmproj') + 1] == str(projector)
 
 
+def test_restored_gguf_is_rechecked_in_place_without_scanning_or_changing_presets(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_engine import fake_build
+    from test_library import gguf
+
+    root = tmp_path / 'models'
+    library = Library(tmp_path / 'db', root, basic=True)
+    file = gguf(root / 'model.gguf')
+    model_id = library.add(str(file))['id']
+    presets = library.presets(model_id)
+    gguf(root / 'unrelated.gguf')
+    backend = SimpleNamespace(library=library, root=root,
+                              engines=EngineCatalog(LlamaCpp(library, fake_build(tmp_path / 'llama-server'))))
+    saved = file.read_bytes()
+    file.unlink()
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        def only_model():
+            [model] = c.get('/api/library').json()['models']
+            assert model['id'] == model_id
+            return model
+
+        missing = only_model()
+        assert not missing['available'] and missing['file_issue'] == 'missing'
+        endpoint = f'/api/library/{model_id}/refresh'
+        failed = c.post(endpoint, json={})
+        assert failed.status_code == 422
+        assert 'restore' in failed.json()['detail'].lower()
+        file.write_bytes(saved)
+        changed = only_model()
+        assert not changed['available'] and changed['file_issue'] == 'changed'
+        assert only_model() == changed
+        repaired = c.post(endpoint, json={})
+        assert repaired.is_success, repaired.text
+        assert only_model()['available']
+        assert not only_model().get('file_issue')
+        assert library.presets(model_id) == presets
+
+
 def test_local_only_and_no_cross_origin_actions():
     from lmdash.api import create_app
 

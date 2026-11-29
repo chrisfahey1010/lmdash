@@ -49,6 +49,40 @@ test('refreshes projectors inline without discarding edits or selecting a file a
   expect(f.posts.filter(p=>p.url!=='/preview').map(p=>p.url)).toEqual(['/library/large/refresh']);
 });
 
+test('rechecks just the restored GGUF from its row, preserving selection and keyboard focus',async({page})=>{
+  await page.setViewportSize({width:390,height:780});
+  const f=await fixture(page);
+  Object.assign(f.models.find(m=>m.id==='large')!,{available:false,file_issue:'changed'});
+  let requests=0;
+  await page.route('**/api/library/large/refresh',async route=>{
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().postDataJSON()).toEqual({});
+    if(++requests===1) return route.fulfill({status:422,json:{detail:'Restore the model file before rechecking.'}});
+    const model=Object.assign(f.models.find(m=>m.id==='large')!,{available:true,file_issue:undefined});
+    await route.fulfill({json:{model}});
+  });
+  await page.goto('/');
+  const library=page.getByRole('region',{name:'Model library'});
+  if(!await library.isVisible())await page.getByRole('button',{name:'Library',exact:true}).click();
+  const row=library.getByRole('button',{name:new RegExp(`^${large.name}`)});
+  const recheck=library.getByRole('button',{name:`Recheck this file: ${large.name}`});
+  await expect(library.getByText('File changed since it was added.')).toBeVisible();
+  await expect(row).toHaveAttribute('aria-pressed','false');
+  await library.getByRole('button',{name:'Refresh library'}).click();
+  await expect(library.getByText('Library refreshed.')).toBeVisible();
+  expect(requests).toBe(0);
+  await recheck.press('Enter');
+  await expect(library.getByRole('alert')).toContainText('Restore the model file before rechecking.');
+  await expect(recheck).toBeFocused();
+  await recheck.press('Enter');
+  await expect(library.getByRole('status')).toHaveText('Model file rechecked.');
+  await expect(recheck).toHaveCount(0);
+  await expect(row).toBeFocused();
+  await expect(row).toHaveAttribute('aria-pressed','false');
+  expect(requests).toBe(2);
+  expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
+});
+
 test('sets and saves a model-supported reasoning default separately from thinking mode and budget',async({page})=>{
   const f=await fixture(page);await page.goto('/');
   const mode=page.getByLabel('Thinking mode'),effort=page.getByLabel('Default reasoning effort');
@@ -82,6 +116,39 @@ test('conflicts and stale status fail closed; launch errors remain actionable',a
   f.run.state='external';await expect(page.getByText('External',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
   f.run.state='idle';f.statusFail=true;await expect(page.getByText(/Status probe timed out/).first()).toBeVisible({timeout:8000});await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
   f.statusFail=false;f.fail='GPU allocation failed.';await expect(page.getByRole('button',{name:'Launch model'})).toBeEnabled({timeout:8000});await page.getByRole('button',{name:'Launch model'}).click();await expect(page.getByRole('alert').filter({hasText:'GPU allocation failed.'})).toBeVisible();expect(f.posts.filter(p=>p.url==='/stop')).toEqual([]);
+});
+
+test('runtime labels the matched observe-only listener without hiding a replacement or granting control',async({page})=>{
+  const f=await fixture(page);
+  const run={...idle,port:8222,state:'conflict',detail:'Local port 8222 is occupied; identity unverified.'};
+  const observation={port:8222,state:'reachable',reason:'models_listed',model_ids:['fixture/chat'],verified:true};
+  let sameListener=true,statusPort=run.port;
+  await page.route('**/api/status',route=>route.fulfill({json:{
+    run:{...run,port:statusPort},observation,observed_runtime:sameListener,services:[],gpu:null,
+  }}));
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  const runtime=page.getByRole('region',{name:'Active runtime'});
+  const connection=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByRole('heading',{name:'Observe-only server'})).toBeVisible();
+  await expect(runtime.getByText(/LMDash does not control it/)).toBeVisible();
+  await expect(runtime.getByRole('heading',{name:'Endpoint occupied'})).toHaveCount(0);
+  await expect(connection.getByText('Connected (observe-only)',{exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Stop model'})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
+
+  sameListener=false;
+  await page.clock.runFor(2500);
+  await expect(runtime.getByRole('heading',{name:'Endpoint occupied'})).toBeVisible();
+  await expect(connection.getByText('Last check succeeded; current listener is unverified')).toBeVisible();
+  await expect(connection.getByText('fixture/chat')).toBeVisible();
+
+  sameListener=true;statusPort=8223;
+  await page.clock.runFor(2500);
+  await expect(runtime.getByText('127.0.0.1:8223')).toBeVisible();
+  await expect(runtime.getByRole('heading',{name:'Endpoint occupied'})).toBeVisible();
 });
 
 test('shows only advertised speech actions, rechecks them, and bounds the journal',async({page})=>{

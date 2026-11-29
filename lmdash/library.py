@@ -16,6 +16,21 @@ from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
 
 
+def _model_file_issue(model):
+    changed = False
+    for path in model['shards']:
+        try:
+            if file_signature(path) != model['file_signatures'].get(path):
+                changed = True
+        except (FileNotFoundError, NotADirectoryError):
+            return 'missing', 'A model file is missing. Restore it at its saved path, then recheck it.'
+        except (OSError, ValueError):
+            return 'unreadable', 'A model file cannot be read. Check the file and its permissions, then recheck it.'
+    if changed:
+        return 'changed', 'File changed since it was added. Recheck it to use the current file.'
+    return None
+
+
 def _reasoning_effort(template):
     # Recognize an explicit template whitelist, not a name, architecture or
     # mention of reasoning_effort. Never execute templates during a scan.
@@ -352,9 +367,10 @@ class Library:
         with self._db() as db:
             models = [json.loads(r[0]) for r in db.execute('SELECT data FROM models')]
         for model in models:
-            if not files_current(model['file_signatures']):
-                reason = 'File missing or changed since inspection. Rescan the library.'
-                model.update(available=False, mtp='unknown', mtp_evidence=reason, error=reason, reasoning_effort=None)
+            if (issue := _model_file_issue(model)) is not None:
+                kind, reason = issue
+                model.update(available=False, mtp='unknown', mtp_evidence=reason,
+                             error=reason, file_issue=kind, reasoning_effort=None)
             elif 'reasoning_effort' not in model:  # Catalogs indexed before effort support.
                 model['reasoning_effort'] = None
                 if model['available']:

@@ -1,6 +1,6 @@
 """Setup API tests with private config, catalog, and loopback listeners."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -9,6 +9,7 @@ from pathlib import Path
 from select import select
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from threading import Thread
@@ -178,6 +179,41 @@ def test_selected_api_is_observed_and_never_takes_ownership(profile):
             }
         assert classified == [port, port]
         assert requests == ['/v1/models', '/v1/models']
+
+
+@pytest.mark.parametrize('models', [[], [{'id': 'external only'}]])
+def test_runtime_matches_only_the_saved_listener_from_an_explicit_check(profile, models):
+    with ExitStack() as clients:
+        with model_api({'data': models}) as (port, requests):
+            settings = Settings.load()
+            backend = backend_for(settings, default_port=port)
+            client = clients.enter_context(client_for(
+                backend, settings, classify=lambda *_args, **_kwargs: ListenerKind.RUNNING_SERVER))
+
+            assert not client.get('/api/status').json().get('observed_runtime')
+            assert client.post('/api/setup/test-connection', json={'port': port}).json()['state'] == 'reachable'
+            assert not client.get('/api/status').json().get('observed_runtime')
+            observation = client.post('/api/setup/connect', json={'port': port}).json()
+            assert observation['verified'] is bool(models)
+            for _ in range(2):
+                status = client.get('/api/status').json()
+                assert status.get('observed_runtime') is True
+                assert status['observation'] == observation
+                # Presentation must not reclassify either the run or its control authority.
+                run = status['run']
+                assert (run['state'], run['managed'], run['run_id']) == ('conflict', False, None)
+            assert requests == ['/v1/models', '/v1/models']
+            assert client.post('/api/stop', json={'expected_run_id': 'observer'}).status_code == 409
+
+        with socket.socket() as foreign:
+            foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            foreign.bind(('127.0.0.1', port))
+            foreign.listen()
+            status = client.get('/api/status').json()
+            assert status['run']['state'] == 'conflict'
+            assert status['observation'] == observation  # still the last explicit result
+            assert not status.get('observed_runtime')
+            assert not select([foreign], [], [], 0)[0]
 
 
 @pytest.mark.parametrize('supported', [True, False])

@@ -12,9 +12,11 @@ import secrets
 import shlex
 import stat
 from threading import Lock
+from time import monotonic
 from typing import Callable, Literal, Protocol, TypedDict, cast
 
 from . import endpoints
+from ._listener_metadata import listener_inodes
 from .adapters import LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
 from .engine import file_signature, files_current, pinned_cpu_starter_argv
@@ -58,6 +60,20 @@ class Observation(TypedDict):
     reason: str
     model_ids: list[str]
     verified: bool
+
+
+@dataclass(frozen=True)
+class _ObservationCheck:
+    observation: Observation
+    sockets: frozenset[str] = frozenset()
+
+
+def _listener_snapshot(port: int) -> frozenset[str]:
+    """Bounded local metadata only; ambiguity cannot produce a match."""
+    try:
+        return listener_inodes(port, monotonic() + 0.1)
+    except (OSError, ValueError):
+        return frozenset()
 
 
 class ListenerClassifier(Protocol):
@@ -110,7 +126,7 @@ class SetupDashboard:
         self._boot_settings = boot_settings
         self._read_safe_profile = False
         self._run_port_claimed = run_port_claimed
-        self._saved_observation: Observation | None = None
+        self._saved_observation: _ObservationCheck | None = None
         self._integration_checks: dict[PublicService, dict] = {}
         self._manual: _ManualPreview | None = None
         self._transaction = Lock()
@@ -310,8 +326,8 @@ class SetupDashboard:
             return None
         if self._reserved(port, settings):
             return _unverified(port, 'conflict', 'port_conflicts_with_config')
-        if (saved := self._saved_observation) is not None and saved['port'] == port:
-            return saved
+        if (saved := self._saved_observation) is not None and saved.observation['port'] == port:
+            return saved.observation
         return _unverified(port, 'skipped', 'endpoint_configured_not_checked')
 
     def observation(self) -> Observation | None:
@@ -321,23 +337,33 @@ class SetupDashboard:
             # An unreadable setup config must not hide the existing runtime view.
             return None
 
+    def observation_matches_listener(self, observation: Observation) -> bool:
+        """Display hint only: correlate the listening sockets, not model health or ownership."""
+        saved = self._saved_observation
+        return bool(saved is not None and saved.observation is observation and saved.sockets
+                    and saved.sockets == _listener_snapshot(observation['port'])
+                    and saved is self._saved_observation)
+
     def test_connection(self, port: int) -> Observation:
         try:
             with self._transaction, locked_reservations(self.paths.state):
-                return self._test_connection(port)
+                return self._test_connection(port).observation
         except ReservationBusy:
             return _unverified(port, 'conflict', 'config_busy')
 
-    def _test_connection(self, port: int) -> Observation:
+    def _test_connection(self, port: int) -> _ObservationCheck:
         endpoint = LoopbackEndpoint(port)
         settings, registered = self._profile()
         if self._reserved(port, settings):
-            return _unverified(port, 'conflict', 'port_conflicts_with_config')
+            return _ObservationCheck(_unverified(port, 'conflict', 'port_conflicts_with_config'))
         try:
             if self._run_port_claimed is not None and self._run_port_claimed(port):
-                return _unverified(port, 'conflict', 'port_conflicts_with_config')
+                return _ObservationCheck(_unverified(port, 'conflict', 'port_conflicts_with_config'))
         except RuntimeError:
-            return _unverified(port, 'conflict', 'port_conflicts_with_config')
+            return _ObservationCheck(_unverified(port, 'conflict', 'port_conflicts_with_config'))
+        # Collect evidence on both sides of the explicit check. The snapshot is not
+        # a substitute for the existing classifier or an authorization to probe.
+        before = _listener_snapshot(port)
         # The Linux classifier is an independent adapter; missing evidence
         # (including builds that omit the classifier) never permits probing.
         classify = self._classify or getattr(endpoints, 'classify_listener', None)
@@ -346,9 +372,11 @@ class SetupDashboard:
         result = probe_models(endpoint, listener=kind)
         observed: Observation = {'port': port, 'state': result.state.value, 'reason': result.reason.value,
                                  'model_ids': list(result.model_ids), 'verified': result.connection_verified}
+        stable = before and result.state == ProbeState.REACHABLE and before == _listener_snapshot(port)
+        checked = _ObservationCheck(observed, before if stable else frozenset())
         if settings.observe_llm_port == port:
-            self._saved_observation = observed
-        return observed
+            self._saved_observation = checked
+        return checked
 
     def _apply(self, proposed: Result) -> Result:
         return apply(proposed.plan_id, paths=self.paths) if proposed.plan_id is not None else proposed
@@ -357,9 +385,10 @@ class SetupDashboard:
         with self._transaction:
             try:
                 with locked_reservations(self.paths.state):
-                    observed = self._test_connection(port)
+                    checked = self._test_connection(port)
             except ReservationBusy:
                 return _unverified(port, 'conflict', 'config_busy')
+            observed = checked.observation
             # An empty, valid OpenAI model list is connected but not verified.
             if observed['state'] != ProbeState.REACHABLE:
                 return observed
@@ -369,7 +398,7 @@ class SetupDashboard:
                 return _unverified(port, 'conflict', check.reason)
             if self._settings().observe_llm_port != port:
                 return _unverified(port, 'conflict', 'plan_stale')
-            self._saved_observation = observed
+            self._saved_observation = checked
             return observed
 
     def register_engine(self, candidate_id: str) -> dict:
