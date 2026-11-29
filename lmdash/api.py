@@ -2,7 +2,7 @@
 
 import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -52,6 +52,10 @@ class SavePreset(PresetOptions):
 
 class Add(Input):
     path: str = Field(min_length=1, max_length=4096)
+
+
+class Remove(Input):
+    model_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1)
 
 
 class SetupPort(Input):
@@ -135,12 +139,16 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     async def machine_error(_, exc):
         return JSONResponse({"detail": f"Local operation failed: {exc}"}, 503)
 
-    def source(model_id):
+    def source(model_id, *, restore=False):
         adapter = backend.engines.engine_for(model_id)
         if adapter is not None:
             for item in adapter.models():
                 if item["id"] == model_id:
                     return adapter, item
+            # A confirmed recovery of persisted configuration is not a new
+            # library launch. Removing an entry must not break rollback.
+            if restore and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
+                return adapter, item
         raise HTTPException(404, "Model is not in the library.")
 
     def gguf_source(model_id):
@@ -149,8 +157,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise ValueError("Native engine profiles cannot be refreshed as GGUF library entries.")
         return adapter, item
 
-    def command(model_id, options, engine=None):
-        adapter, item = source(model_id)
+    def command(model_id, options, engine=None, *, restore=False):
+        adapter, item = source(model_id, restore=restore)
         if engine is not None and engine != adapter.id:
             raise ValueError('The selected launch target does not belong to the requested inference engine.')
         spec = adapter.spec(item, options)
@@ -222,15 +230,26 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             setup.indexed_models_changed()
         return {"model": model}
 
+    @app.post('/api/library/remove')
+    def remove(data: Remove):
+        model_ids = list(dict.fromkeys(data.model_ids))
+        if not backend.library.remove(model_ids):
+            raise HTTPException(404, 'One or more GGUF entries are no longer in the library.')
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {'removed': model_ids}
+
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
         _, item = gguf_source(model_id)
         try:
-            model = backend.library.add(item["path"])
+            model = backend.library.recheck(item['path'], model_id)
         except ValueError as exc:
             if item.get('file_issue') in ('missing', 'unreadable'):
                 raise ValueError(item['error']) from exc
             raise
+        if model is None:
+            raise HTTPException(404, 'The selected GGUF entry is no longer in the library.')
         if setup is not None:
             setup.indexed_models_changed()
         return {"model": model}
@@ -314,7 +333,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             if adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
                 # An omitted option inherited the launch-time default, not today's.
                 saved.options['port'] = previous_port
-            return command(saved.model_id, saved.options, saved.engine)
+            return command(saved.model_id, saved.options, saved.engine, restore=True)
         return backend.runs.restore(
             data.expected_run_id,
             build,

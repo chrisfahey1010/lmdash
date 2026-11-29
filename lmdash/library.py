@@ -169,6 +169,10 @@ def _parts(file):
                   for i in range(1, int(count) + 1)]
 
 
+def _model_id(first):
+    return hashlib.sha256(str(first).encode()).hexdigest()
+
+
 @lru_cache(maxsize=512)
 def _inspect(path, device, inode, changed, size):
     with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as stream:
@@ -251,6 +255,7 @@ class Library:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS removed_models(model_id TEXT PRIMARY KEY REFERENCES models(id));
                 CREATE TABLE IF NOT EXISTS presets(id TEXT PRIMARY KEY,
                     model_id TEXT NOT NULL REFERENCES models(id), name TEXT NOT NULL COLLATE NOCASE,
                     options TEXT NOT NULL, UNIQUE(model_id, name));
@@ -279,6 +284,14 @@ class Library:
             db.close()
 
     def add(self, path: str) -> dict:
+        model = self._index(path)
+        assert model is not None  # Explicit Add always indexes, including removed models.
+        return model
+
+    def recheck(self, path: str, model_id: str) -> dict | None:
+        return self._index(path, expected_id=model_id)
+
+    def _index(self, path: str, *, discover=False, expected_id=None) -> dict | None:
         try:
             # Preserve the filename in GGUF snapshots symlinked to hash-only blobs:
             # llama-server and the projector matcher both need the logical directory.
@@ -322,7 +335,7 @@ class Library:
             mtp, evidence = 'unknown', f'Incomplete evidence: {layer_key}={layers}; nextn tensor: {tensor or "not found"}.'
         else:
             mtp, evidence = 'absent', 'No positive nextn_predict_layers or .nextn. tensor found in the GGUF directory.'
-        model_id = hashlib.sha256(str(file).encode()).hexdigest()
+        model_id = _model_id(file)
         display = name if self.basic else _ALIASES.get(name, (name,))[0]
         model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
                      architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
@@ -334,6 +347,11 @@ class Library:
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
             prior = db.execute('SELECT data FROM models WHERE id=?', (model_id,)).fetchone()
+            if expected_id is not None and (prior is None or expected_id != model_id):
+                return None
+            removed = db.execute('SELECT 1 FROM removed_models WHERE model_id=?', (model_id,)).fetchone()
+            if removed and (discover or expected_id is not None):
+                return None  # A scan or recheck racing a removal must not undo it.
             if prior is not None:
                 # Refresh evidence, not identity or presets. Automatic seeds
                 # from earlier releases are pinned just like user-saved rows.
@@ -344,43 +362,75 @@ class Library:
                 for label, options in _seed(name, model, basic=self.basic, default_port=self.default_port).items():
                     db.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
                                (str(uuid.uuid4()), model_id, label, json.dumps(options)))
+            if removed:
+                db.execute('DELETE FROM removed_models WHERE model_id=?', (model_id,))
         return model
+
+    def remove(self, model_ids: list[str]) -> bool:
+        # Mark only existing GGUF records, as a group. Keep all files and presets.
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if any(db.execute('SELECT 1 FROM models WHERE id=?', (model_id,)).fetchone() is None
+                   for model_id in model_ids):
+                return False
+            db.executemany('INSERT OR IGNORE INTO removed_models(model_id) VALUES (?)',
+                           ((model_id,) for model_id in model_ids))
+        return True
 
     def scan(self):
         if self.root is None:
             raise ValueError('No GGUF folder configured. Add a GGUF by path first, or configure a model folder.')
         seen, errors = set(), []
+        with self._db() as db:
+            removed = {r[0] for r in db.execute('SELECT model_id FROM removed_models')}
         external = (Path(p) for m in self.models() if not Path(m['path']).is_relative_to(self.root)
                     for p in m['shards'] if Path(p).is_file())
         for p in chain(self.root.rglob('*.[Gg][Gg][Uu][Ff]'), external):
             try:
+                p = p.parent.resolve() / p.name
                 first = _parts(p)[1][0]
-                if first in seen or _projector(p, _info(p)[1]):
+                if first in seen or _model_id(first) in removed or _projector(p, _info(p)[1]):
                     continue
-                self.add(str(p))
-                seen.add(first)
-            except (ValueError, OSError) as exc:
+                if self._index(str(p), discover=True) is not None:
+                    seen.add(first)
+            except (ValueError, OSError, RuntimeError) as exc:
                 errors.append(f'{p}: {exc}')
         return {'scanned': len(seen), 'errors': errors}
 
+    def has_records(self) -> bool:
+        """Whether the catalog has been populated, even if all entries are hidden."""
+        with self._db() as db:
+            return db.execute('SELECT 1 FROM models LIMIT 1').fetchone() is not None
+
     def models(self) -> list[dict]:
         with self._db() as db:
-            models = [json.loads(r[0]) for r in db.execute('SELECT data FROM models')]
-        for model in models:
-            if (issue := _model_file_issue(model)) is not None:
-                kind, reason = issue
-                model.update(available=False, mtp='unknown', mtp_evidence=reason,
-                             error=reason, file_issue=kind, reasoning_effort=None)
-            elif 'reasoning_effort' not in model:  # Catalogs indexed before effort support.
-                model['reasoning_effort'] = None
-                if model['available']:
-                    try:
-                        model['reasoning_effort'] = _info(model['path'])[1].get('reasoning_effort')
-                    except (ValueError, OSError):
-                        pass
-            model['projectors'] = [p for p in model['projectors']
-                                   if files_current({p: model['projector_signatures'][p]})]
-        return sorted(models, key=lambda m: (m['name'].casefold(), m['path']))
+            models = [json.loads(r[0]) for r in db.execute('''SELECT data FROM models
+                WHERE NOT EXISTS (SELECT 1 FROM removed_models WHERE model_id=models.id)''')]
+        return sorted(map(self._check_files, models), key=lambda m: (m['name'].casefold(), m['path']))
+
+    def removed_model(self, model_id: str) -> dict | None:
+        """Find a retained record for recovery of an existing managed run."""
+        with self._db() as db:
+            row = db.execute('''SELECT data FROM models JOIN removed_models ON model_id=models.id
+                WHERE models.id=?''', (model_id,)).fetchone()
+        return self._check_files(json.loads(row[0])) if row is not None else None
+
+    @staticmethod
+    def _check_files(model):
+        if (issue := _model_file_issue(model)) is not None:
+            kind, reason = issue
+            model.update(available=False, mtp='unknown', mtp_evidence=reason,
+                         error=reason, file_issue=kind, reasoning_effort=None)
+        elif 'reasoning_effort' not in model:  # Catalogs indexed before effort support.
+            model['reasoning_effort'] = None
+            if model['available']:
+                try:
+                    model['reasoning_effort'] = _info(model['path'])[1].get('reasoning_effort')
+                except (ValueError, OSError):
+                    pass
+        model['projectors'] = [p for p in model['projectors']
+                               if files_current({p: model['projector_signatures'][p]})]
+        return model
 
     def _preset_store(self, model_id):
         if model_id.startswith('strata:'):

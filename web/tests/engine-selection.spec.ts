@@ -69,7 +69,7 @@ test('indexes the same native GGUF for a llama.cpp trial without changing the mo
   await engine.selectOption('llama.cpp');
   await page.getByRole('button',{name:'Use this GGUF with llama.cpp'}).click();
   await expect(page.getByLabel('Context length')).toBeVisible();
-  await expect(page.getByRole('region',{name:'Model library'}).getByRole('button',{name:/Test checkpoint/})).toHaveAttribute('aria-pressed','true');
+  await expect(page.getByRole('region',{name:'Model library'}).getByRole('button',{name:/^Test checkpoint/})).toHaveAttribute('aria-pressed','true');
   await expect(page.getByRole('region',{name:'Launch configuration'}).getByRole('heading',{name:'Test checkpoint',exact:true})).toBeVisible();
   await expect(engine).toHaveValue('llama.cpp');
   expect(f.posts.filter(p=>p.url==='/library/add').map(p=>p.data)).toEqual([{path}]);

@@ -6,7 +6,7 @@ test('opens the 9B preset without changing the active model; remembers selection
   await expect(page.getByRole('heading',{name:small.name})).toBeVisible();
   await expect(page.getByLabel('Context length')).toHaveValue('65000');
   await expect(page.getByText('Existing model',{exact:true})).toBeVisible();
-  await page.getByRole('button',{name:new RegExp(large.name)}).click();
+  await page.getByRole('button',{name:new RegExp(`^${large.name}`)}).click();
   await expect(page.getByRole('heading',{name:large.name})).toBeVisible();
   await expect(page.getByLabel('Context length')).toHaveValue('8192');
   await page.reload();await expect(page.getByRole('heading',{name:large.name})).toBeVisible();
@@ -19,7 +19,7 @@ test('add, scan, filter, edit a preset, copy its command, launch and stop',async
   await page.getByRole('button',{name:'Add GGUF'}).click();await page.getByLabel('GGUF path').fill('/fixtures/models/Added GGUF.gguf');
   await page.getByRole('button',{name:'Add to library'}).click();await expect(page.getByRole('button',{name:/Added GGUF.*GiB/})).toBeVisible();
   await page.getByRole('button',{name:'Scan folder'}).click();await page.getByLabel('Search models').fill('qwen3.');await expect(page.getByRole('button',{name:/Added GGUF.*GiB/})).toHaveCount(0);
-  await page.getByRole('button',{name:new RegExp(small.name)}).click();await page.getByLabel('Context length').fill('12345');
+  await page.getByRole('button',{name:new RegExp(`^${small.name}`)}).click();await page.getByLabel('Context length').fill('12345');
   await page.getByLabel('Served alias').fill('Daily model');
   await page.getByRole('button',{name:'Copy command'}).click();expect(await page.evaluate(()=>navigator.clipboard.readText())).toBe("llama-server --alias 'Daily model' -c 12345");
   await page.getByRole('button',{name:'Save As',exact:true}).click();await page.getByLabel('Preset name').fill('Daily work');await page.getByRole('button',{name:'Save as new preset'}).click();
@@ -49,7 +49,7 @@ test('older systemd prevents model launch but preserves Stop for the owned run',
 
 test('refreshes projectors inline without discarding edits or selecting a file automatically',async({page})=>{
   const f=await fixture(page);await page.goto('/');
-  await page.getByRole('button',{name:new RegExp(large.name)}).click();
+  await page.getByRole('button',{name:new RegExp(`^${large.name}`)}).click();
   await page.getByLabel('Context length').fill('12288');
   const advanced=page.getByRole('region',{name:'Advanced settings'});
   const projector=advanced.getByLabel('Vision projector');
@@ -102,7 +102,7 @@ test('sets and saves a model-supported reasoning default separately from thinkin
   const f=await fixture(page);await page.goto('/');
   const mode=page.getByLabel('Thinking mode'),effort=page.getByLabel('Default reasoning effort');
   await expect(effort).toBeDisabled();
-  await page.getByRole('button',{name:new RegExp(large.name)}).click();
+  await page.getByRole('button',{name:new RegExp(`^${large.name}`)}).click();
   await expect(mode).toHaveValue('off');
   await mode.selectOption('auto');
   await expect(effort.locator('option')).toHaveText(['Model default (xhigh)','Low','Medium','XHigh']);

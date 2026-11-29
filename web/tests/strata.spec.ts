@@ -102,7 +102,7 @@ test('refreshes native Strata profiles without scanning GGUFs and previews inher
   expect(s.strataPreviews).toEqual([{model_id:profile.id,options:{revision:profile.revision}}]);
   expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
   expect(requested).not.toContain('/api/library/scan');
-  await library.getByRole('button',{name:new RegExp(small.name)}).click();
+  await library.getByRole('button',{name:new RegExp(`^${small.name}`)}).click();
   await expect(length).toHaveValue('32768');
   await expect(page.getByRole('button',{name:'Save',exact:true})).toBeEnabled();
 });
@@ -251,7 +251,7 @@ test('revalidates a dirty Strata draft against the refreshed native revision wit
   const options={revision:'rev-2',context:32768,port:8091};
   await expect.poll(()=>s.strataPreviews.at(-1)).toEqual({model_id:profile.id,options});
 
-  await library.getByRole('button',{name:new RegExp(small.name)}).click();
+  await library.getByRole('button',{name:new RegExp(`^${small.name}`)}).click();
   await expect(editor.getByRole('heading',{name:small.name})).toBeVisible();
   await model.click();
   await expect(context).toHaveValue('32768');

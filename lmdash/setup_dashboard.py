@@ -48,6 +48,7 @@ _STARTER_MODEL = (491400032, '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687
 
 @dataclass(frozen=True)
 class _ManualPreview:
+    model_id: str
     binary: tuple
     signatures: dict
     port: int
@@ -455,7 +456,8 @@ class SetupDashboard:
         return self.status()
 
     def _prepare_manual(self, settings: Settings) -> None:
-        if self._manual_command(settings) is not None:
+        models = self.library.models()
+        if self._manual_command(settings, models) is not None:
             return
         self._manual = None
         binary = settings.binary
@@ -469,7 +471,7 @@ class SetupDashboard:
         port = self.llama.default_port
         if self._reserved(port, settings):
             return
-        for model in self.library.models():
+        for model in models:
             path = Path(model['path'])
             if (not model['available'] or path.name != _STARTER_FILE or not str(path).isprintable()
                     or model['shards'] != [str(path)] or not _matches_asset(path, _STARTER_MODEL)):
@@ -478,13 +480,14 @@ class SetupDashboard:
                 argv = pinned_cpu_starter_argv(binary, model, port=port)
             except (OSError, ValueError, RuntimeError):
                 continue
-            self._manual = _ManualPreview(identity, model['file_signatures'], port, shlex.join(argv))
+            self._manual = _ManualPreview(model['id'], identity, model['file_signatures'], port, shlex.join(argv))
             return
 
-    def _manual_command(self, settings: Settings) -> str | None:
+    def _manual_command(self, settings: Settings, models: list[dict]) -> str | None:
         manual = self._manual
         checked = self.llama.confirmed() if manual is not None else None
         if (manual is not None and checked is not None and checked.path == settings.binary
+                and any(model['id'] == manual.model_id for model in models)
                 and manual.binary == _engine_identity(settings.binary)
                 and not self._reserved(manual.port, settings)
                 and files_current(manual.signatures)):
@@ -492,7 +495,8 @@ class SetupDashboard:
         return None
 
     def _status(self, *, engine_issue: Check | None = None) -> dict:
-        model_available = any(model['available'] for model in self.library.models())
+        models = self.library.models()
+        model_available = any(model['available'] for model in models)
         model = {'state': 'available' if model_available else 'not_configured',
                  'reason': 'gguf_available' if model_available else 'gguf_not_configured'}
         try:
@@ -539,7 +543,7 @@ class SetupDashboard:
             'model': model,
             'supervisor': self.supervisor.describe(),
             'observation': self._observation(settings),
-            'manual_command': self._manual_command(settings) if reason == 'engine_capabilities_verified' else None,
+            'manual_command': self._manual_command(settings, models) if reason == 'engine_capabilities_verified' else None,
         }
 
     def status(self) -> dict:

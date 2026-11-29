@@ -233,6 +233,28 @@ def test_blank_assembly_stays_fresh_when_reopened(tmp_path, monkeypatch):
         assert backend.services() == []
 
 
+def test_legacy_assembly_does_not_scan_when_every_indexed_model_was_removed(tmp_path, monkeypatch):
+    from lmdash.__main__ import assemble
+    from lmdash.settings import Settings
+
+    env = private_profile(tmp_path)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    root = tmp_path / 'models'
+    file = gguf(root / 'first.gguf')
+    config = Path(env['XDG_CONFIG_HOME']) / 'lmdash/config.toml'
+    config.parent.mkdir(parents=True, mode=0o700)
+    config.write_text(f'model_root = "{root}"\ninference_port = {spare_port()}\n')
+    settings = Settings.load()
+    assert settings.legacy
+    [model] = assemble(settings).library.models()
+    assert model['path'] == str(file)
+    library = assemble(settings).library
+    assert library.remove([model['id']])
+    gguf(root / 'unindexed.gguf')
+    assert assemble(settings).library.models() == []
+
+
 def test_fresh_assembly_uses_cpu_preset_and_configured_inference_port(tmp_path, monkeypatch):
     from lmdash.__main__ import assemble
     from lmdash.settings import Settings

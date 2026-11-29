@@ -60,6 +60,8 @@ To build without desktop registration, use `uv sync --locked`, `npm --prefix web
 
 Pick a checkpoint in **Model library**, then choose **Inference engine** below **Launch preset**. llama.cpp is the default when a matching indexed GGUF is available. One checkpoint can have multiple launch targets; different weights and quants remain separate. If two Strata profiles use the same weights, choose between them under **Strata profile** instead of in the library. Launch presets and unsaved edits stay separate for each target.
 
+To declutter the library, hover over a GGUF card or reach it with the keyboard, then use the red trash button and confirm. This leaves your files and other engine profiles in place. Folder scans skip removed entries; use **Add GGUF** with the original file path to bring the entry and its saved presets back.
+
 An unverified engine is still selectable. For an available standalone GGUF, use **Use this GGUF with llama.cpp** to index the same file for a trial, or **Check with Strata** to run the installed CLI's read-only plan. Plan acceptance is not proof that a model loads or fits. Strata serving still needs a prepared profile for the exact weights; Maya needs its prepared Inkling install. LMDash explains a known build-specific incompatibility instead of attempting that launch. Changing a choice does not start, stop, download, or replace a model.
 
 ## llama.cpp workflow

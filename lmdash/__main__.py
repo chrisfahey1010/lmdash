@@ -32,7 +32,7 @@ def assemble(settings: Settings):
         path.mkdir(parents=True, exist_ok=True, mode=0o700)
     llama_policy = {"basic": not settings.legacy, "default_port": settings.inference_port}
     lib = Library(settings.data / "library.sqlite3", settings.root, **llama_policy)
-    if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.models():
+    if settings.legacy and settings.root is not None and settings.root.is_dir() and not lib.has_records():
         lib.scan()
     paths = ProfilePaths(settings.config_path, settings.data, settings.state)
 

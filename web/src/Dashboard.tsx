@@ -129,6 +129,18 @@ export default function Dashboard(){
   const profiles=sources.filter((m):m is StrataModel=>m.engine==='strata'&&!!entry?.targets.strata?.includes(m.id));
   async function act(fn:()=>Promise<void>){if(guard.current)return;guard.current=true;setBusy(true);setMessage('');setNotice('');try{await fn();}catch(e){setMessage(errorText(e));setAction(null);try{await status.refresh();}catch{/* error in status strip */}}finally{guard.current=false;setBusy(false);}}
   const chooseModel=(id:string)=>{if(guard.current||action)return;setLast(id);remember(id);setTour(null);setTab('configure');setMessage('');setNotice('');};
+  function forgetRemoved(entryId:string,modelIds:string[]){
+    for(const id of modelIds)llamaDrafts.current.delete(id);
+    setChoices(current=>{
+      const previous=current[entryId];
+      if(!previous)return current;
+      const next={...current};
+      if(previous.engine==='llama.cpp')delete next[entryId];
+      else next[entryId]={...previous,targets:{...previous.targets,'llama.cpp':undefined}};
+      return next;
+    });
+    if(last&&modelIds.includes(last)){setLast(entryId);remember(entryId);}
+  }
   const chooseEngine=(id:EngineId,profile?:string)=>{
     if(!entry||guard.current||action||entry.incompatible?.[id])return;
     setChoices(current=>({...current,[entry.id]:{engine:id,targets:{...current[entry.id]?.targets,...(profile?{[id]:profile}:{})}}}));
@@ -234,7 +246,7 @@ export default function Dashboard(){
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>{setTour(null);setTab(id);}}><Icon/>{name}</button>)}</nav>
     <TourContext.Provider value={tour?{index:tour.index,go:goTour,close:closeTour}:null}>
     <div className="workspace" ref={workspace} id="workspace" tabIndex={-1} data-panel={tab}>
-      <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} onAdded={id=>{chooseModel(id);setSetupFocus('preview');}} locked={locked} addButton={libraryAdd} scanButton={libraryScan} installKind={setup.error?undefined:setupData?.install_kind} onCatalogChange={()=>{void setup.refresh().catch(()=>{});}}/>
+      <Library data={lib.data} entries={entries} error={lib.error} refresh={lib.refresh} selected={entry?.id} onSelect={chooseModel} onAdded={id=>{chooseModel(id);setSetupFocus('preview');}} onRemoved={forgetRemoved} locked={locked} addButton={libraryAdd} scanButton={libraryScan} installKind={setup.error?undefined:setupData?.install_kind} onCatalogChange={()=>{void setup.refresh().catch(()=>{});}}/>
       <section className={`panel editor${waitingForEditor?' no-model':''}`} aria-label="Launch configuration" tabIndex={-1}>
         {waitingForEditor?<><Box/><h2>{lib.data&&!entry?'No model selected':'Waiting for the library'}</h2></>:
           <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">{engineLabel[engineId]}</span></div>}
