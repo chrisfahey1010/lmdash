@@ -1,0 +1,15 @@
+#!/usr/bin/python3.12 -IBS
+"""Launch the packaged app without consulting shell or Python startup files."""
+
+import os
+import sys
+
+sys.path.insert(0, '/usr/lib/lmdash')
+from bootstrap import clean_environment
+
+# A Python shebang already avoids shell and Python startup files. The dynamic
+# loader of that initial interpreter runs before this script can change its
+# environment; the exec below and subsequent app processes get the clean copy.
+python = '/usr/bin/python3.12'
+os.execve(python, [python, '-I', '-B', '-S', '/usr/lib/lmdash/bootstrap.py', *sys.argv[1:]],
+          clean_environment())

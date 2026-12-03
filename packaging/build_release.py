@@ -72,41 +72,54 @@ def web_files(root):
     return files
 
 
-def git_revision():
+def git_revision(root, extra_inputs=(), env=None):
     def git(*args):
-        return subprocess.run(['git', *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(['git', *args], cwd=root, env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
 
     try:
+        if Path(git('rev-parse', '--show-toplevel')).resolve() != root.resolve():
+            raise ValueError('Package from the Git checkout root or pass --revision for a reviewed source export.')
         revision = git('rev-parse', 'HEAD')
-        paths = (*APP_FILES, 'packaging/build_release.py', 'web/index.html', 'web/package.json',
+        paths = (*APP_FILES, 'packaging/build_release.py', *extra_inputs, 'web/index.html', 'web/package.json',
                  'web/package-lock.json', 'web/tsconfig.json', 'web/public', 'web/src')
         if git('status', '--porcelain=v1', '--untracked-files=all', '--', *paths):
             raise ValueError('Commit the candidate inputs and rebuild web/dist before packaging.')
-        if not set(APP_FILES).issubset(git('ls-tree', '-r', '--name-only', 'HEAD').splitlines()):
+        if not set((*APP_FILES, *extra_inputs)).issubset(git('ls-tree', '-r', '--name-only', 'HEAD').splitlines()):
             raise ValueError('Candidate inputs are missing from Git HEAD.')
         return revision
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ValueError('Cannot read Git checkout provenance; source exports require --revision.') from exc
 
 
-def build(tag, revision, out):
+def candidate_identity(root, tag, revision, out, *, extra_inputs=(), git_env=None):
     version = TAG.fullmatch(tag)
     if not version or len(tag) > 48:
         raise ValueError('Expected a candidate tag such as v0.1.0-rc.1.')
     if not out.is_absolute():
         raise ValueError('--output-dir must be an absolute path.')
-    if out.resolve().is_relative_to(ROOT / 'web/dist'):
+    if out.resolve().is_relative_to((root / 'web/dist').resolve()):
         raise ValueError('Output must be outside web/dist.')
     if revision is None:
-        revision = git_revision()
-    elif (ROOT / '.git').exists():
+        revision = git_revision(root, extra_inputs, git_env)
+    elif (root / '.git').exists() or (root / '.git').is_symlink():
         raise ValueError('--revision is for a reviewed source export, not a Git checkout.')
     if not REVISION.fullmatch(revision):
         raise ValueError('Expected a full lowercase Git commit hash.')
-    payload = {name: read_regular(ROOT, name) for name in APP_FILES}
-    if tomllib.loads(payload['pyproject.toml'].decode())['project']['version'] != version[1]:
+    return version[1], revision
+
+
+def release_files(root, version):
+    payload = {name: read_regular(root, name) for name in APP_FILES}
+    if tomllib.loads(payload['pyproject.toml'].decode())['project']['version'] != version:
         raise ValueError('Candidate tag does not match the project version.')
-    payload.update(web_files(ROOT))
+    payload.update(web_files(root))
+    return payload
+
+
+def build(tag, revision, out):
+    version, revision = candidate_identity(ROOT, tag, revision, out)
+    payload = release_files(ROOT, version)
     metadata = dict(schema_version=1, tag=tag, source_revision=revision, platform=PLATFORM,
                     python='3.12', files={name: hashlib.sha256(content).hexdigest()
                                           for name, content in payload.items()})
