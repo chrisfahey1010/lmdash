@@ -34,7 +34,8 @@ ASSETS = {
     'packaging/deb/org.lmdash.LMDash.desktop': 'usr/share/applications/org.lmdash.LMDash.desktop',
 }
 CONTROL = 'packaging/deb/control'
-DEB_INPUTS = ('packaging/build_deb.py', 'packaging/build_release.py', CONTROL, *ASSETS)
+DEB_APP_FILES = ('lmdash/package_desktop.py',)
+DEB_INPUTS = ('packaging/build_deb.py', 'packaging/build_release.py', CONTROL, *ASSETS, *DEB_APP_FILES)
 TAR_ONLY = {'install.py', 'packaging/install_user.py', 'packaging/lmdash.svg'}
 BUILD_ENV = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'SOURCE_DATE_EPOCH': '0'}
 # Review new (or renamed) packages and top-level modules before redistributing them.
@@ -211,6 +212,7 @@ def build(tag, revision, out):
     app_files = release_files(ROOT, version)
     inputs = {name: read_regular(ROOT, name) for name in DEB_INPUTS}
     payload = {f'{APP}/{name}': content for name, content in app_files.items() if name not in TAR_ONLY}
+    payload.update({f'{APP}/{name}': inputs[name] for name in DEB_APP_FILES})
     payload.update({target: inputs[source] for source, target in ASSETS.items()})
     payload['usr/share/icons/hicolor/scalable/apps/org.lmdash.LMDash.svg'] = app_files['packaging/lmdash.svg']
     uv = shutil.which('uv')
