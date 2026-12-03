@@ -26,6 +26,7 @@ from .runs import run_port_claimed
 from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, ReservationBusy, Settings,
                        locked_config, locked_reservations, merge_config, profile_directory, publish_private,
                        read_config_file, validate_port)
+from .starter_assets import MANUAL_BINARY, StarterAssets
 
 SCHEMA_VERSION = 1
 Status = Literal['not_configured', 'candidate', 'available', 'reachable', 'needs_input',
@@ -201,10 +202,9 @@ class SetupChoices:
                 for item in fields(self) if (value := getattr(self, item.name)) is not None}
 
 
-EngineCandidateId = Literal['configured', 'pinned', 'system', 'system_local']
+EngineCandidateId = Literal['configured', 'pinned', 'system', 'system_local', 'starter']
 _PACKAGE_BINARIES = {'system': Path('/usr/bin/llama-server'), 'system_local': Path('/usr/local/bin/llama-server')}
-_PINNED_BINARY = 'engines/llama-b12359/llama-server'
-_CANDIDATE_IDS = {'configured', 'pinned', *_PACKAGE_BINARIES}
+_CANDIDATE_IDS = {'configured', 'pinned', 'starter', *_PACKAGE_BINARIES}
 
 
 def _inspect_binary(binary: Path) -> tuple[Check, Path | None, tuple[int, ...] | None]:
@@ -241,7 +241,9 @@ def _safe_engine_path(path: Path, *, owner: int | None) -> bool:
 
 
 def _candidate_paths(settings: Settings) -> dict[str, Path]:
-    candidates = {'pinned': settings.data / _PINNED_BINARY, **_PACKAGE_BINARIES}
+    candidates = {'pinned': settings.data / MANUAL_BINARY, **_PACKAGE_BINARIES}
+    if not settings.legacy:
+        candidates['starter'] = StarterAssets(settings.data).engine_path
     if settings.registered_llama_binary is not None:
         candidates['configured'] = settings.registered_llama_binary
     return candidates
@@ -251,7 +253,7 @@ def _trusted_candidate(candidate_id: str, path: Path) -> tuple[Check, Path | Non
     check, binary, identity = _inspect_binary(path)
     if binary is None:
         return check, None, None
-    owner = 0 if candidate_id in _PACKAGE_BINARIES else os.geteuid() if candidate_id == 'pinned' else None
+    owner = 0 if candidate_id in _PACKAGE_BINARIES else os.geteuid() if candidate_id in ('pinned', 'starter') else None
     if (binary != path or not _safe_engine_path(binary, owner=owner)):
         return Check('unsupported', 'engine_candidate_not_trusted', 'register_engine_in_cli'), None, None
     return check, binary, identity
@@ -440,6 +442,8 @@ def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: En
             selected = _candidate_paths(settings).get(candidate_id)
             if selected is None:
                 return _issue('plan', 'llama_binary', 'needs_input', 'engine_candidate_missing', 'choose_engine')
+            if candidate_id == 'starter' and settings.registered_llama_binary not in (None, selected):
+                return _issue('plan', 'llama_binary', 'conflict', 'starter_custom_engine', 'keep_existing_engine')
             checks['llama_binary'], binary, identity = _trusted_candidate(candidate_id, selected)
         elif choices.llama_binary is not None:
             checks['llama_binary'], binary, identity = _inspect_binary(choices.llama_binary)
@@ -500,6 +504,20 @@ def _stale() -> Result:
     return _issue('apply', 'plan', 'conflict', 'plan_stale', 'create_new_plan')
 
 
+def _confirm_candidate(paths: ProfilePaths, binary: Path, identity: tuple[int, ...]) -> Check:
+    starter = StarterAssets(paths.data)
+    if binary != starter.engine_path:
+        return _confirm_binary(binary, identity)
+    try:
+        before = starter.verify_engine()
+        result = _confirm_binary(binary, identity)
+        if starter.engine_signature() == before:
+            return result
+    except (OSError, RuntimeError):
+        pass
+    return Check('conflict', 'starter_asset_changed', 'verify_download')
+
+
 def _verify_unchanged_engine(paths: ProfilePaths, directory: int, snapshot: FileSnapshot,
                              plan_id: str, receipt: dict, binary: Path, identity: tuple[int, ...]) -> Result:
     # With no config-byte change there is no config revision to record verification.
@@ -512,7 +530,7 @@ def _verify_unchanged_engine(paths: ProfilePaths, directory: int, snapshot: File
             if stamped.raw != digest:
                 return _issue('apply', 'plan', 'unsupported', 'receipt_invalid', 'create_new_plan', error=True)
             return Result('apply', checks={'plan': unchanged})
-        checked = _confirm_binary(binary, identity)
+        checked = _confirm_candidate(paths, binary, identity)
         if _blocked({'llama_binary': checked}):
             return Result('apply', 'blocked', {'llama_binary': checked})
         if read_config_file(paths.config_path.name, directory=directory) != snapshot:
@@ -554,6 +572,8 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
     result: dict[str, Check] = {}
     if choices.llama_binary is not None:
         candidate_id = receipt['candidate_id']
+        if candidate_id == 'starter' and settings.registered_llama_binary not in (None, choices.llama_binary):
+            return _stale()
         if candidate_id is not None:
             selected = _candidate_paths(settings).get(candidate_id)
             if selected is None or selected != choices.llama_binary:
@@ -571,7 +591,7 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
                 return Result('apply', checks={'plan': Check('available', 'already_applied')})
             assert snapshot is not None
             return _verify_unchanged_engine(paths, directory, snapshot, plan_id, receipt, binary, identity)
-        result['llama_binary'] = _confirm_binary(binary, identity)
+        result['llama_binary'] = _confirm_candidate(paths, binary, identity)
         if _blocked(result):
             return Result('apply', 'blocked', result)
     publish_private(paths.config_path, directory, merged, expected=snapshot)

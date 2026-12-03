@@ -1,6 +1,18 @@
-# Set up LMDash from the terminal
+# Set up LMDash
 
-The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
+## Run your first model from the dashboard
+
+On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed.
+
+1. Review the download sources and sizes. Choose **Download CPU starter**. LMDash doesn't download anything on its own. It checks both files against their pinned SHA-256 hashes before saving them to your profile. A retry reuses any verified files already saved.
+2. Choose **Verify / Use starter engine**, then **Add starter model**. These are separate approvals. Nothing starts, and LMDash won't replace a different registered engine.
+3. Choose **Review starter command**, then **Start CPU starter**. Wait for the run to show **Ready**. Choose **Test starter** to send one short prompt to that local run; the response is shown separately from readiness. Use the dashboard's **Stop** control when you're done.
+
+If you already have an engine, a model file, or a running server, use the corresponding setup option instead. If managed launch is unavailable, see **Advanced: manual CPU starter setup** in the guide.
+
+## Terminal setup and recovery
+
+Use this section if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
 
 For the `.deb`, `/usr/bin/lmdash open --no-browser` verifies the installed desktop dashboard and prints its URL. Stop any managed model in LMDash, then use **Quit LMDash** or `/usr/bin/lmdash quit` before updating or removing the package. Quit checks the packaged service's running profile, not a different profile selected by your current shell. It does not control source, tarball, or foreground dashboards. If Open reports pending unit changes, review the user unit and sign out and back in (or explicitly run `systemctl --user daemon-reload` after confirming the changes).
 
@@ -38,7 +50,7 @@ Recent source, tarball, and `.deb` builds hold a private `dashboard.lock` while 
 3. **Open the dashboard and verify.** Run `~/.local/bin/lmdash url`, then `~/.local/bin/lmdash serve` and visit that URL.
 
    - **llama.cpp:** In **Help → Setup → Run a model on this computer**, choose **Check again** to discover a CLI registration, then **Check engine compatibility** for the configured binary. **Check again** does not execute it. A versioned profile shows **Engine ready** only after an explicit check of the current binary in that dashboard process. Restarting the dashboard or replacing the binary requires a new check; it does not stop an existing inference run. Legacy profiles keep their existing launch path.
-   - **Model folder:** Use **Set a model folder** in the Model library or plan `--model-root` on its own in the terminal. Choose a folder that contains models, not your home directory. After applying, restart only the dashboard instance for this profile, then explicitly choose **Scan folder** in the Model library. **Check again** does not reload the root or index files. For a single file or the pinned starter, **Add GGUF** works without setting a folder. Choose **CPU starter** and review the exact launch command before starting a model.
+   - **Model folder:** Use **Set a model folder** in the Model library or plan `--model-root` on its own in the terminal. Choose a folder that contains models, not your home directory. After applying, restart only the dashboard instance for this profile, then explicitly choose **Scan folder** in the Model library. **Check again** does not reload the root or index files. For a single file, **Add GGUF** works without setting a folder.
    - **External server:** Use **Help → Setup → Connect a running server → Test connection** or request the individual configured check with `~/.local/bin/lmdash doctor --json --check-endpoint observe-llm`. A model list verifies observation only, not inference.
 
 ## Verify in the dashboard

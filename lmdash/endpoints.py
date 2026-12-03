@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import socket
 from time import monotonic
-from typing import BinaryIO, Callable, Never, TypeVar, cast
+from typing import Any, BinaryIO, Callable, Never, TypeVar, cast
 
 from . import _listener_metadata
 
@@ -162,8 +162,30 @@ def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[s
     return value if value is not None else {}
 
 
+def read_starter_completion(endpoint: LoopbackEndpoint, alias: str) -> str:
+    """One fixed chat request; only call after verifying the exact starter listener."""
+    payload = json.dumps({'model': alias, 'messages': [{'role': 'user', 'content': 'Say hello in one word.'}],
+                          'max_tokens': 16, 'temperature': 0, 'stream': False}).encode('ascii')
+
+    def parse(body: bytes) -> str:
+        try:
+            content = cast(Any, _decode_json(body))['choices'][0]['message']['content']
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError('No model response') from exc
+        if not isinstance(content, str) or not content.strip() or len(content) > 4096:
+            raise ValueError('No bounded model response')
+        return content.strip()
+
+    _, text = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, '/v1/chat/completions', parse,
+                          timeout=20, post=payload)
+    if not text:
+        raise RuntimeError('The starter did not return a model response. Wait for Ready and try again.')
+    return text
+
+
 def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
-                parse: Callable[[bytes], _T], *, timeout: float = _TIMEOUT_SECONDS) -> tuple[ProbeResult | None, _T | None]:
+                parse: Callable[[bytes], _T], *, timeout: float = _TIMEOUT_SECONDS,
+                post: bytes | None = None) -> tuple[ProbeResult | None, _T | None]:
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
     if not re.fullmatch(r'/[a-z0-9/_-]+', path):
@@ -174,10 +196,12 @@ def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
         return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.NOT_LISTENING), None
     if listener is not ListenerKind.RUNNING_SERVER:
         return ProbeResult(ProbeState.SKIPPED, ProbeReason.UNIDENTIFIED_LISTENER), None
+    method = 'GET' if post is None else 'POST'
+    content = '' if post is None else f'Content-Type: application/json\r\nContent-Length: {len(post)}\r\n'
     request = (
-        f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n"
+        f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n{content}"
         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-    ).encode("ascii")
+    ).encode("ascii") + (post or b'')
     deadline = monotonic() + timeout
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -188,7 +212,7 @@ def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
             # HTTPResponse only requires makefile("rb"); it doesn't do I/O
             # directly on the socket or manage any request/redirect logic.
             source = cast(socket.socket, _DeadlineReader(sock, deadline))
-            with HTTPResponse(source, method="GET") as response:
+            with HTTPResponse(source, method=method) as response:
                 body = _read_body(response)
         values = parse(body)
         _remaining(deadline)

@@ -28,6 +28,7 @@ class ModelInput(Input):
     model_id: str = Field(min_length=1, max_length=128)
     options: dict[str, Any]
     engine: Literal['llama.cpp', 'strata', 'maya'] | None = None
+    starter: bool = False
 
 
 class LaunchConfiguration(ModelInput):
@@ -64,6 +65,14 @@ class SetupPort(Input):
 
 class SetupEngine(Input):
     candidate_id: str = Field(min_length=1, max_length=32)
+
+
+class StarterDownload(Input):
+    asset_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(min_length=1, max_length=2)
+
+
+class StarterCancel(Input):
+    job_id: str = Field(min_length=32, max_length=32, pattern=r'^[a-f0-9]+$')
 
 
 class ServiceAction(Input):
@@ -162,11 +171,19 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise ValueError("Native engine profiles cannot be refreshed as GGUF library entries.")
         return adapter, item
 
-    def command(model_id, options, engine=None, *, restore=False):
+    def command(data: ModelInput, *, restore=False, previous_port=None):
+        model_id, options, engine = data.model_id, data.options, data.engine
         adapter, item = source(model_id, restore=restore)
         if engine is not None and engine != adapter.id:
             raise ValueError('The selected launch target does not belong to the requested inference engine.')
-        spec = adapter.spec(item, options)
+        if data.starter:
+            if adapter.id != LLAMA_CPP or options or getattr(data, 'preset_id', None) is not None:
+                raise ValueError('The CPU starter accepts only its fixed engine and launch options.')
+            spec = setup_controller().starter_spec(item, port=previous_port)
+        else:
+            if setup is not None and adapter.id == LLAMA_CPP:
+                setup.require_current_starter_engine()
+            spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
         if setup is not None and setup.integration_port_reserved(spec.port):
@@ -193,6 +210,31 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/engine')
     def setup_engine(data: SetupEngine):
         return setup_controller().register_engine(data.candidate_id)
+
+    @app.post('/api/setup/starter/download', status_code=202)
+    def starter_download(data: StarterDownload):
+        return setup_controller().starter_access().start(data.asset_ids)
+
+    @app.get('/api/setup/starter/job')
+    def starter_job():
+        return setup_controller().starter_access().job()
+
+    @app.post('/api/setup/starter/cancel')
+    def starter_cancel(data: StarterCancel):
+        return setup_controller().starter_access().cancel(data.job_id)
+
+    @app.post('/api/setup/starter/engine')
+    def starter_engine(_data: Input):
+        return setup_controller().use_starter_engine()
+
+    @app.post('/api/setup/starter/model')
+    def starter_model(_data: Input):
+        return setup_controller().add_starter_model()
+
+    @app.post('/api/setup/starter/test')
+    def starter_test(data: Confirmation):
+        authorize = setup_controller().authorize_starter_test
+        return {'response': backend.runs.test_starter(data.expected_run_id, authorize)}
 
     @app.post('/api/setup/test-connection')
     def setup_test_connection(data: SetupPort):
@@ -277,7 +319,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         return {"presets": backend.library.presets(model_id)}
 
     def save_options(model_id, options):
-        spec = command(model_id, options)
+        spec = command(ModelInput(model_id=model_id, options=options))
         if spec.engine in (STRATA, MAYA):
             return {key: value for key, value in options.items() if key != 'revision'}
         return options
@@ -303,7 +345,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post("/api/preview")
     def preview(data: ModelInput):
-        spec = command(data.model_id, data.options, data.engine)
+        spec = command(data)
         exact = shlex.join(spec.argv)
         if spec.cwd is not None:
             exact = f"cd {shlex.quote(str(spec.cwd))} && {exact}"
@@ -316,15 +358,17 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post("/api/launch")
     def launch(data: Launch):
         require_supervision(launch=True)
+        if data.starter and data.expected_run_id is not None:
+            raise ValueError('Stop the current run before starting the CPU starter.')
         # Preview and execution share the same argv, including generated defaults.
-        spec = command(data.model_id, data.options, data.engine)
+        spec = command(data)
         return backend.runs.launch(
             spec.argv, spec.model_name, spec.port,
             data.expected_run_id,
             engine=spec.engine,
             identity=spec.model_name,
             configuration=data.model_dump(
-                include={"model_id", "options", "preset_id", "engine"}, exclude_unset=True
+                include={"model_id", "options", "preset_id", "engine", "starter"}, exclude_unset=True
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
         )
@@ -335,10 +379,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
             adapter = backend.engines.engine_for(saved.model_id)
-            if adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
+            if not saved.starter and adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
                 # An omitted option inherited the launch-time default, not today's.
                 saved.options['port'] = previous_port
-            return command(saved.model_id, saved.options, saved.engine, restore=True)
+            return command(saved, restore=True, previous_port=previous_port)
         return backend.runs.restore(
             data.expected_run_id,
             build,

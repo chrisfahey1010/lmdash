@@ -15,14 +15,15 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 from . import _listener_metadata
 from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
-from .endpoints import LoopbackEndpoint, read_running_server_json
+from .endpoints import LoopbackEndpoint, read_running_server_json, read_starter_completion
 from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
-from .settings import locked_reservations, read_config_file
+from .settings import locked_reservations, profile_directory, read_config_file
 from .strata import STRATA
 from .supervisor import Supervisor
 
@@ -102,7 +103,7 @@ def _command(argv, timeout: float = 5):
 
 
 def _show(unit):
-    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job"
+    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job,InvocationID"
     p = _command(["systemctl", "--user", "show", "--all", "-p", keys, unit], timeout=2)
     props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
     if props.get("Id") != unit or not {'Job', 'LoadState', 'ActiveState'} <= props.keys() or (
@@ -463,6 +464,8 @@ class Runs:
         }
         if isinstance(configuration := r.get("configuration"), dict):
             view["configuration"] = configuration
+            if configuration.get('starter') is True and engine == LLAMA_CPP:
+                view['starter'] = True
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
             if self.legacy_observation and not r.get("failure"):
@@ -616,6 +619,7 @@ class Runs:
         if (engine == MAYA and cwd is None) or (cwd is not None and (not cwd.is_absolute() or not cwd.is_dir())):
             raise ValueError("Missing valid engine working directory.")
         policy = _POLICIES[engine]
+        starter = engine == LLAMA_CPP and configuration is not None and configuration.get('starter') is True
         r: dict = {
             "id": uuid.uuid4().hex,
             "owner": uuid.uuid4().hex,
@@ -683,8 +687,12 @@ class Runs:
             "--expand-environment=no",
             f"--property=TimeoutStopSec={policy.stop_seconds}s",
             *(f"--property={prop}" for prop in policy.properties),
+            *(['--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH GLIBC_TUNABLES'] if starter else []),
             *([f"--working-directory={cwd}"] if cwd is not None else []),
             "--",
+            # exec the exact reviewed engine argv, without inherited LLAMA_ARG_*
+            # or GGML backend settings from the user's service manager.
+            *(['/usr/bin/env', '-i', 'LC_ALL=C', 'PATH=/usr/bin:/bin'] if starter else []),
             *argv,
         ]
         try:
@@ -727,6 +735,47 @@ class Runs:
         r.pop('submission_pending', None)
         r['port_released'] = True
         self._write(r)
+
+    def test_starter(self, expected_run_id: str, authorize) -> str:
+        self.supervisor.require()
+        with self._reservation(), self._lock():
+            with profile_directory(self.state_dir) as directory:
+                record = self._read_record(self._file, directory=directory)
+            if (not record or record['id'] != expected_run_id or record.get('engine') != LLAMA_CPP
+                    or record.get('failure') or record.get('submission_pending') or record.get('port_released')
+                    or not isinstance(record.get('configuration'), dict)
+                    or record['configuration'].get('starter') is not True):
+                raise RuntimeError('The selected CPU starter run changed or is not owned by LMDash.')
+            port = record['port']
+            alias = authorize(record)  # Exact recipe, catalog entry and verified on-disk assets.
+            self._require_unreserved(port)
+            props = self._describe(record)
+            if (props['LoadState'] != 'loaded' or props['ActiveState'] != 'active' or props.get('Job') != ''
+                    or not re.fullmatch(r'[0-9a-f]{32}', props.get('InvocationID', ''))
+                    or props['InvocationID'] == '0' * 32):
+                raise RuntimeError('The starter run is not active or its ownership is unconfirmed.')
+            pid = int(props.get('MainPID', '0'))
+            expected = b'\x00'.join(map(os.fsencode, record['argv'])) + b'\x00'
+
+            def owned_sockets():
+                try:
+                    if pid <= 0 or not os.path.samefile(f'/proc/{pid}/exe', record['argv'][0]):
+                        return frozenset()
+                    with Path(f'/proc/{pid}/cmdline').open('rb') as proc:
+                        if proc.read(len(expected) + 1) != expected:
+                            return frozenset()
+                    sockets = _listener_metadata.listener_inodes(port, monotonic() + 0.5, exact_loopback=True)
+                    return sockets if _owns_listeners(pid, sockets) else frozenset()
+                except (OSError, ValueError):
+                    return frozenset()
+
+            if not socket_activation_excluded(port) or not (sockets := owned_sockets()):
+                raise RuntimeError('The starter does not own this loopback listener. No test was sent.')
+            response = read_starter_completion(LoopbackEndpoint(port), alias)
+            after = self._describe(record)
+            if any(after.get(key) != props.get(key) for key in ('InvocationID', 'MainPID', 'ActiveState', 'Job')) or owned_sockets() != sockets:
+                raise RuntimeError('The starter restarted or stopped during the test. Test the current run again.')
+            return response
 
     def stop(self, expected_run_id: str) -> dict:
         self.supervisor.require()

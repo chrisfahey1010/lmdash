@@ -1,0 +1,443 @@
+"""The CPU starter is opt-in and accepts only the reviewed upstream assets."""
+
+from pathlib import Path
+from dataclasses import replace
+from hashlib import sha256
+import io
+import json
+import os
+from select import select
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+from threading import Event, Thread
+from time import monotonic, sleep
+
+import pytest
+
+from test_engine import CORE_FLAGS, STARTER_FLAGS, fake_build
+from test_library import gguf
+from test_onboarding import listener, spare_port
+from test_setup_api import backend_for, client_for, profile
+
+
+def test_manifest_is_the_pinned_cpu_pair():
+    from lmdash.starter_assets import ENGINE, MODEL
+
+    assert ENGINE.public() == {
+        'id': 'llama-cpu', 'filename': 'llama-b12359-bin-ubuntu-x64.tar.gz',
+        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz',
+        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',
+        'revision': 'b12359', 'source_revision': 'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',
+        'sha256': '0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e',
+        'size': 23311084, 'license': 'MIT',
+    }
+    assert MODEL.public() == {
+        'id': 'qwen-cpu', 'filename': 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+        'url': 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true',
+        'source_url': 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67',
+        'revision': '9217f5db79a29953eb74d5343926648285ec7e67',
+        'source_revision': '9217f5db79a29953eb74d5343926648285ec7e67',
+        'sha256': '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
+        'size': 491400032, 'license': 'Apache-2.0',
+    }
+    control = Path(__file__).resolve().parents[1] / 'packaging/deb/control'
+    assert 'libgomp1' in next(line for line in control.read_text().splitlines() if line.startswith('Depends: '))
+
+
+def finished(assets):
+    until = monotonic() + 4
+    while monotonic() < until:
+        job = assets.job()
+        if job and job['state'] not in ('downloading', 'cancelling'):
+            return job
+        sleep(0.01)
+    pytest.fail('Starter job did not settle')
+
+
+@pytest.fixture
+def model_fixture(monkeypatch):
+    import lmdash.starter_assets as starter
+    data = b'the pinned test bytes'
+    monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=len(data), sha256=sha256(data).hexdigest()))
+    return starter, data
+
+
+def test_unknown_asset_and_duplicate_ids_are_rejected_without_network_or_storage(tmp_path, model_fixture):
+    starter, _ = model_fixture
+    assets = starter.StarterAssets(tmp_path / 'data', chunks=lambda *_: pytest.fail('Unexpected download'))
+    assert assets.job() is None
+    for ids in ([], ['https://example.invalid/a'], [starter.MODEL.id, starter.MODEL.id]):
+        with pytest.raises(ValueError, match='built-in'):
+            assets.start(ids)
+    assert not (tmp_path / 'data').exists()
+
+
+@pytest.mark.parametrize('bad', ['interrupted', 'short', 'checksum', 'oversize', 'cancel'])
+def test_failed_download_cleans_staging_and_retry_publishes_exact_bytes(tmp_path, model_fixture, bad):
+    starter, data = model_fixture
+    started, release = Event(), Event()
+    calls = []
+
+    def chunks(asset, budget):
+        calls.append(asset.id)
+        if len(calls) > 1:
+            yield data
+        elif bad == 'oversize':
+            yield data + b'!'
+        elif bad == 'checksum':
+            yield bytes(asset.size)
+        else:
+            yield data[:3]
+            if bad == 'interrupted':
+                raise OSError('connection reset')
+            if bad == 'cancel':
+                started.set()
+                assert release.wait(2)
+                yield data[3:]
+
+    assets = starter.StarterAssets(tmp_path / 'data', chunks=chunks)
+    job = assets.start([starter.MODEL.id])
+    if bad == 'cancel':
+        try:
+            assert started.wait(2)
+            with pytest.raises(RuntimeError):
+                assets.cancel('not-this-job')
+            assert assets.cancel(job['id'])['state'] == 'cancelling'
+        finally:
+            release.set()
+    outcome = finished(assets)
+    assert outcome['state'] == ('cancelled' if bad == 'cancel' else 'failed')
+    assert list(assets.model_path.parent.iterdir()) == []
+    assets.start([starter.MODEL.id])
+    assert finished(assets)['state'] == 'complete'
+    assert assets.model_path.read_bytes() == data
+    assert assets.model_path.stat().st_mode & 0o777 == 0o600
+    assert list(assets.model_path.parent.iterdir()) == [assets.model_path]
+
+
+@pytest.mark.parametrize('existing', ['correct', 'other', 'symlink'])
+def test_existing_model_is_reused_or_left_untouched(tmp_path, model_fixture, existing):
+    starter, data = model_fixture
+    assets = starter.StarterAssets(tmp_path / 'data', chunks=lambda *_: pytest.fail('Unexpected download'))
+    path = assets.model_path
+    path.parent.mkdir(parents=True, mode=0o700)
+    target = tmp_path / 'unrelated'
+    if existing == 'symlink':
+        target.write_bytes(data)
+        path.symlink_to(target)
+    else:
+        path.write_bytes(data if existing == 'correct' else b'unrelated')
+        path.chmod(0o600)
+    before = path.lstat()
+    assets.start([starter.MODEL.id])
+    assert finished(assets)['state'] == ('complete' if existing == 'correct' else 'failed')
+    assert path.lstat() == before
+    if existing == 'symlink':
+        assert path.readlink() == target
+
+
+@pytest.mark.parametrize('redirect,accepted', [
+    ('https://us.aws.cdn.hf.co/path?upstream-signature=yes', True),
+    ('https://cas-bridge.xethub.hf.co/path', True),
+    ('http://us.aws.cdn.hf.co/path', False),
+    ('https://huggingface.co.evil.test/path', False),
+    ('https://user@huggingface.co/path', False),
+    ('https://huggingface.co:8443/path', False),
+    ('https://127.0.0.1/path', False),
+    ('https://release-assets.githubusercontent.com/path', False),
+])
+def test_https_redirect_only_to_reviewed_exact_hosts(monkeypatch, model_fixture, redirect, accepted):
+    starter, data = model_fixture
+    requests = []
+
+    class ScriptedPeer:
+        def __init__(self, wire):
+            self.wire = io.BytesIO(wire)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.wire.close()
+
+        def settimeout(self, _remaining):
+            pass
+
+        def sendall(self, request):
+            requests.append(request)
+
+        def recv_into(self, buffer, size):
+            return self.wire.readinto(memoryview(buffer)[:size])
+
+    def connect(host, budget):
+        assert budget.check() > 0
+        if host == 'huggingface.co':
+            return ScriptedPeer(f'HTTP/1.1 302 Found\r\nLocation: {redirect}\r\n\r\n'.encode())
+        return ScriptedPeer(f'HTTP/1.1 200 OK\r\nContent-Length: {len(data)}\r\n\r\n'.encode() + data)
+
+    monkeypatch.setattr(starter, '_connect_tls', connect)
+    budget = starter._Budget(monotonic() + 2, Event())
+    if accepted:
+        assert b''.join(starter._https_chunks(starter.MODEL, budget)) == data
+    else:
+        with pytest.raises(RuntimeError, match='unapproved'):
+            list(starter._https_chunks(starter.MODEL, budget))
+    assert len(requests) == (2 if accepted else 1)
+    assert all(b'Authorization:' not in request and b'Cookie:' not in request for request in requests)
+
+
+def test_https_reader_enforces_total_deadline_on_a_trickle():
+    from lmdash import starter_assets as starter
+
+    reader, writer = socket.socketpair()
+    stop = Event()
+
+    def trickle():
+        try:
+            while not stop.wait(0.025):
+                writer.sendall(b'.')
+        except OSError:
+            pass
+
+    thread = Thread(target=trickle)
+    thread.start()
+    with reader, writer:
+        try:
+            start = monotonic()
+            budget = starter._Budget(start + 0.2, Event())
+            with starter._HTTPSReader(reader, budget, 64).makefile('rb') as stream:
+                with pytest.raises(TimeoutError):
+                    stream.read(64)
+            assert monotonic() - start < 1
+        finally:
+            stop.set()
+            thread.join(1)
+
+
+@pytest.mark.parametrize('extra', [None, 'traversal', 'link', 'duplicate', 'sparse', 'oversize'])
+def test_engine_unpack_publishes_only_the_reviewed_regular_files(tmp_path, monkeypatch, extra):
+    import lmdash.starter_assets as starter
+    binary = b'synthetic-llama-server'
+    members = {'llama-server': (len(binary), sha256(binary).hexdigest())}
+    monkeypatch.setattr(starter, '_ENGINE_MEMBERS', members)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+        def add(name, data=b'', kind=tarfile.REGTYPE, link=''):
+            info = tarfile.TarInfo(name)
+            info.type, info.size, info.linkname, info.mode = kind, len(data), link, 0o4777
+            tar.addfile(info, io.BytesIO(data))
+        prefix = starter.ENGINE_DIR
+        add(prefix, kind=tarfile.DIRTYPE)
+        add(f'{prefix}/llama-server', binary + (b'!' if extra == 'oversize' else b''))
+        if extra == 'traversal':
+            add(f'{prefix}/../escape', b'escape')
+        elif extra == 'link':
+            add(f'{prefix}/foreign', kind=tarfile.SYMTYPE, link='/tmp/unrelated')
+        elif extra == 'duplicate':
+            add(f'{prefix}/llama-server', binary)
+        elif extra == 'sparse':
+            add(f'{prefix}/LICENSE', kind=tarfile.GNUTYPE_SPARSE)
+    body = archive.getvalue()
+    monkeypatch.setattr(starter, 'ENGINE', replace(starter.ENGINE, size=len(body), sha256=sha256(body).hexdigest()))
+    assets = starter.StarterAssets(tmp_path / 'data', chunks=lambda *_: iter([body]))
+    assets.start([starter.ENGINE.id])
+    assert finished(assets)['state'] == ('failed' if extra else 'complete')
+    assert not (assets.root / 'escape').exists()
+    if extra:
+        assert list(assets.root.iterdir()) == []
+    else:
+        assert list(assets.engine_path.parent.iterdir()) == [assets.engine_path]
+        assert assets.engine_path.read_bytes() == binary
+        assert assets.engine_path.stat().st_mode & 0o7777 == 0o700
+        assets.verify_engine()
+        assets.engine_path.write_bytes(bytes(len(binary)))
+        with pytest.raises(RuntimeError, match='verification'):
+            assets.verify_engine()
+
+
+def test_blank_setup_and_recheck_expose_manifest_without_network_or_engine_probe(profile, monkeypatch):
+    from lmdash import setup, starter_assets
+    from lmdash.settings import Settings
+
+    def forbidden(*_args):
+        pytest.fail('Ordinary setup must not download or execute an engine')
+
+    monkeypatch.setattr(starter_assets, '_https_chunks', forbidden)
+    monkeypatch.setattr(setup, '_confirm_binary', forbidden)
+    settings = Settings.load()
+    with listener() as (sock, port):
+        backend = backend_for(settings, default_port=port)
+        with client_for(backend, settings) as client:
+            for result in (client.get('/api/setup/status'), client.post('/api/setup/recheck', json={})):
+                assert result.is_success, result.text
+                state = result.json()['starter']
+                assert state['engine']['id'] == 'llama-cpu' and state['model']['id'] == 'qwen-cpu'
+                assert not state['engine_downloaded'] and not state['model_downloaded']
+                assert state['launch'] is None
+            for data in ({'asset_ids': ['unknown']}, {'asset_ids': ['llama-cpu'], 'path': '/tmp/other'}):
+                assert client.post('/api/setup/starter/download', json=data).status_code == 422
+            assert client.get('/api/setup/starter/job').json() is None
+        assert not select([sock], [], [], 0)[0]
+    assert not (settings.data / 'starter-assets').exists()
+
+
+@pytest.fixture
+def local_starter(profile, monkeypatch):
+    from lmdash import engine, starter_assets as starter
+    from lmdash.settings import Settings
+
+    settings = Settings.load()
+    assets = starter.StarterAssets(settings.data)
+    assets.root.mkdir(parents=True, mode=0o700)
+    assets.engine_path.parent.mkdir(mode=0o700)
+    marker = profile / 'approved compatibility calls'
+    binary = fake_build(assets.engine_path, CORE_FLAGS + STARTER_FLAGS +
+                        ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'],
+                        version=engine.STARTER_VERSION, marker=marker)
+    binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
+    binary.chmod(0o700)
+    path = gguf(assets.model_path)
+    path.chmod(0o600)
+    monkeypatch.setattr(starter, '_ENGINE_MEMBERS', {binary.name: (binary.stat().st_size, sha256(binary.read_bytes()).hexdigest())})
+    monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=path.stat().st_size,
+                                                sha256=sha256(path.read_bytes()).hexdigest()))
+    return settings, assets, marker
+
+
+def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_starter, monkeypatch):
+    from lmdash.supervisor import Supervisor
+    from lmdash.engine import pinned_cpu_starter_argv
+
+    settings, assets, marker = local_starter
+    with listener() as (sock, port):
+        backend = backend_for(settings, default_port=port)
+        backend.runs.supervisor = Supervisor()
+        monkeypatch.setattr(backend.runs, 'launch', lambda *_a, **_kw: pytest.fail('Setup must not launch'))
+        with client_for(backend, settings) as client:
+            status = client.post('/api/setup/recheck', json={}).json()['starter']
+            assert status['engine_downloaded'] and status['model_downloaded']
+            assert not status['engine_verified'] and status['model_id'] is None
+            assert not marker.exists()
+            assert not backend.library.models()
+            used = client.post('/api/setup/starter/engine', json={})
+            assert used.is_success, used.text
+            assert used.json()['starter']['engine_verified']
+            assert marker.read_text().splitlines() == ['--version', '--help']
+            assert not backend.library.models()
+            # Do not scan a sibling model, even when it is in the starter directory.
+            gguf(assets.root / 'unrelated.gguf')
+            added = client.post('/api/setup/starter/model', json={})
+            assert added.is_success, added.text
+            launch = added.json()['starter']['launch']
+            [model] = backend.library.models()
+            assert launch == {'model_id': model['id'], 'engine': 'llama.cpp', 'options': {}, 'starter': True}
+            assert model['path'] == str(assets.model_path)
+            preview = client.post('/api/preview', json=launch)
+            assert preview.is_success, preview.text
+            assert preview.json()['argv'] == pinned_cpu_starter_argv(assets.engine_path, model, port=settings.inference_port)
+            assert client.post('/api/preview', json={**launch, 'options': {'gpu_layers': 'all'}}).status_code == 422
+            assets.engine_path.write_bytes(bytes(assets.engine_path.stat().st_size))
+            assert client.post('/api/preview', json=launch).status_code == 409
+            assert marker.read_text().splitlines() == ['--version', '--help']
+        assert not select([sock], [], [], 0)[0]
+
+
+def test_starter_preserves_existing_custom_engine(local_starter):
+    from lmdash.settings import Settings
+
+    settings, _, marker = local_starter
+    binary = fake_build(settings.data / 'custom-server')
+    settings.config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = f'version = 1\nllama_binary = "{binary}"\n'
+    settings.config_path.write_text(config)
+    settings.config_path.chmod(0o600)
+    with listener() as (_, port):
+        reloaded = Settings.load()
+        with client_for(backend_for(reloaded, default_port=port), reloaded) as client:
+            response = client.get('/api/setup/status')
+            assert response.is_success, response.text
+            assert response.json()['starter']['blocked_engine']
+            assert client.post('/api/setup/starter/engine', json={}).status_code == 409
+    assert settings.config_path.read_text() == config
+    assert not marker.exists() and os.access(binary, os.X_OK)
+
+
+def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch):
+    from lmdash import runs, setup_dashboard, starter_assets as starter
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    settings, assets, _ = local_starter
+    shutil.copyfile('/usr/bin/python3.12', assets.engine_path)
+    assets.engine_path.chmod(0o700)
+    monkeypatch.setattr(starter, '_ENGINE_MEMBERS', {assets.engine_path.name: (
+        assets.engine_path.stat().st_size, sha256(assets.engine_path.read_bytes()).hexdigest())})
+    port = spare_port()
+    script = r'''
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import json, sys
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers['content-length'])))
+        Path(sys.argv[2]).write_text(json.dumps([self.path, data]))
+        body = b'{"choices":[{"message":{"content":"  Hello!  "}}]}'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler)
+print('ready', flush=True)
+server.serve_forever()
+'''
+    calls = settings.data / 'starter-requests'
+    argv = [str(assets.engine_path), '-c', script, str(port), str(calls)]
+    monkeypatch.setattr(setup_dashboard, 'pinned_cpu_starter_argv',
+                        lambda binary, model, *, port: [str(binary), '-c', script, str(port), str(calls)])
+    monkeypatch.setattr(runs, 'socket_activation_excluded', lambda p: p == port)
+    first = backend_for(settings, default_port=port)
+    model = first.library.add(str(assets.model_path))
+    run_id, owner = 'a' * 32, 'b' * 32
+    record = {'id': run_id, 'owner': owner, 'argv': argv, 'name': assets.model_path.stem, 'port': port,
+              'engine': 'llama.cpp', 'identity': assets.model_path.stem,
+              'configuration': {'starter': True, 'model_id': model['id'], 'options': {}, 'engine': 'llama.cpp'}}
+    first.runs._write(record)
+    path = '/api/setup/starter/test'
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, env={'PATH': '/usr/bin:/bin'}) as worker:
+        try:
+            assert worker.stdout is not None and select([worker.stdout], [], [], 4)[0]
+            assert worker.stdout.readline().strip() == b'ready'
+            props = {'LoadState': 'loaded', 'ActiveState': 'active', 'MainPID': str(worker.pid),
+                     'Transient': 'yes', 'Description': 'LMDash ' + owner, 'Job': '', 'InvocationID': 'c' * 32}
+            monkeypatch.setattr(runs, '_show', lambda unit: props.copy())
+            restored = Settings.load()
+            backend = backend_for(restored, default_port=port)
+            backend.runs.supervisor = Supervisor()
+            with client_for(backend, restored) as client:
+                assert client.post(path, json={'expected_run_id': 'd' * 32}).status_code == 409
+                assert client.post(path, json={'expected_run_id': run_id, 'prompt': 'arbitrary'}).status_code == 422
+                assert not calls.exists()
+                result = client.post(path, json={'expected_run_id': run_id})
+                assert result.is_success, result.text
+                assert result.json() == {'response': 'Hello!'}
+                target, message = json.loads(calls.read_bytes())
+                assert target == '/v1/chat/completions'
+                assert message == {'model': assets.model_path.stem, 'messages': [
+                    {'role': 'user', 'content': 'Say hello in one word.'}], 'max_tokens': 16, 'temperature': 0, 'stream': False}
+                assert backend.runs._read() == record
+                worker.terminate()
+                worker.wait(4)
+                # Same port, same persisted claim and manager response, different real socket.
+                with socket.socket() as foreign:
+                    foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    foreign.bind(('127.0.0.1', port))
+                    foreign.listen()
+                    result = client.post(path, json={'expected_run_id': run_id})
+                    assert result.status_code == 409
+                    assert not select([foreign], [], [], 0)[0]
+        finally:
+            if worker.poll() is None:
+                worker.terminate()
