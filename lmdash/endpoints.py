@@ -162,7 +162,7 @@ def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[s
     return value if value is not None else {}
 
 
-def read_starter_completion(endpoint: LoopbackEndpoint, alias: str) -> str:
+def read_starter_completion(endpoint: LoopbackEndpoint, alias: str, *, before_send: Callable[[], None]) -> str:
     """One fixed chat request; only call after verifying the exact starter listener."""
     payload = json.dumps({'model': alias, 'messages': [{'role': 'user', 'content': 'Say hello in one word.'}],
                           'max_tokens': 16, 'temperature': 0, 'stream': False}).encode('ascii')
@@ -177,7 +177,7 @@ def read_starter_completion(endpoint: LoopbackEndpoint, alias: str) -> str:
         return content.strip()
 
     _, text = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, '/v1/chat/completions', parse,
-                          timeout=20, post=payload)
+                          timeout=20, post=payload, before_send=before_send)
     if not text:
         raise RuntimeError('The starter did not return a model response. Wait for Ready and try again.')
     return text
@@ -185,7 +185,7 @@ def read_starter_completion(endpoint: LoopbackEndpoint, alias: str) -> str:
 
 def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
                 parse: Callable[[bytes], _T], *, timeout: float = _TIMEOUT_SECONDS,
-                post: bytes | None = None) -> tuple[ProbeResult | None, _T | None]:
+                post: bytes | None = None, before_send: Callable[[], None] | None = None) -> tuple[ProbeResult | None, _T | None]:
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
     if not re.fullmatch(r'/[a-z0-9/_-]+', path):
@@ -207,6 +207,8 @@ def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(_remaining(deadline))
             sock.connect(("127.0.0.1", endpoint.port))
+            if before_send is not None:
+                before_send()
             sock.settimeout(_remaining(deadline))
             sock.sendall(request)
             # HTTPResponse only requires makefile("rb"); it doesn't do I/O

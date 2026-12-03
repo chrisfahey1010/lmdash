@@ -371,6 +371,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                 include={"model_id", "options", "preset_id", "engine", "starter"}, exclude_unset=True
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
+            **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),
         )
 
     @app.post("/api/restore")

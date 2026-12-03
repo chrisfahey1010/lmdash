@@ -17,7 +17,7 @@ export function catalogEntries(data:Library|null):ModelEntry[]{
 export function includesTarget(entry:ModelEntry,id:string|null|undefined){return !!id&&engineIds.some(engine=>entry.targets[engine]?.includes(id));}
 export type PreviousRun = {name:string;port:number;engine?:EngineId};
 export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
-export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:true};
+export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:true;starter_invocation?:string};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string;action_token?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};

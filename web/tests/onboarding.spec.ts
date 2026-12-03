@@ -123,7 +123,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean})=>{dashboard.run=run;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean;starter_invocation?:string})=>{dashboard.run=run;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
@@ -354,7 +354,7 @@ test('CPU starter tests only an owned ready run and stops the exact run by confi
 test('CPU starter keeps a slow response through unknown status only for the same run',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
-  const starterRun={...active,run_id:'starter-original',starter:true};
+  const starterRun={...active,run_id:'starter-original',starter:true,starter_invocation:'a'.repeat(32)};
   f.setRun(starterRun);
   let settle!:(response:string)=>void;
   const pending=new Promise<string>(resolve=>{settle=resolve;});
@@ -380,7 +380,7 @@ test('CPU starter keeps a slow response through unknown status only for the same
     f.setRun(starterRun);
     await page.clock.runFor(2600);
     await expect(card.getByText('Slow same-run response.',{exact:true})).toBeVisible();
-    f.setRun({...starterRun,run_id:'starter-new'});
+    f.setRun({...starterRun,starter_invocation:'b'.repeat(32)});
     await page.clock.runFor(2600);
     await expect(card.getByText('Slow same-run response.',{exact:true})).toHaveCount(0);
     await expect(tryModel).toBeEnabled();

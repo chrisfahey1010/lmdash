@@ -19,7 +19,7 @@ import stat
 import tarfile
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import BinaryIO, cast
+from typing import BinaryIO, Callable, cast
 from urllib.parse import urljoin, urlsplit
 from zlib import error as CompressionError
 
@@ -374,6 +374,7 @@ class StarterAssets:
         self._lock = Lock()
         self._job: dict | None = None
         self._cancel = Event()
+        self._shutting_down = False
 
     @staticmethod
     def supported() -> bool:
@@ -426,6 +427,8 @@ class StarterAssets:
             raise RuntimeError('This CPU starter requires Linux on a 64-bit Intel or AMD processor.')
         selected = tuple(assets[key] for key in ids)
         with self._lock:
+            if self._shutting_down:
+                raise RuntimeError('LMDash is quitting. Reopen it before downloading the starter.')
             if self._job and self._job['state'] in ('downloading', 'cancelling'):
                 raise RuntimeError('A CPU starter download is already in progress.')
             self._cancel = Event()
@@ -434,6 +437,13 @@ class StarterAssets:
             Thread(target=self._run, args=(selected, _Budget(monotonic() + 600, self._cancel)),
                    daemon=True, name='lmdash-starter-download').start()
             return self._job.copy()
+
+    def guard_shutdown(self, close_run_gate: Callable[[], None]) -> None:
+        with self._lock:
+            if self._job and self._job['state'] in ('downloading', 'cancelling'):
+                raise RuntimeError('A starter download is still active. Wait for it, or cancel it in Setup and retry Quit.')
+            close_run_gate()
+            self._shutting_down = True
 
     def cancel(self, job_id: str) -> dict:
         with self._lock:

@@ -442,7 +442,7 @@ def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: En
             selected = _candidate_paths(settings).get(candidate_id)
             if selected is None:
                 return _issue('plan', 'llama_binary', 'needs_input', 'engine_candidate_missing', 'choose_engine')
-            if candidate_id == 'starter' and settings.registered_llama_binary not in (None, selected):
+            if candidate_id == 'starter' and settings.llama_binary_literal not in (None, str(selected)):
                 return _issue('plan', 'llama_binary', 'conflict', 'starter_custom_engine', 'keep_existing_engine')
             checks['llama_binary'], binary, identity = _trusted_candidate(candidate_id, selected)
         elif choices.llama_binary is not None:
@@ -451,8 +451,12 @@ def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: En
             choices = replace(choices, llama_binary=binary)
         if _blocked(checks):
             return Result('plan', 'blocked', checks)
-        merged = merge_config(settings, raw, choices.updates())
+        # Checking the configured candidate verifies the resolved executable;
+        # it does not rewrite an alias that the user chose for that executable.
+        merged = raw if candidate_id == 'configured' and raw is not None else merge_config(settings, raw, choices.updates())
         checks.update(_changes(settings, raw, choices))
+        if candidate_id == 'configured' and 'change_llama_binary' in checks:
+            checks['change_llama_binary'] = replace(checks['change_llama_binary'], reason='value_unchanged')
         receipt = {'version': SCHEMA_VERSION, 'profile': _profile_id(paths), 'before': _digest(raw),
                    'after': _digest(merged), 'legacy': settings.legacy, 'choices': choices.updates(),
                    'engine_identity': identity, 'candidate_id': candidate_id}
@@ -566,13 +570,13 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
     checks = _check_choices(choices, settings)
     if _blocked(checks):
         return Result('apply', 'blocked', checks)
-    merged = merge_config(settings, raw, choices.updates())
+    candidate_id = receipt['candidate_id']
+    merged = raw if candidate_id == 'configured' and raw is not None else merge_config(settings, raw, choices.updates())
     if _digest(merged) != receipt['after']:
         return _stale()
     result: dict[str, Check] = {}
     if choices.llama_binary is not None:
-        candidate_id = receipt['candidate_id']
-        if candidate_id == 'starter' and settings.registered_llama_binary not in (None, choices.llama_binary):
+        if candidate_id == 'starter' and settings.llama_binary_literal not in (None, str(choices.llama_binary)):
             return _stale()
         if candidate_id is not None:
             selected = _candidate_paths(settings).get(candidate_id)

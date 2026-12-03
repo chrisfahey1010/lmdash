@@ -61,7 +61,8 @@ def assemble(settings: Settings, *, deb=False):
     runs = Runs(settings.state, default_port=settings.inference_port,
                 observed_ports=LEGACY_OBSERVED_PORTS if settings.legacy else (),
                 legacy_observation=settings.legacy, supervisor=supervisor,
-                reservation_check=setup.integration_port_reserved, legacy_probe_allowed=setup.legacy_probe_allowed)
+                reservation_check=setup.integration_port_reserved, legacy_probe_allowed=setup.legacy_probe_allowed,
+                shutdown_guard=setup.guard_shutdown)
     return SimpleNamespace(
         root=settings.root,
         library=lib,

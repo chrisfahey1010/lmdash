@@ -27,6 +27,15 @@ from .settings import locked_reservations, profile_directory, read_config_file
 from .strata import STRATA
 from .supervisor import Supervisor
 
+# Match the packaged desktop unit: env -i runs only after the loader has
+# processed the service environment. The unit must filter it before exec.
+_STARTER_UNSET = (
+    'LD_ASSUME_KERNEL LD_AUDIT LD_BIND_NOT LD_BIND_NOW LD_DEBUG LD_DEBUG_OUTPUT LD_DYNAMIC_WEAK LD_HWCAP_MASK '
+    'LD_LIBRARY_PATH LD_ORIGIN_PATH LD_POINTER_GUARD LD_PREFER_MAP_32BIT_EXEC LD_PRELOAD LD_PROFILE LD_PROFILE_OUTPUT '
+    'LD_SHOW_AUXV LD_TRACE_LOADED_OBJECTS LD_TRACE_PRELINKING LD_USE_LOAD_BIAS LD_VERBOSE LD_WARN GLIBC_TUNABLES '
+    'GCONV_PATH LOCPATH NLSPATH MALLOC_TRACE'
+)
+
 
 @dataclass(frozen=True)
 class RuntimePolicy:
@@ -337,6 +346,7 @@ class Runs:
     def __init__(
         self, state_dir: Path, default_port: int = 8080, *, observed_ports=(),
         legacy_observation=True, supervisor=Supervisor(), reservation_check=None, legacy_probe_allowed=None,
+        shutdown_guard=None,
     ):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
@@ -348,6 +358,7 @@ class Runs:
         self.supervisor = supervisor
         self._reserved = reservation_check
         self._legacy_probe_allowed = legacy_probe_allowed
+        self._shutdown_guard = shutdown_guard
         self._shutting_down = False
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         self._file = self.state_dir / "run.json"
@@ -466,6 +477,9 @@ class Runs:
             view["configuration"] = configuration
             if configuration.get('starter') is True and engine == LLAMA_CPP:
                 view['starter'] = True
+                invocation = props.get('InvocationID', '')
+                if invocation != '0' * 32 and re.fullmatch(r'[0-9a-f]{32}', invocation):
+                    view['starter_invocation'] = invocation
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
             if self.legacy_observation and not r.get("failure"):
@@ -531,6 +545,12 @@ class Runs:
             }
 
     def begin_shutdown(self) -> None:
+        if self._shutdown_guard is not None:
+            self._shutdown_guard(self._close_launch_gate)
+        else:
+            self._close_launch_gate()
+
+    def _close_launch_gate(self) -> None:
         """Close the launch gate only if no recorded managed claim remains."""
         # Keep this check and the gate publication under the same ordered
         # locks used for Start, Switch, and Restore. In-flight and ambiguous
@@ -566,6 +586,7 @@ class Runs:
         engine: str = LLAMA_CPP,
         identity: str | None = None,
         cwd: Path | None = None,
+        before_claim=None,
     ) -> dict:
         self.supervisor.require(launch=True)
         with self._reservation(), self._lock(mutate=True):
@@ -583,7 +604,8 @@ class Runs:
                 raise RuntimeError(
                     f"Confirm switching away from {current['name']} first."
                 )
-            return self._launch_locked(argv, name, port, old, current, configuration, engine, identity, cwd)
+            return self._launch_locked(argv, name, port, old, current, configuration, engine, identity, cwd,
+                                       **({'before_claim': before_claim} if before_claim else {}))
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
@@ -608,10 +630,12 @@ class Runs:
             spec = build(configuration, previous["port"])
             if (spec.model_name, spec.port, spec.engine) != (previous["name"], previous["port"], previous.get("engine", LLAMA_CPP)):
                 raise RuntimeError("Previous launch metadata does not match its configuration.")
+            before_claim = getattr(spec, 'before_claim', None)
             return self._launch_locked(spec.argv, spec.model_name, spec.port, old, current,
-                                       configuration, spec.engine, spec.model_name, spec.cwd)
+                                       configuration, spec.engine, spec.model_name, spec.cwd,
+                                       **({'before_claim': before_claim} if before_claim else {}))
 
-    def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd):
+    def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd, *, before_claim=None):
         self._require_unreserved(port)
         _validate(argv, name, port, engine)
         if engine not in _POLICIES or (engine != LLAMA_CPP and not identity):
@@ -660,6 +684,8 @@ class Runs:
                 and _owns_listeners(int(self._describe(old)["MainPID"]), standalone_inodes)
             ):
                 raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
+        if before_claim:
+            before_claim()
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
@@ -668,6 +694,8 @@ class Runs:
                 r["previous"] = {**{key: old[key] for key in ("configuration", "name", "port")},
                                  "engine": old.get("engine", LLAMA_CPP)}
             self._stop_owned(old)
+            if before_claim:
+                before_claim()
         r['submission_pending'] = True
         self._write(r)  # Write ownership before submission, not after process startup.
         if _listeners(port) or not _bindable(port):
@@ -687,7 +715,7 @@ class Runs:
             "--expand-environment=no",
             f"--property=TimeoutStopSec={policy.stop_seconds}s",
             *(f"--property={prop}" for prop in policy.properties),
-            *(['--property=UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH GLIBC_TUNABLES'] if starter else []),
+            *([f'--property=UnsetEnvironment={_STARTER_UNSET}'] if starter else []),
             *([f"--working-directory={cwd}"] if cwd is not None else []),
             "--",
             # exec the exact reviewed engine argv, without inherited LLAMA_ARG_*
@@ -771,9 +799,19 @@ class Runs:
 
             if not socket_activation_excluded(port) or not (sockets := owned_sockets()):
                 raise RuntimeError('The starter does not own this loopback listener. No test was sent.')
-            response = read_starter_completion(LoopbackEndpoint(port), alias)
-            after = self._describe(record)
-            if any(after.get(key) != props.get(key) for key in ('InvocationID', 'MainPID', 'ActiveState', 'Job')) or owned_sockets() != sockets:
+
+            def same_owner() -> bool:
+                current = self._describe(record)
+                return (all(current.get(key) == props.get(key) for key in ('InvocationID', 'MainPID', 'LoadState', 'ActiveState', 'Job'))
+                        and owned_sockets() == sockets)
+
+            def before_send() -> None:
+                # A concurrent handoff may accept TCP, but recheck before writing HTTP.
+                if not socket_activation_excluded(port) or not same_owner():
+                    raise RuntimeError('The starter listener changed. No test was sent.')
+
+            response = read_starter_completion(LoopbackEndpoint(port), alias, before_send=before_send)
+            if not same_owner():
                 raise RuntimeError('The starter restarted or stopped during the test. Test the current run again.')
             return response
 

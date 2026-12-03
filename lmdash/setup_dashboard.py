@@ -422,6 +422,9 @@ class SetupDashboard:
             raise RuntimeError('Guided CPU starter setup is unavailable in this profile.')
         return self._starter
 
+    def guard_shutdown(self, close_run_gate: Callable[[], None]) -> None:
+        self._starter.guard_shutdown(close_run_gate)
+
     def use_starter_engine(self) -> dict:
         self.starter_access()
         return self.register_engine('starter', starter=True)
@@ -433,7 +436,7 @@ class SetupDashboard:
             settings = self._settings()
             attempted = _candidate_paths(settings).get(candidate_id)
             signature = None
-            if starter and settings.registered_llama_binary not in (None, self._starter.engine_path):
+            if starter and settings.llama_binary_literal not in (None, str(self._starter.engine_path)):
                 raise RuntimeError('A different engine is registered. LMDash did not replace it.')
             if attempted == self._starter.engine_path:
                 self._verified_starter_engine = None
@@ -502,28 +505,44 @@ class SetupDashboard:
             model_downloaded = False
         model_id = next((model['id'] for model in models if model_downloaded and self._starter_model(model)), None)
         engine_verified = (engine is not None and self._verified_starter_engine == engine
-                           and settings.registered_llama_binary == self._starter.engine_path
+                           and settings.llama_binary_literal == str(self._starter.engine_path)
                            and self.llama.confirmed() is not None)
         launch = ({'model_id': model_id, 'engine': LLAMA_CPP, 'options': {}, 'starter': True}
                   if engine_verified and model_id and self.supervisor.launch_available else None)
         return {'engine': starter_assets.ENGINE.public(), 'model': starter_assets.MODEL.public(),
                 'engine_downloaded': engine is not None, 'model_downloaded': model_downloaded,
                 'engine_verified': engine_verified, 'model_id': model_id, 'launch': launch,
-                'blocked_engine': settings.registered_llama_binary not in (None, self._starter.engine_path)}
+                'blocked_engine': settings.llama_binary_literal not in (None, str(self._starter.engine_path))}
 
     def starter_spec(self, model: dict, *, port: int | None = None) -> LaunchSpec:
-        with self._transaction:
-            assets = self.starter_access()
-            checked = self.llama.confirmed()
-            if (checked is None or checked.path != assets.engine_path
-                    or self._verified_starter_engine != assets.engine_signature() or not self._starter_model(model)):
-                raise RuntimeError('Verify the starter engine and add the starter model before launching.')
-            model_signature = self._starter_model_checked()
-            port = self.llama.default_port if port is None else port
-            argv = pinned_cpu_starter_argv(assets.engine_path, model, port=port)
-            if assets.model_signature() != model_signature or self.llama.confirmed() is not checked:
-                raise RuntimeError('The starter files changed. Check them again before launching.')
-            return LaunchSpec(LLAMA_CPP, argv, assets.model_path.stem, port, cwd=assets.engine_path.parent)
+        # Restore already holds the run reservation. Neither this builder nor
+        # its guard may take _transaction: registration takes it before apply.
+        assets = self.starter_access()
+        checked = self.llama.confirmed()
+        engine_signature = self._verified_starter_engine
+        if (checked is None or checked.path != assets.engine_path
+                or engine_signature != assets.engine_signature() or not self._starter_model(model)):
+            raise RuntimeError('Verify the starter engine and add the starter model before launching.')
+        model_signature = self._starter_model_checked()
+        port = self.llama.default_port if port is None else port
+        argv = pinned_cpu_starter_argv(assets.engine_path, model, port=port)
+
+        def revalidate() -> None:
+            try:
+                settings = self._settings()
+                current = next((item for item in self.library.models() if item['id'] == model['id']), None)
+                if (not settings.legacy and settings.llama_binary_literal == str(assets.engine_path)
+                        and self.llama.confirmed() is checked and self._verified_starter_engine == engine_signature
+                        and assets.engine_signature() == engine_signature and assets.model_signature() == model_signature
+                        and current is not None and self._starter_model(current)):
+                    return
+            except (OSError, RuntimeError, ValueError):
+                pass
+            raise RuntimeError('The starter registration or files changed. Check them again before launching.')
+
+        revalidate()
+        return LaunchSpec(LLAMA_CPP, argv, assets.model_path.stem, port, cwd=assets.engine_path.parent,
+                          before_claim=revalidate)
 
     def require_current_starter_engine(self) -> None:
         if self.llama.binary != self._starter.engine_path:

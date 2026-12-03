@@ -339,6 +339,7 @@ class Settings:
     parakeet_port: int | None = None
     private_socket: PrivateSocket | None = None
     comfyui_observe_only: bool = False
+    llama_binary_literal: str | None = None
 
     @property
     def legacy(self):
@@ -473,6 +474,7 @@ class Settings:
             parakeet_port=optional_port('parakeet_port'),
             private_socket=private_socket,
             comfyui_observe_only=comfyui_observe_only,
+            llama_binary_literal=cfg.get('llama_binary'),
         )
 
 

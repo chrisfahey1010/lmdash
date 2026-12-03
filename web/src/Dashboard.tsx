@@ -222,14 +222,14 @@ export default function Dashboard(){
       await status.refresh();
     });
   }
-  async function testStarter(expected_run_id:string){
+  async function testStarter(expected_run_id:string,invocation?:string){
     if(action||guard.current)throw new Error('Another dashboard action is in progress.');
     let response='';
     await withLock(async()=>{
       const current=await status.refreshCurrent();
       const issue=supervisorIssue(current.supervisor);
       if(issue)throw new Error(issue);
-      if(!isOwnedStarterRun(current.run)||current.run.run_id!==expected_run_id||current.run.state!=='ready')throw new Error(RUN_CHANGED);
+      if(!isOwnedStarterRun(current.run)||current.run.run_id!==expected_run_id||current.run.starter_invocation!==invocation||current.run.state!=='ready')throw new Error(RUN_CHANGED);
       const tested=await api<{response:string}>('/setup/starter/test',{expected_run_id});
       if(!tested?.response?.trim())throw new Error('The starter did not return a model response.');
       response=tested.response;

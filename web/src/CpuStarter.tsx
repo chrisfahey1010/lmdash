@@ -72,7 +72,7 @@ export function isOwnedStarterRun(run:Run|null|undefined):run is Run&{run_id:str
   return run?.starter===true&&run.managed&&!!run.run_id&&run.state!=='unknown'&&run.state!=='external';
 }
 
-type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string)=>Promise<string>;onStop:(id:string)=>void};
+type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation?:string)=>Promise<string>;onStop:(id:string)=>void};
 type Review={request:StarterLaunch;command:string;port:number};
 type Action='download'|'cancel'|'engine'|'model'|'review'|'start'|'test';
 
@@ -82,20 +82,21 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepar
   const [jobIssue,setJobIssue]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState<Action|null>(null);
   const [review,setReview]=useState<Review|null>(null);
   const [completion,setCompletion]=useState<{id:string;response?:string;issue?:string}|null>(null);
-  const observedSession=useRef<{id:string}|null>(null);
+  const observedSession=useRef<{id:string;invocation?:string}|null>(null);
   const guard=useRef(false),epoch=useRef(0);
   const active=activeJob(job),downloaded=starter.engine_downloaded&&starter.model_downloaded;
   const run=isOwnedStarterRun(runtime?.run)?runtime.run:null;
   const runId=run?.run_id??null;
+  const invocation=run?.starter_invocation;
   const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
 
   useLayoutEffect(()=>{
     // The backend reserves the profile during Test. A busy/unknown poll is not a run change.
-    if(knownRuntime&&(observedSession.current?.id??null)!==runId){
-      observedSession.current=runId?{id:runId}:null;
+    if(knownRuntime&&((observedSession.current?.id??null)!==runId||observedSession.current?.invocation!==invocation)){
+      observedSession.current=runId?{id:runId,invocation}:null;
       setCompletion(null);
     }
-  },[knownRuntime,runId]);
+  },[knownRuntime,runId,invocation]);
 
   useEffect(()=>{
     if(!visible)return;
@@ -180,7 +181,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepar
     await perform('test',async()=>{
       setCompletion(null);
       try{
-        const response=await onTest(session.id);
+        const response=await onTest(session.id,session.invocation);
         if(session===observedSession.current)setCompletion({id:session.id,response});
       }catch(e){if(session===observedSession.current)setCompletion({id:session.id,issue:errorText(e)});}
     });

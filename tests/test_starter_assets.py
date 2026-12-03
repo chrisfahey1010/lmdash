@@ -139,6 +139,45 @@ def test_existing_model_is_reused_or_left_untouched(tmp_path, model_fixture, exi
         assert path.readlink() == target
 
 
+def test_normal_quit_refuses_until_cancel_has_cleaned_staging(profile, model_fixture, monkeypatch):
+    from lmdash.__main__ import assemble
+    from lmdash import starter_assets
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    starter, data = model_fixture
+    copying, release = Event(), Event()
+
+    def chunks(asset, budget):
+        yield data[:1]
+        copying.set()
+        assert release.wait(3)
+        yield data[1:]
+
+    monkeypatch.setattr(Supervisor, 'detect', lambda: Supervisor('user_manager_unavailable'))
+    monkeypatch.setattr(starter_assets, '_https_chunks', chunks)
+    backend = assemble(Settings.load())
+    assets = backend.setup.starter_access()
+    job = assets.start([starter.MODEL.id])
+    try:
+        assert copying.wait(3)
+        assert list(assets.root.iterdir())  # Incomplete staging exists.
+        with pytest.raises(RuntimeError, match='download'):
+            backend.runs.begin_shutdown()
+        assert not backend.runs._shutting_down
+        assert assets.cancel(job['id'])['state'] == 'cancelling'
+        with pytest.raises(RuntimeError, match='download'):
+            backend.runs.begin_shutdown()
+    finally:
+        release.set()
+    assert finished(assets)['state'] == 'cancelled'
+    assert list(assets.root.iterdir()) == []
+    backend.runs.begin_shutdown()
+    assert backend.runs._shutting_down
+    with pytest.raises(RuntimeError, match='quitting'):
+        assets.start([starter.MODEL.id])
+
+
 @pytest.mark.parametrize('redirect,accepted', [
     ('https://us.aws.cdn.hf.co/path?upstream-signature=yes', True),
     ('https://cas-bridge.xethub.hf.co/path', True),
@@ -345,11 +384,83 @@ def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_s
         assert not select([sock], [], [], 0)[0]
 
 
-def test_starter_preserves_existing_custom_engine(local_starter):
+@pytest.mark.parametrize('changed', ['registration', 'catalog', 'engine', 'model', None])
+def test_starter_revalidates_after_spec_construction(local_starter, monkeypatch, changed):
+    from lmdash import runs
+    from lmdash.settings import Settings, locked_reservations
+    from lmdash.supervisor import Supervisor
+
+    settings, assets, _ = local_starter
+    port = spare_port()
+    settings.initialize()
+    settings.config_path.write_text(f'version = 1\ninference_port = {port}\n')
+    settings = Settings.load()
+    backend = backend_for(settings, default_port=port)
+    backend.runs.supervisor = Supervisor()
+    launch = backend.runs.launch
+    constructed, resume = Event(), Event()
+    submissions = []
+
+    def pause_before_reservation(*args, **kwargs):
+        constructed.set()
+        assert resume.wait(4)
+        return launch(*args, **kwargs)
+
+    def manager(argv, **_):
+        if argv == ['systemd-run', '--help']:
+            return subprocess.CompletedProcess(argv, 0, '--expand-environment=no', '')
+        submissions.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(backend.runs, 'launch', pause_before_reservation)
+    monkeypatch.setattr(backend.runs, '_describe', lambda _: {'LoadState': 'not-found', 'ActiveState': 'inactive', 'Job': ''})
+    monkeypatch.setattr(runs, '_command', manager)
+    with client_for(backend, settings) as client:
+        assert client.post('/api/setup/starter/engine', json={}).json()['starter']['engine_verified']
+        request = client.post('/api/setup/starter/model', json={}).json()['starter']['launch']
+        assert request
+        replies = []
+        worker = Thread(target=lambda: replies.append(client.post('/api/launch', json=request)), daemon=True)
+        worker.start()
+        try:
+            assert constructed.wait(4)
+            with locked_reservations(settings.state):
+                if changed == 'registration':
+                    settings.config_path.write_text(f'version = 1\ninference_port = {port}\n')
+                elif changed == 'catalog':
+                    assert backend.library.remove([request['model_id']])
+                elif changed is not None:
+                    path = assets.engine_path if changed == 'engine' else assets.model_path
+                    # Same bytes and path, different inode from the approved one.
+                    copy = path.with_suffix('.copy')
+                    shutil.copy2(path, copy)
+                    copy.replace(path)
+        finally:
+            resume.set()
+            worker.join(5)
+        assert not worker.is_alive()
+        if changed is not None:
+            assert [r.status_code for r in replies] == [409]
+            assert not submissions and not (settings.state / 'run.json').exists()
+        else:
+            assert [r.status_code for r in replies] == [200]
+            [submit] = submissions
+            unit = Path(__file__).resolve().parents[1] / 'packaging/deb/lmdash-desktop.service'
+            scrub = next(line for line in unit.read_text().splitlines() if line.startswith('UnsetEnvironment='))
+            assert f'--property={scrub}' in submit
+            assert submit[submit.index('--') + 1:][:4] == ['/usr/bin/env', '-i', 'LC_ALL=C', 'PATH=/usr/bin:/bin']
+
+
+@pytest.mark.parametrize('alias', [False, True])
+def test_starter_preserves_existing_custom_engine(local_starter, alias):
     from lmdash.settings import Settings
 
-    settings, _, marker = local_starter
-    binary = fake_build(settings.data / 'custom-server')
+    settings, assets, marker = local_starter
+    binary = settings.data / 'custom-server'
+    if alias:
+        binary.symlink_to(assets.engine_path)
+    else:
+        fake_build(binary)
     settings.config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = f'version = 1\nllama_binary = "{binary}"\n'
     settings.config_path.write_text(config)
@@ -361,12 +472,19 @@ def test_starter_preserves_existing_custom_engine(local_starter):
             assert response.is_success, response.text
             assert response.json()['starter']['blocked_engine']
             assert client.post('/api/setup/starter/engine', json={}).status_code == 409
+            assert not marker.exists()
+            if alias:
+                checked = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
+                assert checked.json()['engine']['state'] == 'available'
+                assert checked.json()['starter']['blocked_engine']
+                assert marker.read_text().splitlines() == ['--version', '--help']
     assert settings.config_path.read_text() == config
-    assert not marker.exists() and os.access(binary, os.X_OK)
+    assert os.access(binary, os.X_OK)
 
 
-def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch):
-    from lmdash import runs, setup_dashboard, starter_assets as starter
+@pytest.mark.parametrize('handoff_during_connect', [False, True])
+def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch, handoff_during_connect):
+    from lmdash import endpoints, runs, setup_dashboard, starter_assets as starter
     from lmdash.settings import Settings
     from lmdash.supervisor import Supervisor
 
@@ -428,16 +546,36 @@ server.serve_forever()
                 assert message == {'model': assets.model_path.stem, 'messages': [
                     {'role': 'user', 'content': 'Say hello in one word.'}], 'max_tokens': 16, 'temperature': 0, 'stream': False}
                 assert backend.runs._read() == record
-                worker.terminate()
-                worker.wait(4)
                 # Same port, same persisted claim and manager response, different real socket.
                 with socket.socket() as foreign:
-                    foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    foreign.bind(('127.0.0.1', port))
-                    foreign.listen()
+                    def replace_listener():
+                        worker.terminate()
+                        worker.wait(4)
+                        foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        foreign.bind(('127.0.0.1', port))
+                        foreign.listen()
+
+                    if handoff_during_connect:
+                        class ConnectAfterHandoff(socket.socket):
+                            def connect(self, address):
+                                replace_listener()
+                                return super().connect(address)
+
+                        from types import SimpleNamespace
+                        monkeypatch.setattr(endpoints, 'socket', SimpleNamespace(
+                            socket=ConnectAfterHandoff, AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM))
+                    else:
+                        replace_listener()
+                    foreign.settimeout(0.5)
                     result = client.post(path, json={'expected_run_id': run_id})
                     assert result.status_code == 409
-                    assert not select([foreign], [], [], 0)[0]
+                    if handoff_during_connect:
+                        peer, _ = foreign.accept()
+                        with peer:
+                            peer.settimeout(0.5)
+                            assert peer.recv(4096) == b''  # TCP opened, but no Test bytes reached it.
+                    else:
+                        assert not select([foreign], [], [], 0)[0]
         finally:
             if worker.poll() is None:
                 worker.terminate()

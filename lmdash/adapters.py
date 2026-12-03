@@ -68,6 +68,7 @@ class LaunchSpec:
     port: int
     settings: dict | None = None
     cwd: Path | None = None
+    before_claim: Callable[[], None] | None = None
 
 
 class Engine(Protocol):
