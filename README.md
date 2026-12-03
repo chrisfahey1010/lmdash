@@ -6,9 +6,19 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 Install LMDash, open the dashboard, and choose **Get started**. You don't need an AI agent, a model, or an inference engine. Choose **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to the guide from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
 
+### Ubuntu desktop package lifecycle
+
+For a qualified `.deb` candidate on Ubuntu 24.04 (64-bit Intel/AMD), verify the downloaded checksum, open the package from Files in App Center, and authorize installation. Then open **LMDash** from the app menu. Installing requires administrator approval; opening and using LMDash does not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
+
+Before updating, rolling back, or removing the package, stop your managed model in LMDash, then use **Quit LMDash** for the packaged dashboard. The terminal equivalent is `/usr/bin/lmdash quit`. Quit refuses an active or unresolved managed run. If you installed an update without quitting and Open reports an older dashboard, return to the existing dashboard tab, stop its managed model, quit the packaged dashboard, and reopen from the app menu. Hot updates are not supported.
+
+Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded candidate, use `sudo apt install ./<downloaded-candidate>.deb`, replacing the placeholder with the actual filename. Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
+
+Removing the `.deb` removes only package files. It leaves your settings, catalog, presets, models, engines, and source or tarball desktop registrations alone. Use the same profile only sequentially, with the previous instance closed. For side-by-side testing, use separate absolute XDG config, data, and state directories and separate dashboard and inference ports. A menu-opened package uses the desktop session's profile, not overrides from an unrelated terminal.
+
 ### Install a Linux release candidate
 
-The candidate targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
+The tarball candidate targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
 
 From a trusted source, get the candidate `.tar.gz` and its matching `.sha256` file. In their download directory, use the actual candidate filenames in place of this example. Continue only if the checksum passes:
 
