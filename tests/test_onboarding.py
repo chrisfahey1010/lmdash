@@ -9,6 +9,7 @@ import shlex
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -199,7 +200,9 @@ def test_blank_profile_starts_without_scanning_or_probing(tmp_path):
             data = Path(env['XDG_DATA_HOME']) / 'lmdash/library.sqlite3'
             with sqlite3.connect(data) as db:
                 assert db.execute('SELECT COUNT(*) FROM models').fetchone() == (0,)
-            assert list((Path(env['XDG_STATE_HOME']) / 'lmdash').iterdir()) == []
+            state = Path(env['XDG_STATE_HOME']) / 'lmdash'
+            assert [path.name for path in state.iterdir()] == ['dashboard.lock']
+            assert stat.S_IMODE((state / 'dashboard.lock').stat().st_mode) == 0o600
 
 
 def test_blank_assembly_stays_fresh_when_reopened(tmp_path, monkeypatch):
@@ -310,7 +313,7 @@ def test_foreground_mutation_routes_cannot_control_workloads(tmp_path):
             with response.value as denied:
                 assert denied.code == 409, route
                 assert 'user manager' in json.loads(denied.read())['detail']
-        assert list((Path(env['XDG_STATE_HOME']) / 'lmdash').iterdir()) == []
+        assert [path.name for path in (Path(env['XDG_STATE_HOME']) / 'lmdash').iterdir()] == ['dashboard.lock']
 
 
 def test_old_systemd_disables_launch_and_restore_but_keeps_existing_controls(monkeypatch):

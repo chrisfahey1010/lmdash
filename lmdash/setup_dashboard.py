@@ -119,7 +119,7 @@ class SetupDashboard:
                  llama: LlamaCpp, supervisor: Supervisor,
                  classify: ListenerClassifier | None = None, boot_settings: Settings | None = None,
                  run_port_claimed: Callable[[int], bool] | None = None,
-                 install_kind: Literal['source', 'bundle'] = 'source'):
+                 install_kind: Literal['source', 'bundle', 'deb'] = 'source'):
         self.paths, self.port = paths, port
         self.library, self.llama, self.supervisor = library, llama, supervisor
         self.install_kind = install_kind

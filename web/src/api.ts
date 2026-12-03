@@ -29,7 +29,7 @@ export type SetupStatus = {
   supervisor:Supervisor;
   observation:Observation|null;
   manual_command?:string|null;
-  install_kind:'source'|'bundle';
+  install_kind:'source'|'bundle'|'deb';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
 export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};

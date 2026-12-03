@@ -1,6 +1,10 @@
 # Set up LMDash from the terminal
 
-The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. After [installing the release candidate](README.md#install-a-linux-release-candidate), use `~/.local/bin/lmdash` from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
+The dashboard's **Get started** guide is the default path. Use this page if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
+
+For the `.deb`, `/usr/bin/lmdash open --no-browser` verifies the installed desktop dashboard and prints its URL. Stop any managed model in LMDash, then use **Quit LMDash** or `/usr/bin/lmdash quit` before updating or removing the package. Quit checks the packaged service's running profile, not a different profile selected by your current shell. It does not control source, tarball, or foreground dashboards. If Open reports pending unit changes, review the user unit and sign out and back in (or explicitly run `systemctl --user daemon-reload` after confirming the changes).
+
+Recent source, tarball, and `.deb` builds hold a private `dashboard.lock` while serving a profile. Older builds do not participate in that lock. Close the previous dashboard and stop its managed model before sharing a profile across installations. To run side by side, use separate XDG config, data and state directories and separate dashboard and inference ports.
 
 1. **Check prerequisites without writing anything.** No executable candidates are run; no services or HTTP endpoints are contacted.
 

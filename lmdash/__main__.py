@@ -1,6 +1,8 @@
 """Assembly and desktop entry point; never launches a model during startup."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import subprocess
@@ -11,13 +13,15 @@ from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
 
-from .settings import LEGACY_OBSERVED_PORTS, ProfilePaths, Settings, gpu_info, matches_install, unit_identity
+from .locks import private_lock_file
+from .settings import (LEGACY_OBSERVED_PORTS, ProfilePaths, Settings, gpu_info, matches_install,
+                       profile_directory, unit_identity)
 from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def assemble(settings: Settings):
+def assemble(settings: Settings, *, deb=False):
     from .adapters import Engine, EngineCatalog, LlamaCpp
     from .library import Library
     from .maya import Maya
@@ -51,7 +55,7 @@ def assemble(settings: Settings):
     setup = SetupDashboard(
         paths=paths,
         port=settings.port, library=lib, llama=llama, supervisor=supervisor, boot_settings=settings,
-        install_kind='bundle' if (ROOT / 'release.json').is_file() else 'source',
+        install_kind='deb' if deb else ('bundle' if (ROOT / 'release.json').is_file() else 'source'),
         run_port_claimed=lambda port: run_port_claimed(settings.state, port),
     )
     runs = Runs(settings.state, default_port=settings.inference_port,
@@ -70,26 +74,40 @@ def assemble(settings: Settings):
     )
 
 
-def serve(settings: Settings):
-    import uvicorn
+@contextmanager
+def dashboard_profile_lock(state: Path):
+    # Keep the descriptor alive for the lifetime of the dashboard. This must
+    # not be the run lock or the state-directory port reservation lock.
+    with profile_directory(state, create=True) as fd, private_lock_file(Path(f'/proc/self/fd/{fd}/dashboard.lock')) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError('Another dashboard is already using this profile. Quit it before reopening, or use separate XDG profile paths and a different port.') from exc
+        yield
 
+
+def dashboard_app(settings: Settings, *, deb: bool = False):
     from .api import create_app
 
     dist = ROOT / "web/dist"
     if not (dist / "index.html").is_file():
-        raise SystemExit(
-            "Missing web build. Run npm --prefix web ci && npm --prefix web run build."
-        )
-    backend = assemble(settings)
-    app = create_app(backend=backend, port=settings.port, static_dir=dist, setup=backend.setup)
-    uvicorn.run(
-        app,
-        host="127.0.0.1",
-        port=settings.port,
-        proxy_headers=False,
-        server_header=False,
-        access_log=False,
-    )
+        raise RuntimeError('Missing web build. ' + ('Reinstall LMDash.' if deb else
+                           'Run npm --prefix web ci && npm --prefix web run build.'))
+    backend = assemble(settings, deb=deb)
+    app = create_app(backend=backend, port=settings.port, static_dir=dist, setup=backend.setup, deb=deb)
+    return app, backend
+
+
+def serve(settings: Settings, *, deb: bool = False):
+    import uvicorn
+
+    try:
+        with dashboard_profile_lock(settings.state):
+            app, _ = dashboard_app(settings, deb=deb)
+            uvicorn.run(app, host='127.0.0.1', port=settings.port, proxy_headers=False,
+                        server_header=False, access_log=False)
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def open_dashboard(url, browser):
@@ -133,17 +151,42 @@ def main():
         from .setup import cli
 
         raise SystemExit(cli(sys.argv[1:]))
+    deb = ROOT == Path('/usr/lib/lmdash') and Path(sys.argv[0]) == ROOT / 'bootstrap.py'
     parser = argparse.ArgumentParser(description=__doc__)
     parser.epilog = 'Use lmdash setup --help or lmdash doctor --help for onboarding.'
     parser.add_argument(
-        "command", choices=("serve", "open", "url"), nargs="?", default="serve"
+        "command", choices=("serve", "open", "url", "quit", "serve-systemd") if deb else ("serve", "open", "url"),
+        nargs="?", default="serve"
     )
     parser.add_argument(
         "--no-browser",
         action="store_true",
         help="Verify that the installed dashboard opens, without opening a tab.",
     )
+    if deb:
+        parser.add_argument('--desktop', action='store_true', help='Show desktop Open or Quit errors in a dialog.')
     args = parser.parse_args()
+    if deb:
+        from . import package_desktop
+
+        try:
+            if args.command == 'quit':
+                package_desktop.quit_dashboard()
+            elif args.command == 'serve-systemd':
+                package_desktop.serve_systemd()
+            else:
+                settings = Settings.load()
+                if args.command == 'open':
+                    package_desktop.open_dashboard(
+                        settings, browser=not args.no_browser and os.environ.get('LMDASH_NO_BROWSER') != '1')
+                elif args.command == 'serve':
+                    serve(settings, deb=True)
+                else:
+                    print(f'http://127.0.0.1:{settings.port}')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            package_desktop.desktop_error(str(exc), dialog=args.desktop)
+            raise SystemExit(1) from exc
+        return
     settings = Settings.load()
     url = f"http://127.0.0.1:{settings.port}"
     if args.command == "serve":

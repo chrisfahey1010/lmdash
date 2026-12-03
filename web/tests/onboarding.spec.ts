@@ -331,14 +331,14 @@ test('checks a configured engine explicitly and enables preview without reloadin
   await expect(page.getByRole('heading',{name:'Exact command',exact:true})).toHaveCount(0);
 });
 
-for(const kind of ['source','bundle'] as const)test(`${kind} setup shows the commands for its installed CLI`,async({page})=>{
+for(const kind of ['source','bundle','deb'] as const)test(`${kind} setup shows the commands for its installed CLI`,async({page})=>{
   const f=await setupFixture(page);
   f.setup.install_kind=kind;
   await page.goto('/');
   await open(page);
   await local(page);
   const setup=guide(page);
-  const cli=kind==='source'?'.venv/bin/python -B -m lmdash':'~/.local/bin/lmdash';
+  const cli=kind==='deb'?'/usr/bin/lmdash':kind==='source'?'.venv/bin/python -B -m lmdash':'~/.local/bin/lmdash';
   await expect(setup.locator('pre:visible')).toHaveText([
     `${cli} setup plan --json --details --llama-binary '/absolute/path/to/llama-server'`,
     `${cli} setup apply 'PLAN_ID'`,
@@ -349,6 +349,10 @@ for(const kind of ['source','bundle'] as const)test(`${kind} setup shows the com
   await expect(enginePlan.getByText(kind==='source'?source:bundle)).toBeVisible();
   await expect(enginePlan.getByText(kind==='source'?bundle:source)).toHaveCount(0);
   await expect(enginePlan.getByText(/same profile environment/)).toBeVisible();
+  if(kind==='deb'){
+    await setup.getByText('Set a model folder',{exact:true}).click();
+    await expect(setup.getByText(`${cli} setup plan --json --details --model-root '/absolute/path/to/model folder'`,{exact:true})).toBeVisible();
+  }
 });
 
 test('rechecks a missing engine without starting anything and registers only an explicit candidate',async({page})=>{

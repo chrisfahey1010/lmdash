@@ -42,7 +42,7 @@ _LOOPBACK_BINDS = {
 }
 
 
-def listener_inodes(port: int, deadline: float) -> frozenset[str]:
+def listener_inodes(port: int, deadline: float, *, exact_loopback: bool = False) -> frozenset[str]:
     """Inodes that could receive an IPv4 localhost connection, at exactly port."""
     inodes = set()
     for table, binds in _LOOPBACK_BINDS.items():
@@ -65,6 +65,8 @@ def listener_inodes(port: int, deadline: float) -> frozenset[str]:
                     raise ValueError("Incomplete TCP metadata row")
                 address, hex_port = fields[1].split(":")
                 if fields[3] == "0A" and int(hex_port, 16) == port and address in binds:
+                    if exact_loopback and (table != 'tcp' or address != _proc_address('127.0.0.1')):
+                        raise ValueError('Listener is not bound exclusively to IPv4 loopback')
                     inode = fields[9]
                     if not inode.isdecimal() or int(inode) <= 0:
                         raise ValueError("TCP listener inode unavailable")

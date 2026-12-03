@@ -71,7 +71,7 @@ class ServiceAction(Input):
 
 
 def create_app(*, backend, port: int, static_dir: Path | None = None,
-               setup: 'SetupDashboard | None' = None) -> FastAPI:
+               setup: 'SetupDashboard | None' = None, deb: bool = False) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
@@ -98,6 +98,11 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                 return JSONResponse(
                     {"detail": "Request must have a bounded JSON body."}, 413
                 )
+        package_index = deb and request.url.path in ('/', '/index.html')
+        if package_index:
+            # Reproducible package timestamps may match older installations.
+            request.scope['headers'] = [(key, value) for key, value in request.scope['headers']
+                                        if key not in (b'if-none-match', b'if-modified-since')]
         response = await call_next(request)
         response.headers.update(
             {
@@ -107,7 +112,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                 "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
             }
         )
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or package_index:
             response.headers["Cache-Control"] = "no-store"
         return response
 

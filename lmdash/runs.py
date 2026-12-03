@@ -21,7 +21,7 @@ from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
 from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
-from .settings import locked_reservations
+from .settings import locked_reservations, read_config_file
 from .strata import STRATA
 from .supervisor import Supervisor
 
@@ -367,11 +367,13 @@ class Runs:
         if type(default_port) is not int or not 1 <= default_port <= 65535:
             raise ValueError("Invalid default port")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._state_identity = self.state_dir.stat()
         self.default_port = default_port
         self.legacy_observation = legacy_observation
         self.supervisor = supervisor
         self._reserved = reservation_check
         self._legacy_probe_allowed = legacy_probe_allowed
+        self._shutting_down = False
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         self._file = self.state_dir / "run.json"
 
@@ -394,9 +396,16 @@ class Runs:
         return self._read_record(self._file)
 
     @staticmethod
-    def _read_record(path: Path):
+    def _read_record(path: Path, *, directory: int | None = None):
         try:
-            record = json.loads(path.read_text())
+            if directory is None:
+                raw = path.read_text()
+            else:
+                snapshot = read_config_file(path.name, directory=directory, private=True)
+                if snapshot is None:
+                    return None
+                raw = snapshot.raw
+            record = json.loads(raw)
             if not isinstance(record, dict) or not all(
                 re.fullmatch("[a-f0-9]{32}", record.get(k, "")) for k in ("id", "owner")
             ):
@@ -544,6 +553,31 @@ class Runs:
                 "detail": str(exc),
             }
 
+    def begin_shutdown(self) -> None:
+        """Close the launch gate only if no recorded managed claim remains."""
+        # Keep this check and the gate publication under the same ordered
+        # locks used for Start, Switch, and Restore. In-flight and ambiguous
+        # submissions must be settled with the original run controls.
+        try:
+            with locked_reservations(self.state_dir) as directory, self._lock():
+                if not os.path.samestat(self._state_identity, os.fstat(directory)):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                record = self._read_record(self._file, directory=directory)
+                if record is not None:
+                    if record.get('submission_pending') or not _inactive_without_job(self._describe(record)):
+                        raise RuntimeError('An owned model or unsettled claim remains.')
+                    if record.get('failure') and record.get('port_released') is not True:
+                        raise RuntimeError('An unsettled model claim remains.')
+                if not os.path.samestat(self._state_identity, self.state_dir.stat()):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                self._shutting_down = True
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError('Cannot quit while a managed model or unverified model claim remains. Stop the owned model in the dashboard and retry.') from exc
+
+    def _require_launch_gate(self):
+        if self._shutting_down:
+            raise RuntimeError('LMDash is quitting; reopen it before starting a managed model.')
+
     def launch(
         self,
         argv: list[str],
@@ -558,6 +592,7 @@ class Runs:
     ) -> dict:
         self.supervisor.require(launch=True)
         with self._reservation(), self._lock(mutate=True):
+            self._require_launch_gate()
             self._require_unreserved(port)
             old = self._read()
             current = self._status(old)
@@ -577,6 +612,7 @@ class Runs:
         """Rebuild validated argv from the saved model and options, under the run lock."""
         self.supervisor.require(launch=True)
         with self._reservation(), self._lock(mutate=True):
+            self._require_launch_gate()
             old = self._read()
             current = self._status(old)
             if (
