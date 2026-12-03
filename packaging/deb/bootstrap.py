@@ -12,6 +12,8 @@ SESSION_KEYS = frozenset({
     'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS',
     'DESKTOP_SESSION', 'GDMSESSION', 'SESSION_MANAGER',
     'LMDASH_NO_BROWSER',
+    # The legacy integration validates the loopback endpoint and PID file.
+    'PARAKEET_PORT', 'PARAKEET_HOST', 'PARAKEET_PID_FILE',
 })
 
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=LMDash packaged dashboard
+Description=@LMDASH_UNIT_DESCRIPTION@
 
 [Service]
 Type=exec

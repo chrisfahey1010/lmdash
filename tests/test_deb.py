@@ -145,6 +145,8 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
     assert set(meta['runtime']) == RUNTIME
     assert meta['lock_sha256'] == hashlib.sha256((source / 'uv.lock').read_bytes()).hexdigest()
     assert meta['files'] == {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    assert re.fullmatch(r'LMDash packaged dashboard \([0-9a-f]{64}\)', meta['unit_description'])
+    assert f"Description={meta['unit_description']}".encode() in files[builder.UNIT].splitlines()
     assert deb.with_suffix('.deb.sha256').read_text() == (
         f'{hashlib.sha256(deb.read_bytes()).hexdigest()}  {deb.name}\n')
 
@@ -184,14 +186,15 @@ def test_deb_builds_are_reproducible_and_identity_tracks_inputs(builder, tmp_pat
 
     def identity(deb):
         files = archive_members(deb, '--fsys-tarfile')
-        return json.loads(files['usr/lib/lmdash/desktop-build.json'])['build_id']
+        return json.loads(files['usr/lib/lmdash/desktop-build.json'])
 
     changed_tag = builder.build('v0.1.0', REVISION, tmp_path / 'three')
     run('dpkg', '--compare-versions', '0.1.0~rc.1', 'lt', '0.1.0')
     with (source / 'lmdash/__init__.py').open('ab') as app:
         app.write(b'\n# Changed input\n')
     changed_source = builder.build(TAG, REVISION, tmp_path / 'four')
-    assert len({identity(a), identity(changed_tag), identity(changed_source)}) == 3
+    for field in ('build_id', 'unit_description'):
+        assert len({identity(deb)[field] for deb in (a, changed_tag, changed_source)}) == 3
 
 
 @pytest.mark.parametrize('defect, error', [
@@ -298,7 +301,7 @@ def test_deb_static_desktop_contract(builder, tmp_path):
         unit['Service']['UnsetEnvironment'].split())
     depends = run('dpkg-deb', '--field', deb, 'Depends', text=True)
     assert {item.strip().split()[0] for item in depends.split(',')} == {
-        'python3.12', 'libc6', 'libgcc-s1', 'systemd', 'libgomp1', 'ca-certificates', 'curl', 'zenity', 'xdg-utils',
+        'python3.12', 'libc6', 'libgcc-s1', 'systemd', 'libgomp1', 'ca-certificates', 'zenity', 'xdg-utils',
     }
 
 
@@ -347,10 +350,12 @@ def main():
 
     kept = {'HOME': '/mnt/home', 'DISPLAY': ':99', 'WAYLAND_DISPLAY': 'wayland-fixture',
             'XAUTHORITY': '/mnt/xauthority', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/mnt/mock-bus',
-            'XDG_RUNTIME_DIR': '/mnt/runtime', 'XDG_CONFIG_HOME': '/mnt/config', 'XDG_CURRENT_DESKTOP': 'GNOME'}
+            'XDG_RUNTIME_DIR': '/mnt/runtime', 'XDG_CONFIG_HOME': '/mnt/config', 'XDG_CURRENT_DESKTOP': 'GNOME',
+            'PARAKEET_PORT': '18765', 'PARAKEET_HOST': '127.0.0.1', 'PARAKEET_PID_FILE': '/mnt/old/worker.pid'}
     poisoned = {key: '/mnt/other' for key in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME',
                                              'CONDA_PREFIX', 'VIRTUAL_ENV', 'GIO_EXTRA_MODULES')}
-    poisoned.update(BASH_ENV='/mnt/other/bashrc', ENV='/mnt/other/bashrc', BROWSER='/mnt/other/env')
+    poisoned.update(BASH_ENV='/mnt/other/bashrc', ENV='/mnt/other/bashrc', BROWSER='/mnt/other/env',
+                    PARAKEET_PYTHON='/mnt/other/env')
     sandbox.extend(['--ro-bind', str(app), '/usr/lib/lmdash', '--ro-bind', str(launcher), '/usr/bin/lmdash',
                     '--bind', str(profile), '/mnt', '--chdir', '/mnt/other'])
     for key, value in (kept | poisoned).items():

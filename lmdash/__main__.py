@@ -1,7 +1,7 @@
 """Assembly and desktop entry point; never launches a model during startup."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -75,14 +75,19 @@ def assemble(settings: Settings, *, deb=False):
 
 
 @contextmanager
-def dashboard_profile_lock(state: Path):
-    # Keep the descriptor alive for the lifetime of the dashboard. This must
-    # not be the run lock or the state-directory port reservation lock.
-    with profile_directory(state, create=True) as fd, private_lock_file(Path(f'/proc/self/fd/{fd}/dashboard.lock')) as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError('Another dashboard is already using this profile. Quit it before reopening, or use separate XDG profile paths and a different port.') from exc
+def dashboard_profile_lock(paths: ProfilePaths):
+    # Lock each resource independently: a different XDG_STATE_HOME does not
+    # make using the same config or SQLite catalog concurrently safe. Anchor
+    # to canonical, validated directories (including safe legacy symlinks).
+    directories = sorted({path.resolve() for path in (paths.config_path.parent, paths.data, paths.state)})
+    with ExitStack() as owned:
+        for path in directories:
+            fd = owned.enter_context(profile_directory(path, create=True))
+            lock = owned.enter_context(private_lock_file(Path(f'/proc/self/fd/{fd}/dashboard.lock')))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError('Another dashboard is already using this profile. Quit it before reopening, or use separate XDG profile paths and a different port.') from exc
         yield
 
 
@@ -102,7 +107,7 @@ def serve(settings: Settings, *, deb: bool = False):
     import uvicorn
 
     try:
-        with dashboard_profile_lock(settings.state):
+        with dashboard_profile_lock(ProfilePaths(settings.config_path, settings.data, settings.state)):
             app, _ = dashboard_app(settings, deb=deb)
             uvicorn.run(app, host='127.0.0.1', port=settings.port, proxy_headers=False,
                         server_header=False, access_log=False)

@@ -69,6 +69,18 @@ def until(fn, timeout=6):
     raise AssertionError(f"timed out waiting for {fn}")
 
 
+def test_running_engine_health_works_without_curl(server, port, tmp_path, monkeypatch):
+    from lmdash.runs import _ids, _json_get
+    with subprocess.Popen(server(port), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as worker:
+        try:
+            until(lambda: port_listens(port))
+            monkeypatch.setenv('PATH', str(tmp_path))
+            assert _json_get(port, '/health') == {'status': 'ok'}
+            assert _ids(port) == ['fixture %h $HOME; spaced']
+        finally:
+            worker.terminate()
+
+
 def test_transient_exact_argv_reconcile_and_stop(supervisor, server, port):
     from lmdash.runs import Runs
 

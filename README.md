@@ -10,11 +10,13 @@ Install LMDash, open the dashboard, and choose **Get started**. You don't need a
 
 For a qualified `.deb` candidate on Ubuntu 24.04 (64-bit Intel/AMD), verify the downloaded checksum, open the package from Files in App Center, and authorize installation. Then open **LMDash** from the app menu. Installing requires administrator approval; opening and using LMDash does not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
 
-Before updating, rolling back, or removing the package, stop your managed model in LMDash, then use **Quit LMDash** for the packaged dashboard. The terminal equivalent is `/usr/bin/lmdash quit`. Quit refuses an active or unresolved managed run. If you installed an update without quitting and Open reports an older dashboard, return to the existing dashboard tab, stop its managed model, quit the packaged dashboard, and reopen from the app menu. Hot updates are not supported.
+Before updating, rolling back, or removing the package, stop your managed model in LMDash, then right-click the packaged **LMDash** icon in the app menu and choose **Quit LMDash**. The terminal equivalent is `/usr/bin/lmdash quit`. Quit refuses an active or unresolved managed run. If you installed an update without quitting and Open reports an older dashboard, return to the existing dashboard tab, stop its managed model, quit the packaged dashboard, and reopen from the app menu. Hot updates are not supported.
 
 Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded candidate, use `sudo apt install ./<downloaded-candidate>.deb`, replacing the placeholder with the actual filename. Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
 
 Removing the `.deb` removes only package files. It leaves your settings, catalog, presets, models, engines, and source or tarball desktop registrations alone. Use the same profile only sequentially, with the previous instance closed. For side-by-side testing, use separate absolute XDG config, data, and state directories and separate dashboard and inference ports. A menu-opened package uses the desktop session's profile, not overrides from an unrelated terminal.
+
+If the package won't open, run `/usr/bin/lmdash open --no-browser` from your desktop session for the exact reason. `systemctl --user status lmdash-desktop.service` and `journalctl --user -u lmdash-desktop.service -b` show the package's unit and logs, not the source or tarball unit. If a local override is reported, review it before reloading the user manager; don't forcibly stop an unknown listener or substitute the source dashboard for the packaged one.
 
 ### Install a Linux release candidate
 

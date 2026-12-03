@@ -7,7 +7,8 @@ import pytest
 
 def unit_properties(desktop, **overrides):
     python, *args = desktop.ARGV
-    values = dict(Id=desktop.UNIT, LoadState='loaded', FragmentPath=str(desktop.FRAGMENT),
+    values = dict(Id=desktop.UNIT, Description='LMDash packaged dashboard (' + 'a' * 64 + ')',
+                  LoadState='loaded', FragmentPath=str(desktop.FRAGMENT),
                   WorkingDirectory=str(desktop.ROOT), DropInPaths='', NeedDaemonReload='no',
                   RootDirectory='', RootImage='', Transient='no', ActiveState='inactive',
                   SubState='dead', Job='', MainPID='0', InvocationID='', ControlGroup='',
@@ -47,7 +48,7 @@ def runtime(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(desktop, '_build', lambda: 'a' * 64)
     monkeypatch.setattr(desktop, '_index', lambda: '1' * 64)
-    monkeypatch.setattr(desktop, '_fragment', lambda: None)
+    monkeypatch.setattr(desktop, '_fragment', lambda: 'LMDash packaged dashboard (' + 'a' * 64 + ')')
     return desktop, Settings.load()
 
 
@@ -70,7 +71,38 @@ def test_unknown_listener_gets_no_connections_or_start(runtime, monkeypatch):
             desktop.open_dashboard(replace(settings, port=foreign.getsockname()[1]), browser=False)
         with pytest.raises(BlockingIOError):
             foreign.accept()
-    assert calls == ['show']
+    assert calls == ['show', 'show']
+
+
+def test_open_reclassifies_occupied_port_after_another_open_started(runtime, monkeypatch, capsys):
+    from dataclasses import replace
+    import os
+    desktop, settings = runtime
+    with HTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler) as server:
+        settings = replace(settings, port=server.server_port)
+        now = desktop.Invocation(os.getpid(), 'b' * 32, '/app.slice/' + desktop.UNIT)
+        states = iter(['stopped', now, now, now])
+        monkeypatch.setattr(desktop, '_unit', lambda **kw: next(states))
+        monkeypatch.setattr(desktop, '_process', lambda owner: 42)
+        monkeypatch.setattr(desktop, '_request', lambda *_: desktop._identity(now.id, settings, 'a' * 64, '1' * 64))
+        monkeypatch.setattr(desktop.Settings, 'load', lambda: settings)
+        monkeypatch.setattr(desktop, '_health', lambda port: port == server.server_port)
+        monkeypatch.setattr(desktop, '_command', lambda *a, **kw: pytest.fail('started or reloaded twice'))
+        desktop.open_dashboard(settings, browser=False)
+        assert capsys.readouterr().out.strip() == f'http://127.0.0.1:{server.server_port}'
+
+
+def test_profile_identity_survives_first_legacy_config_write(runtime):
+    desktop, settings = runtime
+    settings.data.mkdir(parents=True)
+    (settings.data / 'library.sqlite3').touch()
+    settings.state.mkdir(parents=True)
+    boot = desktop.Settings.load()
+    assert boot.legacy and not boot.config_path.parent.exists()
+    before = desktop._identity('b' * 32, boot, 'a' * 64, '1' * 64)
+    boot.config_path.parent.mkdir(parents=True)
+    boot.config_path.write_text('# First explicit setup write to existing profile\n')
+    assert desktop._identity('b' * 32, desktop.Settings.load(), 'a' * 64, '1' * 64) == before
 
 
 @pytest.mark.parametrize('problem', ['wrong-profile', 'old-build', 'old-index', 'foreign-listener', None])
@@ -149,6 +181,62 @@ def test_first_open_rechecks_effective_unit_after_reload(runtime, monkeypatch):
     with pytest.raises(RuntimeError, match='drop-in overrides'):
         desktop.open_dashboard(settings, browser=False)
     assert calls == ['show', 'show-environment', 'daemon-reload', 'show']
+
+
+def test_open_refuses_fragment_with_unmanifested_changes(tmp_path, monkeypatch):
+    from hashlib import sha256
+    import json
+    from lmdash import package_desktop as desktop
+    from lmdash.settings import Settings
+
+    monkeypatch.setattr(desktop, 'ROOT', tmp_path)
+    monkeypatch.setattr(desktop, '_trusted', lambda path: None)
+    unit = tmp_path / desktop.UNIT
+    monkeypatch.setattr(desktop, 'FRAGMENT', unit)
+    index = tmp_path / 'web/dist/index.html'
+    index.parent.mkdir(parents=True)
+    index.write_text('<title>Packaged dashboard</title>')
+    description = 'LMDash packaged dashboard (' + 'c' * 64 + ')'
+    approved = (f'[Unit]\nDescription={description}\n[Service]\nWorkingDirectory={tmp_path}\n'
+                f'ExecStart={" ".join(desktop.ARGV)}\n').encode()
+    files = {'usr/lib/systemd/user/' + desktop.UNIT: sha256(approved).hexdigest(),
+             'usr/lib/lmdash/web/dist/index.html': sha256(index.read_bytes()).hexdigest()}
+    (tmp_path / 'desktop-build.json').write_text(json.dumps({
+        'schema_version': 1, 'tag': 'v0.1.0-rc.1', 'source_revision': 'c' * 40,
+        'build_id': 'a' * 64, 'unit_description': description, 'files': files,
+    }))
+    # This harmless operational change preserves the expected argv and cwd.
+    unit.write_bytes(approved + b'UMask=0022\n')
+    monkeypatch.setattr(desktop, 'user_systemctl', lambda *a, **kw: pytest.fail('queried manager before auditing disk'))
+    with pytest.raises(RuntimeError, match='unit.*manifest'):
+        desktop.open_dashboard(Settings.load(), browser=False)
+
+
+def test_stopped_stale_unit_is_reloaded_even_when_manager_sees_same_mtime(runtime, monkeypatch):
+    from dataclasses import replace
+    desktop, settings = runtime
+    current = 'LMDash packaged dashboard (' + 'c' * 64 + ')'
+    previous = 'LMDash packaged dashboard (' + 'b' * 64 + ')'
+    monkeypatch.setattr(desktop, '_fragment', lambda: current)
+    calls = []
+
+    def manager(args, **kwargs):
+        calls.append(args[0])
+        if args[0] == 'show-environment':
+            return SimpleNamespace(returncode=0, stdout=f"HOME='{settings.state.parents[2]}'\n")
+        if args[0] == 'daemon-reload':
+            return SimpleNamespace(returncode=0, stdout='')
+        if args[0] == 'start':
+            assert calls == ['show', 'show-environment', 'daemon-reload', 'show', 'start']
+            return SimpleNamespace(returncode=1, stdout='')  # No actual start in this fixture.
+        return unit_properties(desktop, Description=current if 'daemon-reload' in calls else previous)
+
+    monkeypatch.setattr(desktop, 'user_systemctl', manager)
+    with socket.socket() as temporary:
+        temporary.bind(('127.0.0.1', 0))
+        settings = replace(settings, port=temporary.getsockname()[1])
+    with pytest.raises(RuntimeError, match='could not start'):
+        desktop.open_dashboard(settings, browser=False)
 
 
 def test_terminal_profile_mismatch_never_starts_the_other_profile(runtime, monkeypatch):
@@ -244,14 +332,39 @@ def test_shutdown_gate_disables_new_run_claims(tmp_path, operation):
 
 def test_second_dashboard_cannot_use_same_state_directory(tmp_path):
     from lmdash.__main__ import dashboard_profile_lock
+    from lmdash.settings import ProfilePaths
 
     state = tmp_path / 'state'
-    with dashboard_profile_lock(state):
+    paths = ProfilePaths(tmp_path / 'cfg/config.toml', tmp_path / 'data', state)
+    with dashboard_profile_lock(paths):
         with pytest.raises(RuntimeError, match='already using this profile'):
-            with dashboard_profile_lock(state):
+            with dashboard_profile_lock(paths):
                 pytest.fail('unexpected concurrent profile access')
-    with dashboard_profile_lock(state):
+    with dashboard_profile_lock(paths):
         pass
+
+
+@pytest.mark.parametrize('shared', ['config_path', 'data', 'state'])
+def test_dashboard_locks_each_shared_canonical_profile_directory(tmp_path, shared):
+    from lmdash.__main__ import dashboard_profile_lock
+    from lmdash.settings import ProfilePaths
+
+    first = ProfilePaths(tmp_path / 'cfg/config.toml', tmp_path / 'data', tmp_path / 'state')
+    second = ProfilePaths(tmp_path / 'cfg2/config.toml', tmp_path / 'data2', tmp_path / 'state2')
+    with dashboard_profile_lock(first):
+        original, alias = getattr(first, shared), getattr(second, shared)
+        if shared == 'config_path':
+            alias.parent.symlink_to(original.parent, target_is_directory=True)
+        else:
+            alias.symlink_to(original, target_is_directory=True)
+        with pytest.raises(RuntimeError, match='already using this profile'):
+            with dashboard_profile_lock(second):
+                pytest.fail('shared resource did not contend')
+        isolated = ProfilePaths(tmp_path / 'all/config.toml', tmp_path / 'all', tmp_path / 'all')
+        with dashboard_profile_lock(isolated):
+            pass  # No self contention when all XDG bases are equal.
+    with dashboard_profile_lock(second):
+        pass  # Legacy symlinks remain usable after the previous dashboard quits.
 
 
 def test_package_quit_uses_the_verified_old_invocation_not_current_config(runtime, monkeypatch):
@@ -265,7 +378,7 @@ def test_package_quit_uses_the_verified_old_invocation_not_current_config(runtim
     with subprocess.Popen([sys.executable, '-c', "input()"], stdin=subprocess.PIPE) as worker:
         invocation = desktop.Invocation(worker.pid, 'b' * 32, '/app.slice/' + desktop.UNIT)
         monkeypatch.setattr(desktop, '_unit', lambda **kwargs: invocation if worker.poll() is None else 'stopped')
-        monkeypatch.setattr(desktop, '_process', lambda owner: 42)
+        monkeypatch.setattr(desktop, '_process', lambda owner, **kw: 42)
 
         def request(owner, operation):
             assert (owner, operation) == (invocation, 'quit')
@@ -281,6 +394,41 @@ def test_package_quit_uses_the_verified_old_invocation_not_current_config(runtim
         finally:
             if worker.poll() is None:
                 worker.terminate()
+
+
+@pytest.mark.parametrize('executable, trusted', [
+    ('/usr/bin/python3.12 (deleted)', True), ('/home/fixture/python3.12 (deleted)', False),
+])
+def test_only_quit_can_verify_a_replaced_system_interpreter(runtime, tmp_path, monkeypatch, executable, trusted):
+    import os
+    from pathlib import Path
+    import stat
+    desktop, _ = runtime
+    invocation = desktop.Invocation(4321, 'b' * 32, '/app.slice/' + desktop.UNIT)
+    monkeypatch.setattr(desktop.metadata, '_PROC', tmp_path)
+    monkeypatch.setattr(desktop.metadata, '_process_identity', lambda _: (99,))
+    pid = tmp_path / str(invocation.pid)
+    pid.mkdir()
+    (pid / 'exe').symlink_to(executable)
+    (pid / 'cmdline').write_bytes(b'\0'.join(map(os.fsencode, desktop.ARGV)) + b'\0')
+    (pid / 'cwd').symlink_to(desktop.ROOT)
+    (pid / 'cgroup').write_text('0::' + invocation.cgroup + '\n')
+    (pid / 'environ').write_bytes(f'INVOCATION_ID={invocation.id}\0'.encode())
+    original_stat = Path.stat
+
+    def stat_path(path, **kwargs):
+        if path == pid / 'exe':
+            return os.stat_result((stat.S_IFREG | 0o755, 9471, 3043, 0, 0, 0, 1, 0, 0, 0))
+        return original_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', stat_path)
+    with pytest.raises(RuntimeError, match='Cannot verify'):
+        desktop._process(invocation)
+    if trusted:
+        assert desktop._process(invocation, quitting=True) == 99
+    else:
+        with pytest.raises(RuntimeError, match='Cannot verify'):
+            desktop._process(invocation, quitting=True)
 
 
 def test_package_desktop_error_has_dialog_and_cli_diagnostic(runtime, monkeypatch, capsys):
@@ -361,7 +509,7 @@ sys.path[:0] = [{str(project)!r}, {site.getsitepackages()[0]!r}]
 from lmdash import package_desktop as desktop, __main__ as cli
 desktop.ROOT = cli.ROOT = Path({str(tmp_path)!r})
 desktop.ARGV = (sys.executable, '-I', '-B', '-S', sys.argv[0], 'serve-systemd')
-desktop._unit = lambda: desktop.Invocation(os.getpid(), {invocation_id!r}, {cgroup!r})
+desktop._unit = lambda **kw: desktop.Invocation(os.getpid(), {invocation_id!r}, {cgroup!r})
 desktop._fragment = lambda: None
 desktop._build = lambda: 'a' * 64
 desktop._index = lambda: '1' * 64

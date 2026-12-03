@@ -27,10 +27,11 @@ PYTHON = '/usr/bin/python3.12'
 PYPI = 'https://pypi.org/simple'
 APP = 'usr/lib/lmdash'
 LAUNCHER = 'usr/bin/lmdash'
+UNIT = 'usr/lib/systemd/user/lmdash-desktop.service'
 ASSETS = {
     'packaging/deb/lmdash': LAUNCHER,
     'packaging/deb/bootstrap.py': f'{APP}/bootstrap.py',
-    'packaging/deb/lmdash-desktop.service': 'usr/lib/systemd/user/lmdash-desktop.service',
+    'packaging/deb/lmdash-desktop.service': UNIT,
     'packaging/deb/org.lmdash.LMDash.desktop': 'usr/share/applications/org.lmdash.LMDash.desktop',
 }
 CONTROL = 'packaging/deb/control'
@@ -228,12 +229,23 @@ def build(tag, revision, out):
         vendor = scratch / 'vendor'
         install_wheels(uv, scratch, requirements, vendor)
         payload.update({f'{APP}/vendor/{name}': data for name, data in vendor_files(vendor, pins).items()})
+        file_hashes = {name: sha256(data) for name, data in payload.items()}
         metadata = dict(schema_version=1, tag=tag, source_revision=revision, platform=PLATFORM,
                         python='3.12', debian_version=debian_version, index=PYPI,
                         lock_sha256=sha256(app_files['uv.lock']),
-                        files={name: sha256(data) for name, data in payload.items()},
+                        files=file_hashes,
                         packaging_inputs={name: sha256(data) for name, data in inputs.items()},
                         runtime=pins)
+        # systemd can retain a cached unit when dpkg replaces a file with the
+        # same normalized mtime. Give the manager a content/version marker we
+        # can actually read back. Hash the template first to avoid a cycle.
+        marker = b'@LMDASH_UNIT_DESCRIPTION@'
+        if payload[UNIT].count(marker) != 1:
+            raise ValueError('Expected one systemd unit description placeholder.')
+        description = f'LMDash packaged dashboard ({sha256(json_bytes(metadata))})'
+        payload[UNIT] = payload[UNIT].replace(marker, description.encode('ascii'))
+        metadata['unit_description'] = description
+        file_hashes[UNIT] = sha256(payload[UNIT])
         metadata['build_id'] = sha256(json_bytes(metadata))
         payload[f'{APP}/desktop-build.json'] = json_bytes(metadata)
 

@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import socket
 from time import monotonic
-from typing import BinaryIO, Callable, Never, cast
+from typing import BinaryIO, Callable, Never, TypeVar, cast
 
 from . import _listener_metadata
 
@@ -26,6 +26,7 @@ _TIMEOUT_SECONDS = 1.0
 _MAX_BODY_BYTES = 64 * 1024
 _MAX_WIRE_BYTES = 80 * 1024
 _PROC_LOOKUP_SECONDS = 0.5  # each procfs phase; systemd IPC has separate timeouts
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +133,7 @@ def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> Probe
     result, model_ids = _probe_json(endpoint, listener, '/v1/models', _model_ids)
     if result is not None:
         return result
+    assert model_ids is not None
     reason = ProbeReason.MODELS_LISTED if model_ids else ProbeReason.NO_MODELS
     return ProbeResult(ProbeState.REACHABLE, reason, model_ids)
 
@@ -148,23 +150,35 @@ def probe_metadata(endpoint: LoopbackEndpoint, *, listener: ListenerKind, path: 
     return result if result is not None else ProbeResult(ProbeState.REACHABLE, ProbeReason.METADATA_VERIFIED)
 
 
+def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[str, object]:
+    """Read fixed engine metadata after the caller has verified the listener."""
+    def parse(body: bytes) -> dict[str, object]:
+        value = _decode_json(body)
+        if not isinstance(value, dict):
+            raise ValueError('Expected a JSON object')
+        return value
+
+    _, value = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, path, parse, timeout=0.65)
+    return value if value is not None else {}
+
+
 def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
-                parse: Callable[[bytes], tuple[str, ...]]) -> tuple[ProbeResult | None, tuple[str, ...]]:
+                parse: Callable[[bytes], _T], *, timeout: float = _TIMEOUT_SECONDS) -> tuple[ProbeResult | None, _T | None]:
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
     if not re.fullmatch(r'/[a-z0-9/_-]+', path):
         raise ValueError('Expected a fixed metadata path')
     if listener is ListenerKind.SOCKET_ACTIVATED:
-        return ProbeResult(ProbeState.SKIPPED, ProbeReason.SOCKET_ACTIVATED), ()
+        return ProbeResult(ProbeState.SKIPPED, ProbeReason.SOCKET_ACTIVATED), None
     if listener is ListenerKind.NOT_LISTENING:
-        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.NOT_LISTENING), ()
+        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.NOT_LISTENING), None
     if listener is not ListenerKind.RUNNING_SERVER:
-        return ProbeResult(ProbeState.SKIPPED, ProbeReason.UNIDENTIFIED_LISTENER), ()
+        return ProbeResult(ProbeState.SKIPPED, ProbeReason.UNIDENTIFIED_LISTENER), None
     request = (
         f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{endpoint.port}\r\n"
         "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     ).encode("ascii")
-    deadline = monotonic() + _TIMEOUT_SECONDS
+    deadline = monotonic() + timeout
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(_remaining(deadline))
@@ -179,13 +193,13 @@ def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
         values = parse(body)
         _remaining(deadline)
     except TimeoutError:
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.TIMEOUT), ()
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.TIMEOUT), None
     except _ResponseTooLarge:
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.RESPONSE_TOO_LARGE), ()
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.RESPONSE_TOO_LARGE), None
     except (HTTPException, ValueError, RecursionError):
-        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.WRONG_API), ()
+        return ProbeResult(ProbeState.INVALID_RESPONSE, ProbeReason.WRONG_API), None
     except OSError:
-        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.CONNECTION_FAILED), ()
+        return ProbeResult(ProbeState.UNREACHABLE, ProbeReason.CONNECTION_FAILED), None
     return None, values
 
 

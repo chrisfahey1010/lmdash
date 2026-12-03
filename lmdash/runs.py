@@ -19,6 +19,7 @@ from pathlib import Path
 from . import _listener_metadata
 from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
+from .endpoints import LoopbackEndpoint, read_running_server_json
 from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
 from .settings import locked_reservations, read_config_file
@@ -112,34 +113,7 @@ def _show(unit):
 
 
 def _json_get(port, path):
-    """Only loopback; no proxy, curlrc, redirects or unbounded waits/bodies."""
-    p = _command(
-        [
-            "curl",
-            "-q",
-            "--noproxy",
-            "*",
-            "--silent",
-            "--fail",
-            "--max-time",
-            "0.65",
-            "--max-filesize",
-            "65536",
-            "--write-out",
-            "\n%{http_code}",
-            f"http://127.0.0.1:{port}{path}",
-        ],
-        timeout=1.5,
-    )
-    body, _, status = p.stdout.rpartition("\n")
-    if p.returncode == 0 and status == "200" and len(body) <= 65536:
-        try:
-            value = json.loads(body)
-            if isinstance(value, dict):
-                return value
-        except (ValueError, RecursionError):
-            pass
-    return {}
+    return read_running_server_json(LoopbackEndpoint(port), path=path)
 
 
 def _ids(port):

@@ -29,7 +29,9 @@ FRAGMENT = Path('/usr/lib/systemd/user') / UNIT
 ARGV = ('/usr/bin/python3.12', '-I', '-B', '-S', str(ROOT / 'bootstrap.py'), 'serve-systemd')
 _LIMIT = 1024
 _MANIFEST_LIMIT = 2 * 1024 * 1024  # Includes the private wheel file inventory.
-_PROPERTIES = ('Id', 'LoadState', 'FragmentPath', 'WorkingDirectory', 'DropInPaths',
+_UNIT_PATH = 'usr/lib/systemd/user/' + UNIT
+_UNIT_DESCRIPTION = r'LMDash packaged dashboard \([0-9a-f]{64}\)'
+_PROPERTIES = ('Id', 'Description', 'LoadState', 'FragmentPath', 'WorkingDirectory', 'DropInPaths',
                'NeedDaemonReload', 'RootDirectory', 'RootImage', 'Transient', 'ActiveState',
                'SubState', 'Job', 'MainPID', 'InvocationID', 'ControlGroup', 'ExecStart')
 
@@ -42,7 +44,7 @@ def _trusted(path: Path) -> None:
             raise RuntimeError(f'Untrusted package path: {entry}. Reinstall the package before retrying.')
 
 
-def _build() -> str:
+def _manifest() -> dict:
     path = ROOT / 'desktop-build.json'
     _trusted(path)
     with path.open('rb') as stream:
@@ -54,10 +56,14 @@ def _build() -> str:
     if (not isinstance(data, dict) or type(data.get('schema_version')) is not int or data['schema_version'] != 1
             or not isinstance(data.get('tag'), str) or not data['tag']
             or not any(_hex(data.get('source_revision'), length) for length in (40, 64))
-            or not _hex(data.get('build_id'), 64)):
+            or not _hex(data.get('build_id'), 64) or not isinstance(data.get('files'), dict)):
         raise RuntimeError('Invalid LMDash desktop build marker. Reinstall the package.')
-    if 'files' in data:
-        _verify_web_files(data['files'])
+    return data
+
+
+def _build() -> str:
+    data = _manifest()
+    _verify_web_files(data['files'])
     return data['build_id']
 
 
@@ -97,15 +103,17 @@ def _verify_web_files(files) -> None:
             raise RuntimeError(error)
 
 
-def _fragment() -> None:
+def _fragment() -> str:
+    data = _manifest()
+    description = data.get('unit_description')
     _trusted(FRAGMENT)
-    with FRAGMENT.open(encoding='utf-8') as stream:
-        text = stream.read(16385)
-    if len(text) > 16384:
-        raise RuntimeError(f'Refusing {UNIT}: installed fragment is too large.')
-    for key, expected in {'WorkingDirectory': str(ROOT), 'ExecStart': ' '.join(ARGV)}.items():
-        if re.findall(rf'^\s*{key}\s*=\s*(.*?)\s*$', text, flags=re.M) != [expected]:
-            raise RuntimeError(f'Refusing {UNIT}: installed fragment has an unexpected {key}.')
+    with FRAGMENT.open('rb') as stream:
+        raw = stream.read(16385)
+    if (len(raw) > 16384 or data['files'].get(_UNIT_PATH) != sha256(raw).hexdigest()
+            or not isinstance(description, str) or not re.fullmatch(_UNIT_DESCRIPTION, description)
+            or f'Description={description}'.encode('ascii') not in raw.splitlines()):
+        raise RuntimeError(f'Refusing {UNIT}: installed unit does not match the package manifest. Reinstall LMDash.')
+    return description
 
 
 @dataclass(frozen=True)
@@ -125,7 +133,7 @@ def _command(args, timeout=3):
     return result.stdout
 
 
-def _unit(*, quitting=False, starting=False) -> str | Invocation:
+def _unit(*, description: str, quitting=False, starting=False, may_reload=False) -> str | Invocation:
     text = _command(['show', '--all', '--property=' + ','.join(_PROPERTIES), UNIT])
     props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
     if props.get('Id') != UNIT or props.get('DropInPaths') != '' or props.get('NeedDaemonReload') not in {'yes', 'no'}:
@@ -144,6 +152,15 @@ def _unit(*, quitting=False, starting=False) -> str | Invocation:
             or not command.startswith(prefix) or not command.endswith(' }') or ' }' in command[len(prefix):-2]):
         raise RuntimeError(f'Refusing {UNIT}: effective fragment, WorkingDirectory, or ExecStart does not match the package.')
     active, substate, pid = (props.get(key, '') for key in ('ActiveState', 'SubState', 'MainPID'))
+    loaded_description = props.get('Description', '')
+    if loaded_description != description:
+        if loaded_description != 'LMDash packaged dashboard' and not re.fullmatch(_UNIT_DESCRIPTION, loaded_description):
+            raise RuntimeError(f'Refusing {UNIT}: the manager reports an unrecognized unit description.')
+        if not quitting:
+            if (may_reload and (active, substate) in {('inactive', 'dead'), ('failed', 'failed')}
+                    and pid == '0' and props.get('Job') == ''):
+                return 'stale'
+            raise RuntimeError('Another LMDash package unit revision is loaded. Stop any managed model, then use Quit LMDash or /usr/bin/lmdash quit and reopen.')
     if props['NeedDaemonReload'] != 'no' and not quitting:
         raise RuntimeError(f'Refusing {UNIT}: unit changes are pending. Quit the running packaged dashboard first if needed, then review the unit and run systemctl --user daemon-reload.')
     if starting and (active, substate) in {('activating', 'start'), ('activating', 'start-pre')}:
@@ -160,7 +177,7 @@ def _unit(*, quitting=False, starting=False) -> str | Invocation:
     raise RuntimeError(f'Refusing {UNIT}: service state or pending job could not be safely classified. Retry once it settles.')
 
 
-def _process(invocation: Invocation) -> int:
+def _process(invocation: Invocation, *, quitting=False) -> int:
     """Verify the live PID, not just the unit's configured ExecStart."""
     pid = metadata._PROC / str(invocation.pid)
     try:
@@ -168,8 +185,18 @@ def _process(invocation: Invocation) -> int:
         cmdline = (pid / 'cmdline').read_bytes()
         cgroup = (pid / 'cgroup').read_text().splitlines()
         environment = (pid / 'environ').read_bytes().split(b'\0')
+        python = Path(ARGV[0]).resolve(strict=True)
+        exe = pid / 'exe'
+        info = exe.stat()
+        # dpkg can unlink the old Python inode while the dashboard runs.
+        # Only an invocation- and peer-checked Quit can use that inode;
+        # Open still requires the current system interpreter.
+        same_python = os.path.samestat(python.stat(), info) or (
+            quitting and stat.S_ISREG(info.st_mode) and info.st_uid == 0
+            and not info.st_mode & 0o022 and info.st_nlink == 0
+            and exe.readlink() == Path(str(python) + ' (deleted)'))
         if (pid.stat().st_uid == os.geteuid()
-                and os.path.samestat(Path(ARGV[0]).stat(), (pid / 'exe').stat())
+                and same_python
                 and cmdline == b'\0'.join(map(os.fsencode, ARGV)) + b'\0'
                 and (pid / 'cwd').readlink() == ROOT and cgroup == ['0::' + invocation.cgroup]
                 and [e for e in environment if e.startswith(b'INVOCATION_ID=')]
@@ -243,9 +270,11 @@ def _request(invocation: Invocation, operation: str) -> dict:
 
 def _identity(invocation: str, settings: Settings, build: str, index: str) -> dict:
     profile = _profile(settings)
-    paths = (profile.config_path.parent, profile.data, profile.state)
+    paths = tuple(path.resolve() for path in (profile.config_path.parent, profile.data, profile.state))
     evidence = [os.fsencode(path) for path in paths]
-    for path in paths:
+    # Legacy setup can create the config directory after boot. The catalog
+    # and run-state directories, unlike config, are created before ready.
+    for path in paths[1:]:
         try:
             info = path.stat()
             evidence.append(f'{info.st_dev}:{info.st_ino}'.encode('ascii'))
@@ -282,23 +311,29 @@ def _health(port: int) -> bool:
 
 def open_dashboard(settings: Settings, *, browser: bool) -> None:
     build, index = _build(), _index()
-    _fragment()
-    owner = _unit(starting=True)
-    if owner in ('absent', 'stopped'):
-        if metadata.listener_inodes(settings.port, monotonic() + 0.5):
+    description = _fragment()
+    owner = _unit(description=description, starting=True, may_reload=True)
+    inactive = ('absent', 'stale', 'stopped')
+    if owner in inactive and metadata.listener_inodes(settings.port, monotonic() + 0.5):
+        # Another Open may have started the unit since the first snapshot.
+        # Don't use the occupied port until that live invocation is verified.
+        owner = _unit(description=description, starting=True, may_reload=True)
+        if owner in inactive:
             raise RuntimeError(f'Local port {settings.port} is occupied. Close its owner or select a different dashboard port.')
+    if owner in inactive:
         _check_manager_profile(settings)
-        if owner == 'absent':
+        if owner in ('absent', 'stale'):
             _command(['daemon-reload'], timeout=15)
-            owner = _unit(starting=True)  # An override can appear on reload; never start it.
-            _fragment()
+            if _fragment() != description:
+                raise RuntimeError('LMDash was replaced while opening. Reopen once the installation completes.')
+            owner = _unit(description=description, starting=True)  # Recheck for overrides before Start.
         if owner == 'stopped':
             _command(['start', UNIT], timeout=20)
         elif owner == 'absent':
             raise RuntimeError(f'The systemd user manager could not find the installed {UNIT}. Reinstall LMDash.')
     deadline = monotonic() + 15
     while monotonic() < deadline:
-        owner = _unit(starting=True)
+        owner = _unit(description=description, starting=True)
         if owner == 'starting':
             sleep(0.1)
             continue
@@ -314,7 +349,8 @@ def open_dashboard(settings: Settings, *, browser: bool) -> None:
             inodes = _listener(settings.port, owner)
             if inodes and _process(owner) == started and _health(settings.port):
                 current = Settings.load()
-                if (_unit() != owner or _process(owner) != started or _listener(settings.port, owner) != inodes
+                if (_unit(description=description) != owner or _process(owner) != started or _listener(settings.port, owner) != inodes
+                        or _fragment() != description
                         or (_build(), _index()) != (build, index) or _identity(owner.id, current, build, index) != identity):
                     raise RuntimeError('LMDash changed while opening. Quit LMDash and reopen with the intended profile.')
                 url = f'http://127.0.0.1:{settings.port}'
@@ -334,8 +370,8 @@ def quit_dashboard() -> None:
     # This intentionally does not read current Settings or compare the current
     # release ID. It asks the exact running invocation about its own boot
     # profile, even if the admin has already replaced the package files.
-    _fragment()
-    owner = _unit(quitting=True)
+    description = _fragment()
+    owner = _unit(description=description, quitting=True)
     if owner in ('absent', 'stopped'):
         print('Packaged LMDash is not running.')
         return
@@ -343,8 +379,8 @@ def quit_dashboard() -> None:
         raise RuntimeError('LMDash desktop is still stopping. Retry once it settles.')
     fd = os.pidfd_open(owner.pid)
     try:
-        started = _process(owner)
-        if _unit(quitting=True) != owner or _process(owner) != started:
+        started = _process(owner, quitting=True)
+        if _unit(description=description, quitting=True) != owner or _process(owner, quitting=True) != started:
             raise RuntimeError('The running LMDash desktop changed. No Quit request was sent.')
         response = _request(owner, 'quit')
         if response.get('state') == 'refused' and isinstance(response.get('detail'), str):
@@ -356,7 +392,7 @@ def quit_dashboard() -> None:
         if not any(events & POLLIN for _, events in waiter.poll(15_000)):
             raise RuntimeError('LMDash accepted Quit but has not exited; do not update or remove it yet.')
         for _ in range(10):
-            if _unit(quitting=True) in ('absent', 'stopped'):
+            if _unit(description=description, quitting=True) in ('absent', 'stopped'):
                 print('Packaged LMDash quit.')
                 return
             sleep(0.1)
@@ -425,8 +461,8 @@ def serve_systemd() -> None:
 
     from .__main__ import dashboard_app, dashboard_profile_lock
 
-    _fragment()
-    owner = _unit()
+    description = _fragment()
+    owner = _unit(description=description)
     if not isinstance(owner, Invocation) or owner.pid != os.getpid():
         raise RuntimeError(f'serve-systemd requires the owned {UNIT}. Use /usr/bin/lmdash serve for a foreground dashboard.')
     _process(owner)
@@ -438,7 +474,7 @@ def serve_systemd() -> None:
             tcp.bind(('127.0.0.1', settings.port))
         except OSError as exc:
             raise RuntimeError(f'Cannot bind the packaged dashboard to local port {settings.port}. Check for another dashboard or select an unused port.') from exc
-        with dashboard_profile_lock(settings.state):
+        with dashboard_profile_lock(_profile(settings)):
             app, backend = dashboard_app(settings, deb=True)
             identity = _identity(owner.id, settings, build, index)
             server = Server(Config(app, host='127.0.0.1', port=settings.port, proxy_headers=False,
