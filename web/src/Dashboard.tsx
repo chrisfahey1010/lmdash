@@ -1,6 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Box,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,launchSupervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type Status,type StrataModel} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,launchSupervisorIssue,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type StarterLaunch,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
@@ -11,6 +11,7 @@ import MayaEditor,{type MayaDraft} from './MayaEditor';
 import Monitor,{canControlService} from './Monitor';
 import Runtime from './Runtime';
 import Onboarding,{type SetupDestination} from './Onboarding';
+import {isOwnedStarterRun,starterStartIssue} from './CpuStarter';
 import OptionalIntegrations,{type IntegrationTarget} from './OptionalIntegrations';
 import {stops,TourContext,TourStop,tourProgress,type WorkspacePane} from './WorkspaceTour';
 import {prepareLaunch,runtimeIssue,type LaunchRequest,type LaunchTarget} from './launch';
@@ -41,7 +42,7 @@ export default function Dashboard(){
   const [integrationView,setIntegrationView]=useState<{activation:number;target?:IntegrationTarget}|null>(null);
   const [setupFocus,setSetupFocus]=useState<SetupDestination|'help'|'guide'|'integrations'|null>(null);
   const integrationOrigin=useRef<HTMLButtonElement|null>(null);
-  const help=useRef<HTMLButtonElement>(null),libraryAdd=useRef<HTMLButtonElement>(null),libraryScan=useRef<HTMLButtonElement>(null),workspace=useRef<HTMLDivElement>(null);
+  const help=useRef<HTMLButtonElement>(null),libraryAdd=useRef<HTMLButtonElement>(null),libraryScan=useRef<HTMLButtonElement>(null),workspace=useRef<HTMLDivElement>(null),cancelStop=useRef<HTMLButtonElement>(null);
   const [last,setLast]=useState<string|null>(remembered),[tab,setTab]=useState<WorkspacePane>('configure');
   const [tour,setTour]=useState<{index:number;returnTo:WorkspacePane}|null>(null);
   const [tourSeen,setTourSeen]=useState(()=>savedFlag(TOUR_SEEN));
@@ -127,7 +128,8 @@ export default function Dashboard(){
   const model=entry?.incompatible?.[engineId]?undefined:sources.find(m=>m.id===target);
   const waitingForEditor=!entry||!(status.data||status.error);
   const profiles=sources.filter((m):m is StrataModel=>m.engine==='strata'&&!!entry?.targets.strata?.includes(m.id));
-  async function act(fn:()=>Promise<void>){if(guard.current)return;guard.current=true;setBusy(true);setMessage('');setNotice('');try{await fn();}catch(e){setMessage(errorText(e));setAction(null);try{await status.refresh();}catch{/* error in status strip */}}finally{guard.current=false;setBusy(false);}}
+  async function withLock(fn:()=>Promise<void>){if(guard.current)return;guard.current=true;setBusy(true);setMessage('');setNotice('');try{await fn();}finally{guard.current=false;setBusy(false);}}
+  async function act(fn:()=>Promise<void>){await withLock(async()=>{try{await fn();}catch(e){setMessage(errorText(e));setAction(null);try{await status.refresh();}catch{/* error in status strip */}}});}
   const chooseModel=(id:string)=>{if(guard.current||action)return;setLast(id);remember(id);setTour(null);setTab('configure');setMessage('');setNotice('');};
   function forgetRemoved(entryId:string,modelIds:string[]){
     for(const id of modelIds)llamaDrafts.current.delete(id);
@@ -200,6 +202,46 @@ export default function Dashboard(){
     if(result.engine.state==='available')await refreshWorkspace();
     return result;
   }
+  async function prepareStarter(asset:'engine'|'model'){
+    if(action)return;
+    await withLock(async()=>{
+      const {starter}=await setup.load(`/setup/starter/${asset}`,{});
+      await refreshWorkspace();
+      if(asset==='engine'&&!starter?.engine_verified)throw new Error('LMDash could not verify the starter engine. Check setup and try again.');
+      if(asset==='model'&&!starter?.model_id)throw new Error('LMDash could not add the starter model. Check setup and try again.');
+    });
+  }
+  async function startStarter(request:StarterLaunch,port:number){
+    if(action)return;
+    await withLock(async()=>{
+      const current=(await setup.refreshCurrent()).starter?.launch;
+      if(current?.model_id!==request.model_id)throw new Error('Starter setup changed. Review the command again before starting.');
+      const issue=starterStartIssue(await status.refreshCurrent(),port);
+      if(issue)throw new Error(issue);
+      await api('/launch',request);
+      await status.refresh();
+    });
+  }
+  async function testStarter(expected_run_id:string){
+    if(action||guard.current)throw new Error('Another dashboard action is in progress.');
+    let response='';
+    await withLock(async()=>{
+      const current=await status.refreshCurrent();
+      const issue=supervisorIssue(current.supervisor);
+      if(issue)throw new Error(issue);
+      if(!isOwnedStarterRun(current.run)||current.run.run_id!==expected_run_id||current.run.state!=='ready')throw new Error(RUN_CHANGED);
+      const tested=await api<{response:string}>('/setup/starter/test',{expected_run_id});
+      if(!tested?.response?.trim())throw new Error('The starter did not return a model response.');
+      response=tested.response;
+      try{await status.refresh();}catch{/* Keep the completion for this run; it is hidden until the same run is observed. */}
+    });
+    return response;
+  }
+  function stopStarter(expectedId:string){
+    if(!guard.current&&!action&&!status.error&&isOwnedStarterRun(run)&&run.run_id===expectedId)setAction({kind:'stop',run});
+  }
+  // The guided starter has its own opt-in preview, not the draft editor's automatic one.
+  const guidedStarter=activeSetup&&!!setupData?.starter?.model_id&&setupData.starter.model_id===model?.id;
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
   const previous=connected&&!controlIssue?recoverable(run):undefined;
   function confirm(){
@@ -210,7 +252,8 @@ export default function Dashboard(){
         const target=a.target.request.engine!=='llama.cpp'?await prepareLaunch(a.target.request):a.target;
         await launch(target,a.run);return;
       }
-      const s=await (a.kind==='service'?status.refreshCurrent():status.refresh());
+      const starterStop=a.kind==='stop'&&a.run.starter===true;
+      const s=await (a.kind==='service'||starterStop?status.refreshCurrent():status.refresh());
       let notice:string;
       if(a.kind==='restore'){
         const issue=launchSupervisorIssue(s.supervisor);
@@ -220,7 +263,7 @@ export default function Dashboard(){
         await api('/restore',{expected_run_id:a.run.run_id});
         notice='Restore request submitted.';
       }else if(a.kind==='stop'){
-        if(!sameRun(a.run,s.run)||!s.run.managed||!s.run.run_id||['unknown','external'].includes(s.run.state))throw new Error(RUN_CHANGED);
+        if(!sameRun(a.run,s.run)||!s.run.managed||!s.run.run_id||['unknown','external'].includes(s.run.state)||starterStop&&!isOwnedStarterRun(s.run))throw new Error(RUN_CHANGED);
         await api('/stop',{expected_run_id:a.run.run_id});notice='Stop request submitted.';
       }else{
         const snapshot=a.service,now=s.services.find(v=>v.id===snapshot.id);
@@ -231,13 +274,14 @@ export default function Dashboard(){
         notice=`${titleCase(a.verb)} requested for ${a.service.name}.`;
       }
       setAction(null);await status.refresh();setNotice(notice);
+      if(starterStop&&showSetup)setSetupFocus('guide');
     });
   }
   return <div className={showSetup||integrationView?'app setup-open':'app'}><a className="skip" href="#workspace">Skip to workspace</a><header className="masthead"><div className="brand"><img src="/mark.svg" alt=""/><h1>LMDash</h1><span className="brand-divider"/><span className="brand-descriptor">Inference console</span></div><div className="dashboard-tools"><span className={'connection '+(connected?'connected':'')}><i/>{connected?'Connected':status.error?'Disconnected':'Connecting'}</span><div className="dashboard-help" onKeyDown={e=>{if(e.key==='Escape'&&showHelp){setShowHelp(false);help.current?.focus();}}}><button ref={help} aria-expanded={showHelp} aria-controls="dashboard-help-options" onClick={()=>setShowHelp(v=>!v)}>Help</button><div id="dashboard-help-options" className="dashboard-help-options" hidden={!showHelp}>
     <button aria-expanded={showSetup} onClick={openSetup}>Setup</button><button aria-expanded={!!integrationView} onClick={()=>openIntegrations(null)}>Optional integrations</button><button onClick={replayTour}>Replay tour</button>
     </div></div></div></header><main>
     {activeSetup&&<div hidden={!showSetup}><Onboarding startLocal={setupView==='local'} data={setupData} error={setup.error?`Could not check setup: ${setup.error}`:setup.data&&!setupData?'This version of the dashboard cannot read the setup status.':''} canScan={!!lib.data?.root} needsModelFolder={lib.data?.root===null&&!lib.error} canPreview={canSetupPreview} locked={locked}
-      onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} refreshObservation={refreshObservation} onSkip={skipSetup}/></div>}
+      visible={showSetup} refreshSetup={setup.refresh} onPrepareStarter={prepareStarter} runtime={status.error?null:status.data} onStartStarter={startStarter} onTestStarter={testStarter} onStopStarter={stopStarter} onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} refreshObservation={refreshObservation} onSkip={skipSetup}/></div>}
     {integrationView?<OptionalIntegrations key={integrationView.activation} target={integrationView.target} services={status.data?.services??[]} statusIssue={integrationIssue||(!status.data?'Waiting for service status…':'')} refreshStatus={refreshIntegrations} onClose={closeIntegrations}/>
       :!activeSetup&&(resumeSetup?!tour:invite)&&<div className={`setup-panel setup-invite${resumeSetup?' setup-resume':''}`}><p>{resumeSetup?'Return to the local model guide.':'Set up a local model or connect a server you already run.'}</p><button className="primary" onClick={openSetup}>{resumeSetup?'Resume setup':'Get started'}</button>{!resumeSetup&&!tourSeen&&!tour&&<button onClick={replayTour}>Take a tour</button>}</div>}
     <Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run)setAction({kind:'stop',run});}}/>
@@ -251,7 +295,7 @@ export default function Dashboard(){
         {waitingForEditor?<><Box/><h2>{lib.data&&!entry?'No model selected':'Waiting for the library'}</h2></>:
           <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>Launch workspace</h2></div><span className="engine-tag">{engineLabel[engineId]}</span></div>}
         <TourStop pane="configure"/>
-        {!waitingForEditor&&isLlamaModel(model)&&engine&&<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} observedPort={observedPort} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>}
+        {!waitingForEditor&&isLlamaModel(model)&&engine&&(guidedStarter?<p className="tour-stop">Review the CPU starter in Setup, or choose Preview &amp; launch there to open this workspace with editable settings.</p>:<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error?null:run} observedPort={observedPort} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>)}
         {!waitingForEditor&&model?.engine==='strata'&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
         {!waitingForEditor&&model?.engine==='maya'&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
         {!waitingForEditor&&!model&&<SetupLaunch key={`${entry.id}:${engineId}`} entry={entry} engine={engineId} status={engine} choice={engineChoice} run={run} locked={locked} refresh={lib.refresh}/>}
@@ -260,10 +304,10 @@ export default function Dashboard(){
       <Monitor services={status.data?.services} run={run} statusIssue={integrationIssue} locked={locked} onService={(service,verb)=>setAction({kind:'service',service,verb})} onSetup={openIntegrations}/>
     </div></TourContext.Provider></main>
     <footer className="app-foot"><span><Terminal/> {engineLabel[engineId]} <em>/</em> {engine?.available?engine.version||'Version unreported':'Engine unavailable'}</span><span><MonitorDot/> Local workspace</span></footer>
-    {action&&<Modal overline={action.kind==='service'?'Integration':'Managed runtime'} title={action.kind==='switch'?'Switch running model?':action.kind==='stop'?'Stop managed model?':action.kind==='restore'?'Restore previous configuration?':`${titleCase(action.verb)} ${action.service.name}?`} onClose={()=>{if(!busy)setAction(null);}}><div className="dialog-body">
+    {action&&<Modal overline={action.kind==='service'?'Integration':'Managed runtime'} title={action.kind==='switch'?'Switch running model?':action.kind==='stop'?'Stop managed model?':action.kind==='restore'?'Restore previous configuration?':`${titleCase(action.verb)} ${action.service.name}?`} initialFocus={action.kind==='stop'&&action.run.starter?cancelStop:undefined} onClose={()=>{if(!busy)setAction(null);}}><div className="dialog-body">
       {action.kind==='switch'?<><p>The current managed run will stop before the selected configuration launches.</p><div className="transition"><div><span className="kicker">Running now</span><strong>{action.run.name||action.run.run_id}</strong>{action.run.engine&&<small>{engineLabel[action.run.engine]}</small>}</div><ArrowDown/><div><span className="kicker">Replacement</span><strong>{action.target.request.name}</strong><small>Served as {action.target.servedAs}</small><small>{engineLabel[action.target.request.engine]} · 127.0.0.1:{action.target.port}</small></div></div></>
       :action.kind==='restore'?<><p>Launch the last configuration in place of the failed run. This does not change any saved presets.</p><div className="transition"><div><span className="kicker">Failed run</span><strong>{action.run.name||action.run.run_id}</strong></div><ArrowDown/><div><span className="kicker">Restore</span><strong>{action.previous.name}</strong>{action.previous.engine&&<small>{engineLabel[action.previous.engine]}</small>}<small>127.0.0.1:{action.previous.port}</small></div></div></>
       :action.kind==='stop'?<p>This stops <strong>{action.run.name||action.run.run_id}</strong> and interrupts active requests. No other service will be changed.</p>:<p>Send a <strong>{action.verb}</strong> request to the local <strong>{action.service.name}</strong> integration. No model settings will change.</p>}
       {action.kind==='service'&&integrationIssue&&<p role="status">{integrationIssue}</p>}
-      <div className="dialog-actions"><button autoFocus disabled={busy} onClick={()=>setAction(null)}>Cancel</button><button className={action.kind==='stop'||action.kind==='service'&&action.verb==='stop'?'destructive':'primary'} disabled={busy||action.kind==='service'&&!!integrationIssue} onClick={confirm}>Confirm {action.kind==='service'?action.verb:action.kind}<ArrowRight/></button></div></div></Modal>}</div>;
+      <div className="dialog-actions"><button ref={cancelStop} autoFocus disabled={busy} onClick={()=>setAction(null)}>Cancel</button><button className={action.kind==='stop'||action.kind==='service'&&action.verb==='stop'?'destructive':'primary'} disabled={busy||action.kind==='service'&&!!integrationIssue} onClick={confirm}>Confirm {action.kind==='service'?action.verb:action.kind}<ArrowRight/></button></div></div></Modal>}</div>;
 }

@@ -1,68 +1,232 @@
-import type {ReactNode} from 'react';
+import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
+import {api,errorText,launchSupervisorIssue,supervisorIssue,type Preview,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type Status} from './api';
+import {Alert} from './components';
 import ExactCommand from './ExactCommand';
+import {runtimeIssue} from './launch';
 
-const release='https://github.com/ggml-org/llama.cpp/releases';
-const build='b12359';
-const archive=`llama-${build}-bin-ubuntu-x64.tar.gz`;
-const gguf='qwen2.5-0.5b-instruct-q4_k_m.gguf';
-const model='https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF';
-const revision='9217f5db79a29953eb74d5343926648285ec7e67';
-const engineHash='0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e';
-const modelHash='74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db';
-const verify=(hash:string,file:string)=>`printf '%s  %s\\n' '${hash}' '${file}' | sha256sum --check -`;
-const installEngine=`(
-set -eu
-${verify(engineHash,archive)}
-case "\${XDG_DATA_HOME:-}" in
-  /*) data="$XDG_DATA_HOME" ;;
-  *) data="$HOME/.local/share" ;;
-esac
-mkdir -p "$data/lmdash/engines"
-tar --no-same-owner -xzf '${archive}' -C "$data/lmdash/engines"
-)`;
-const starterRequest=`curl -q --noproxy '*' --fail --silent --show-error --max-time 30 \\
-  'http://127.0.0.1:PORT/v1/chat/completions' \\
-  -H 'Content-Type: application/json' \\
-  --data-binary '${JSON.stringify({model:gguf.slice(0,-5),messages:[{role:'user',content:'Say hello in one word.'}],max_tokens:16,temperature:0,stream:false})}'`;
-
-export function StarterTest(){
-  return <details className="setup-instructions">
-    <summary>Try the pinned CPU starter after launch</summary>
-    <p>Use this only for the pinned Qwen GGUF with its default CPU starter alias. When your server is ready, replace <code>PORT</code> with the number after <code>--port</code> in the launch command. Running this sends one short request to your model on this computer.</p>
-    <ExactCommand title="Test the pinned CPU starter" command={starterRequest}/>
-    <p>Look for the answer in <code>choices[0].message.content</code>. A model list or a ready status alone is not a response.</p>
-  </details>;
-}
+const quote=(s:string)=>`'${s.replaceAll("'", "'\\''")}'`;
+const verify=({sha256,filename}:StarterAsset)=>`printf '%s  %s\\n' ${quote(sha256)} ${quote(filename)} | sha256sum --check -`;
+const size=(bytes:number)=>`${(bytes/1_000_000).toLocaleString(undefined,{maximumFractionDigits:1})} MB`;
 
 function Source({href,children}:{href:string;children:ReactNode}){
   return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
 }
 
-export function EngineRecipe(){
+export function StarterTest({model}:{model:StarterAsset}){
+  const starterRequest=`curl -q --noproxy '*' --fail --silent --show-error --max-time 30 \\
+  'http://127.0.0.1:PORT/v1/chat/completions' \\
+  -H 'Content-Type: application/json' \\
+  --data-binary ${quote(JSON.stringify({model:model.filename.replace(/\.gguf$/i,''),messages:[{role:'user',content:'Say hello in one word.'}],max_tokens:16,temperature:0,stream:false}))}`;
+  return <details className="setup-instructions">
+    <summary>Try the pinned CPU starter after launch</summary>
+    <p>Use this only for the pinned GGUF with its default CPU starter alias. When your server is ready, replace <code>PORT</code> with the number after <code>--port</code> in the launch command. Running this sends one short request to your model on this computer.</p>
+    <ExactCommand title="Test the pinned CPU starter" command={starterRequest}/>
+    <p>Look for the answer in <code>choices[0].message.content</code>. A model list or a ready status alone is not a response.</p>
+  </details>;
+}
+
+function EngineRecipe({engine}:{engine:StarterAsset}){
+  const installEngine=`(
+set -eu
+${verify(engine)}
+case "\${XDG_DATA_HOME:-}" in
+  /*) data="$XDG_DATA_HOME" ;;
+  *) data="$HOME/.local/share" ;;
+esac
+mkdir -p "$data/lmdash/engines"
+tar --no-same-owner -xzf ${quote(engine.filename)} -C "$data/lmdash/engines"
+)`;
   return <>
-    <p>For Ubuntu 24.04 on a 64-bit Intel or AMD computer, use the tested CPU build. No GPU driver is needed.</p>
-    <p><Source href={`${release}/download/${build}/${archive}`}>Download llama.cpp {build}</Source> (MIT; 23.3 MB download, 58.7 MB unpacked). Install <code>libgomp1</code> with Ubuntu’s package manager if it is missing.</p>
+    <p><Source href={engine.url}>Download llama.cpp {engine.revision}</Source> ({engine.license}; {size(engine.size)}). Install <code>libgomp1</code> with Ubuntu’s package manager if it is missing.</p>
     <details className="setup-instructions">
       <summary>Terminal instructions to check and unpack the download</summary>
       <p>Open a terminal in the folder containing the archive (usually <code>~/Downloads</code>). If <code>libgomp1</code> is missing, run <code>sudo apt install libgomp1</code>, then run the command below. It verifies the download before unpacking the whole build.</p>
       <ExactCommand title="Check and unpack llama.cpp" command={installEngine}/>
-      <p>Leave the bundled libraries beside <code>llama-server</code> in <code>~/.local/share/lmdash/engines/llama-b12359/</code> (or under your XDG data folder). Return here and choose <strong>Check again</strong>.</p>
+      <p>Leave the bundled libraries beside <code>llama-server</code> in <code>~/.local/share/lmdash/engines/llama-{engine.revision}/</code> (or under your XDG data folder). Return here and choose <strong>Check again</strong>.</p>
     </details>
-    <p>For other builds or platforms, see the <Source href="https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md">official llama.cpp install instructions</Source>.</p>
   </>;
 }
 
-export function ModelRecipe(){
+function ModelRecipe({model}:{model:StarterAsset}){
   return <>
-    <p><Source href={`${model}/resolve/${revision}/${gguf}?download=true`}>Download the starter GGUF</Source> from <Source href={`${model}/tree/${revision}`}>Qwen on Hugging Face</Source>: <code>{gguf}</code> (491,400,032 bytes; Apache-2.0). It’s a single-file model for text chat.</p>
+    <p><Source href={model.url}>Download the starter GGUF</Source> from <Source href={model.source_url}>the publisher</Source>: <code>{model.filename}</code> ({model.size.toLocaleString()} bytes; {model.license}). Save it in a local folder, then add its path to the Model library.</p>
     <p>A short CPU inference test peaked at about 680 MiB and passed with 2 GiB and 4 GiB inference limits, without swap. This is not a whole-system RAM requirement; allow more room for your desktop and other apps.</p>
     <details className="setup-instructions">
       <summary>Check the model download</summary>
       <p>Run this in the folder where you saved the file:</p>
-      <ExactCommand title="Check the GGUF download" command={verify(modelHash,gguf)}/>
+      <ExactCommand title="Check the GGUF download" command={verify(model)}/>
     </details>
-    <p>Save the GGUF in any local folder, then add its path. LMDash leaves the file where it is. For a split model, put every part (shard) in the same folder. A vision projector is an attachment, not the model file.</p>
-    <StarterTest/>
-    <p>Other models: <Source href="https://huggingface.co/docs/hub/gguf-llamacpp">Hugging Face’s llama.cpp guide</Source>.</p>
+    <StarterTest model={model}/>
   </>;
+}
+
+const activeJob=(job:StarterJob|null|undefined)=>job?.state==='downloading'||job?.state==='cancelling';
+export function starterStartIssue(runtime:Status|null,port?:number){
+  const managerIssue=launchSupervisorIssue(runtime?.supervisor);
+  if(managerIssue)return managerIssue;
+  if(!runtime||runtime.run.state==='unknown')return 'Wait for the dashboard to check the runtime.';
+  if(runtime.run.managed)return 'Stop the current managed model before starting the CPU starter.';
+  return port===undefined?'':runtimeIssue(runtime.run,port,'llama.cpp',runtime.observation?.port);
+}
+export function isOwnedStarterRun(run:Run|null|undefined):run is Run&{run_id:string;starter:true}{
+  return run?.starter===true&&run.managed&&!!run.run_id&&run.state!=='unknown'&&run.state!=='external';
+}
+
+type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string)=>Promise<string>;onStop:(id:string)=>void};
+type Review={request:StarterLaunch;command:string;port:number};
+type Action='download'|'cancel'|'engine'|'model'|'review'|'start'|'test';
+
+export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepare,runtime,onStart,onTest,onStop}:Props){
+  const {engine,model}=starter;
+  const [job,setJob]=useState<StarterJob|null|undefined>(),[retry,setRetry]=useState(0);
+  const [jobIssue,setJobIssue]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState<Action|null>(null);
+  const [review,setReview]=useState<Review|null>(null);
+  const [completion,setCompletion]=useState<{id:string;response?:string;issue?:string}|null>(null);
+  const observedSession=useRef<{id:string}|null>(null);
+  const guard=useRef(false),epoch=useRef(0);
+  const active=activeJob(job),downloaded=starter.engine_downloaded&&starter.model_downloaded;
+  const run=isOwnedStarterRun(runtime?.run)?runtime.run:null;
+  const runId=run?.run_id??null;
+  const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
+
+  useLayoutEffect(()=>{
+    // The backend reserves the profile during Test. A busy/unknown poll is not a run change.
+    if(knownRuntime&&(observedSession.current?.id??null)!==runId){
+      observedSession.current=runId?{id:runId}:null;
+      setCompletion(null);
+    }
+  },[knownRuntime,runId]);
+
+  useEffect(()=>{
+    if(!visible)return;
+    const controller=new AbortController(),{signal}=controller;
+    const version=epoch.current;
+    setJob(undefined);setJobIssue('');
+    void api<StarterJob|null>('/setup/starter/job',undefined,signal).then(result=>{
+      if(!signal.aborted&&version===epoch.current&&!guard.current)setJob(result);
+    }).catch(e=>{if(!signal.aborted)setJobIssue(errorText(e));});
+    return ()=>controller.abort();
+  },[visible,retry]);
+
+  useEffect(()=>{
+    if(!visible||!active)return;
+    const controller=new AbortController(),{signal}=controller;
+    let timer:ReturnType<typeof setTimeout>;
+    const tick=async()=>{
+      if(!guard.current){
+        const version=epoch.current;
+        try{
+          const result=await api<StarterJob|null>('/setup/starter/job',undefined,signal);
+          if(!signal.aborted&&version===epoch.current){setJob(result);setJobIssue('');if(!activeJob(result))return;}
+        }catch(e){if(!signal.aborted&&version===epoch.current)setJobIssue(errorText(e));}
+      }
+      if(!signal.aborted)timer=setTimeout(tick,1000);
+    };
+    timer=setTimeout(tick,1000);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[visible,active]);
+
+  useEffect(()=>{
+    if(visible&&!downloaded&&job?.state==='complete')void refreshSetup().catch(()=>{/* Setup shows the refresh error. */});
+  },[visible,downloaded,job?.state,refreshSetup]);
+
+  async function perform(action:Action,work:()=>Promise<void>){
+    if(!visible||locked||guard.current)return;
+    guard.current=true;setBusy(action);setError('');
+    try{await work();}catch(e){setError(errorText(e));}finally{guard.current=false;setBusy(null);}
+  }
+  async function changeJob(action:'download'|'cancel'){
+    if(job===undefined||(action==='cancel'?job?.state!=='downloading':active||downloaded))return;
+    await perform(action,async()=>{
+      epoch.current++;setJobIssue('');
+      const body=action==='cancel'?{job_id:job!.id}:{asset_ids:[engine.id,model.id]};
+      try{setJob(await api<StarterJob>(`/setup/starter/${action}`,body));}
+      catch(e){setRetry(n=>n+1);throw e;}
+    });
+  }
+  const engineBlocked=!starter.engine_downloaded||starter.blocked_engine||starter.engine_verified;
+  const modelBlocked=!starter.model_downloaded||!!starter.model_id;
+  const workBlocked=!visible||locked||job===undefined||active;
+  async function prepare(asset:'engine'|'model'){
+    if(workBlocked||(asset==='engine'?engineBlocked:modelBlocked))return;
+    await perform(asset,()=>onPrepare(asset));
+  }
+  const request=starter.launch;
+  const reviewed=review?.request===request?review:null;
+  const reviewBlock=starterStartIssue(runtime);
+  const startBlock=starterStartIssue(runtime,reviewed?.port);
+  async function reviewCommand(){
+    if(!request||workBlocked||reviewBlock)return;
+    await perform('review',async()=>{
+      setReview(null);
+      const result=await api<Preview&{port:number}>('/preview',request);
+      if(!result?.command?.trim()||!result.argv?.length||!Number.isInteger(result.port)||result.port<1024||result.port>65535)
+        throw new Error('The CPU starter preview is incomplete. Check setup and try again.');
+      setReview({request,command:result.command,port:result.port});
+    });
+  }
+  async function start(){
+    if(workBlocked||!reviewed||startBlock)return;
+    await perform('start',async()=>{
+      setReview(null);
+      await onStart(reviewed.request,reviewed.port);
+    });
+  }
+  const ready=run?.state==='ready';
+  const controlBlocked=!visible||locked||!!supervisorIssue(runtime?.supervisor);
+  async function test(){
+    const session=observedSession.current;
+    if(controlBlocked||!ready||!session||session.id!==runId)return;
+    await perform('test',async()=>{
+      setCompletion(null);
+      try{
+        const response=await onTest(session.id);
+        if(session===observedSession.current)setCompletion({id:session.id,response});
+      }catch(e){if(session===observedSession.current)setCompletion({id:session.id,issue:errorText(e)});}
+    });
+  }
+  return <section className="tour-stop" aria-labelledby="cpu-starter-title">
+    <h4 id="cpu-starter-title">CPU starter</h4>
+    <p>A small text model and a CPU-only engine tested on Ubuntu 24.04 (64-bit Intel or AMD). No GPU driver is needed.</p>
+    <ul className="observed-models">
+      <li><strong>Engine:</strong> <code>{engine.filename}</code> · {size(engine.size)} · {engine.license} · <Source href={engine.source_url}>Engine source</Source></li>
+      <li><strong>Model:</strong> <code>{model.filename}</code> · {size(model.size)} · {model.license} · <Source href={model.source_url}>Model source</Source></li>
+    </ul>
+    <div className="setup-actions">
+      <button className="primary" aria-disabled={locked||!!busy||job===undefined||active||downloaded} onClick={()=>void changeJob('download')}>Download CPU starter</button>
+      {active&&<button aria-disabled={locked||!!busy||job?.state==='cancelling'} onClick={()=>void changeJob('cancel')}>Cancel download</button>}
+      {job===undefined&&jobIssue&&<button onClick={()=>setRetry(n=>n+1)}>Check download status</button>}
+    </div>
+    {job&&active&&<progress aria-label="CPU starter download progress" max={job.total} value={job.received}/>}
+    <p className="setup-result" role="status">{busy==='download'?'Requesting download…':busy==='cancel'?'Requesting cancellation…':
+      busy==='engine'?'Checking starter engine compatibility…':busy==='model'?'Adding starter model…':busy==='review'?'Preparing the exact command…':busy==='start'?'Starting the CPU model…':busy==='test'?'Waiting for a model response…':job?.state==='cancelling'?'Cancelling download…':
+      job?.state==='downloading'?`Downloading · ${size(job.received)} of ${size(job.total)}`:job?.state==='complete'?'Download complete.':job?.state==='cancelled'?'Download cancelled.':
+      job===undefined&&!jobIssue?'Checking for a download…':''}</p>
+    {(jobIssue||error||job?.state==='failed')&&<Alert>{error||jobIssue||job?.error||'Download failed. Try again.'}</Alert>}
+    <p aria-live="polite">{starter.blocked_engine?'Your configured llama.cpp engine won’t be replaced. You can add the starter model and use your existing engine from the workspace.':
+      starter.engine_verified?'Starter engine verified.':starter.engine_downloaded?'Engine download ready to verify.':'Download the starter engine before verifying it.'}</p>
+    <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||engineBlocked} onClick={()=>void prepare('engine')}>Verify / Use starter engine</button></div>
+    <p aria-live="polite">{starter.model_id?'Starter model added to the library.':starter.model_downloaded?'Model file ready to add.':'Download the starter model before adding it.'}</p>
+    <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||modelBlocked} onClick={()=>void prepare('model')}>Add starter model</button></div>
+    {request&&!run&&<>
+      <p>Review the exact CPU-only launch command. LMDash starts nothing until you choose <strong>Start CPU starter</strong>.</p>
+      <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||!!reviewBlock} onClick={()=>void reviewCommand()}>Review starter command</button></div>
+      {reviewed&&<ExactCommand title="Exact CPU starter command" command={reviewed.command}/>}
+      {startBlock&&!error&&<p>{startBlock}</p>}
+      <div className="setup-actions"><button className="primary" aria-disabled={workBlocked||!!busy||!reviewed||!!startBlock} onClick={()=>void start()}>Start CPU starter</button></div>
+    </>}
+    {run&&<>
+      <p>{ready?'The starter is ready. Test sends one short prompt to the local model.':run.state==='loading'?'Loading the CPU starter…':'Check the active runtime for the starter’s current status.'}</p>
+      <div className="setup-actions">
+        <button className="primary" aria-disabled={controlBlocked||!!busy||!ready} onClick={()=>void test()}>Test starter</button>
+        <button className="destructive" aria-disabled={controlBlocked||!!busy} onClick={()=>{if(!controlBlocked&&!guard.current)onStop(run.run_id);}}>Stop starter</button>
+      </div>
+      {ready&&completion?.id===run.run_id&&(completion.issue?<Alert>{completion.issue}</Alert>:<div className="setup-result" role="status"><strong>Model response</strong><p>{completion.response}</p></div>)}
+    </>}
+    <details className="setup-instructions">
+      <summary>Advanced: manual CPU starter setup</summary>
+      <EngineRecipe engine={engine}/>
+      <ModelRecipe model={model}/>
+    </details>
+  </section>;
 }

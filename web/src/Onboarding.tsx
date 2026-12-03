@@ -1,8 +1,8 @@
 import {useLayoutEffect,useRef,useState} from 'react';
-import {api,errorText,launchSupervisorIssue,type Observation,type SetupStatus} from './api';
+import {api,errorText,launchSupervisorIssue,type Observation,type SetupStatus,type StarterLaunch,type Status} from './api';
 import {Alert} from './components';
 import {ReportedModels} from './Observation';
-import {EngineRecipe,ModelRecipe,StarterTest} from './CpuStarter';
+import CpuStarter,{StarterTest} from './CpuStarter';
 import ExactCommand from './ExactCommand';
 import LocalSetupPlan,{ModelFolderPlan} from './LocalSetupPlan';
 import './onboarding.css';
@@ -10,6 +10,8 @@ import './onboarding.css';
 export type SetupDestination='add'|'scan'|'preview';
 type Props={
   startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
+  visible:boolean; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
+  runtime:Status|null; onStartStarter:(request:StarterLaunch,port:number)=>Promise<void>; onTestStarter:(id:string)=>Promise<string>; onStopStarter:(id:string)=>void;
   refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };
@@ -71,8 +73,8 @@ function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refres
   </section>;
 }
 
-function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onCheck,onUseEngine,onJump,onConnectRoute}:
-  Pick<Props,'data'|'error'|'canScan'|'needsModelFolder'|'canPreview'|'locked'|'onCheck'|'onUseEngine'|'onJump'>&{onConnectRoute:()=>void}){
+function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visible,refreshSetup,onPrepareStarter,runtime,onStartStarter,onTestStarter,onStopStarter,onCheck,onUseEngine,onJump,onConnectRoute}:
+  Props&{onConnectRoute:()=>void}){
   const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
   const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
   useLayoutEffect(()=>{title.current?.focus();},[]);
@@ -98,6 +100,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
   return <section className="setup-route" aria-labelledby="setup-local-title">
     <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
+    {data?.starter&&<CpuStarter starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
     {data&&<ol className="setup-steps">
       <li>
         <h4>{engineReady?'Engine ready':existingEngine?'Existing engine configuration':unchecked?'Engine registered — not checked':'Get llama.cpp'}</h4>
@@ -110,8 +113,8 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
             </li>)}</ul>
           </>:!existingEngine&&<>
             {data.engine.state==='unsupported'&&<p>This engine cannot be used here. Check the build and platform before trying again.</p>}
-            {data.engine.state==='needs_input'&&<p>LMDash needs a working engine. Install the starter build or register your own.</p>}
-            <EngineRecipe/>
+            {data.engine.state==='needs_input'&&<p>LMDash needs a working llama.cpp engine.</p>}
+            <p><a href="https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md" target="_blank" rel="noopener noreferrer">Official llama.cpp install instructions</a></p>
           </>}
           <LocalSetupPlan installKind={data.install_kind} target="engine"/>
         </>}
@@ -119,7 +122,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
       <li>
         <h4>{modelReady?'Model ready':'Get a model'}</h4>
         {modelReady?<p>The library has a usable GGUF file.</p>:<>
-          <ModelRecipe/>
+          <p>Add a local GGUF in place. For a split model, put every part (shard) in the same folder. A vision projector is an attachment, not the model file. See <a href="https://huggingface.co/docs/hub/gguf-llamacpp" target="_blank" rel="noopener noreferrer">Hugging Face’s llama.cpp guide</a> for other models.</p>
           <div className="setup-actions">
             <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
             {canScan&&<button disabled={locked||busy} onClick={()=>onJump('scan')}>Scan configured folder</button>}
@@ -134,9 +137,8 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,onChe
           <>
             <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
             <div className="setup-actions"><button className="primary" disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Preview &amp; launch</button></div>
-            <StarterTest/>
           </>:<>
-            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/><StarterTest/></>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
+            {data.manual_command?<><p>Copy this command into a terminal and leave it running. When the server is ready, enter the number after <code>--port</code> on the connection screen.</p><ExactCommand title="Run in a terminal" command={data.manual_command}/>{data.starter&&<StarterTest model={data.starter.model}/>}</>:<p>Choose <strong>Check again</strong> to check for a known CPU starter and show its command. If no command appears, follow your engine’s instructions to start it on 127.0.0.1, then enter its port here.</p>}
             <div className="setup-actions"><button onClick={onConnectRoute}>Connect the server from your terminal</button></div>
           </>}
       </li>

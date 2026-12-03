@@ -1,8 +1,20 @@
 import {expect,test,type Page} from '@playwright/test';
-import {fixture,small} from './fixture';
-import type {Observation,Service,SetupStatus} from '../src/api';
+import {active,fixture,idle,small} from './fixture';
+import type {Observation,Service,SetupStatus,Starter,StarterJob,StarterLaunch} from '../src/api';
 
 const cpuPreset={id:'cpu',name:'CPU starter',options:{alias:'fixture-starter',context:2048,gpu_layers:'0',port:8222}};
+const starterManifest:Starter={
+  engine:{id:'fixture-engine',filename:'llama-b12359-bin-ubuntu-x64.tar.gz',url:'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz',source_url:'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',revision:'b12359',source_revision:'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',sha256:'0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e',size:23_311_084,license:'MIT'},
+  model:{id:'fixture-model',filename:'qwen2.5-0.5b-instruct-q4_k_m.gguf',url:'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true',source_url:'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67',revision:'9217f5db79a29953eb74d5343926648285ec7e67',sha256:'74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',size:491_400_032,license:'Apache-2.0'},
+  engine_downloaded:false,model_downloaded:false,engine_verified:false,model_id:null,blocked_engine:false,launch:null,
+};
+const starterCard=(page:Page)=>guide(page).getByRole('region',{name:'CPU starter',exact:true});
+const starterLaunch:StarterLaunch={model_id:'starter-gguf',engine:'llama.cpp',options:{},starter:true};
+const starterArgv=['/fixture/CPU starter/llama-server','-m',starterManifest.model.filename,'--host','127.0.0.1','--port','8222','-ngl','0','--device','none','--no-kv-offload','--no-op-offload','--no-mmproj','--offline'];
+const starterCommand=`cd '/fixture/CPU starter' && '${starterArgv[0]}' ${starterArgv.slice(1).join(' ')}`;
+function downloadJob(state:StarterJob['state']='downloading',received=0,error:string|null=null):StarterJob{
+  return {id:'starter-job-1',state,received,total:starterManifest.engine.size+starterManifest.model.size,error};
+}
 type IntegrationRow=Service&{mode:'observed'|'managed'|'not_connected';port:number};
 
 async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null}={}) {
@@ -11,18 +23,30 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   const requests:string[]=[];
   const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
   const libraryPosts:{path:string;body:unknown}[]=[];
+  const starterLaunchPosts:typeof setupPosts=[];
   let engineFailure:SetupStatus['engine']|null=null;
   let reviewedCommand:string|undefined;
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
   const integrations=new Map<string,Service>();
   let integrationCheck:((id:string,port:number,action:string)=>IntegrationRow)|undefined;
   let servicesBusy=false;
+  let job:ReturnType<typeof downloadJob>|null=null;
+  let starterReply:()=>Promise<string>=async()=>'Hello from the local model.';
   await page.route('**/*', async route=>{
     const request=route.request(),url=new URL(request.url());
     requests.push(`${request.method()} ${url.pathname}`);
     if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
     if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setup});
+    if(url.pathname==='/api/setup/starter/job'&&request.method()==='GET')return route.fulfill({json:job});
     if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
+    if(['POST /api/preview','POST /api/launch'].includes(`${request.method()} ${url.pathname}`)&&request.postDataJSON().starter===true){
+      starterLaunchPosts.push({path:url.pathname,body:request.postDataJSON(),marker:request.headers()['x-lmdash-request']});
+      if(url.pathname==='/api/preview')return route.fulfill({json:{argv:starterArgv,command:starterCommand,port:8222,engine:'llama.cpp'}});
+      if(dashboard.run.managed)return route.fulfill({status:409,json:{detail:'A run is already managed.'}});
+      const run={...active,state:'loading',run_id:'starter-run-1',name:'Starter CPU model',starter:true};
+      dashboard.run=run;
+      return route.fulfill({json:run});
+    }
     if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
     if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
     if(url.pathname==='/api/library/scan'&&request.method()==='POST'&&root&&!legacy){
@@ -43,6 +67,27 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.pathname.startsWith('/api/setup/')&&request.method()==='POST'){
       const body=request.postDataJSON();
       setupPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
+      if(url.pathname==='/api/setup/starter/download'){
+        job=downloadJob();
+        return route.fulfill({json:job});
+      }
+      if(url.pathname==='/api/setup/starter/cancel'){
+        job=downloadJob('cancelling',job?.received);
+        return route.fulfill({json:job});
+      }
+      if(url.pathname==='/api/setup/starter/engine'&&setup.starter){
+        setup.starter={...setup.starter,engine_verified:true};
+        setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
+        dashboard.engine.available=true;
+        return route.fulfill({json:setup});
+      }
+      if(url.pathname==='/api/setup/starter/model'&&setup.starter){
+        setup.starter={...setup.starter,model_id:'starter-gguf'};
+        setup.model={state:'available',reason:'usable_gguf'};
+        dashboard.models=[{...small,id:'starter-gguf',name:setup.starter.model.filename}];
+        return route.fulfill({json:setup});
+      }
+      if(url.pathname==='/api/setup/starter/test')return route.fulfill({json:{response:await starterReply()}});
       const selected=url.pathname.match(/^\/api\/setup\/integrations\/(comfyui|kokoro|parakeet)\/(test|connect)$/);
       if(selected&&integrationCheck){
         const [,id,action]=selected;
@@ -78,7 +123,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean})=>{dashboard.run=run;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
@@ -98,6 +143,280 @@ test('a fresh dashboard offers both routes without scanning, probing or starting
   await expect.poll(()=>requests.filter(request=>request==='GET /api/status').length).toBeGreaterThan(1);
   expect(requests.filter(request=>request.includes(' /api/')||request.startsWith('Network:')).filter(request=>
     !['GET /api/setup/status','GET /api/status','GET /api/library','GET /api/logs'].includes(request))).toEqual([]);
+});
+
+test('CPU starter shows manifest sources and sizes before an explicit mobile download',async({page})=>{
+  await page.setViewportSize({width:390,height:780});
+  const f=await setupFixture(page);
+  Object.assign(f.setup,{starter:starterManifest});
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  await expect(card.getByRole('link',{name:'Engine source'})).toHaveAttribute('href',starterManifest.engine.source_url);
+  await expect(card.getByRole('link',{name:'Model source'})).toHaveAttribute('href',starterManifest.model.source_url);
+  await expect(card).toContainText('23.3 MB');
+  await expect(card).toContainText('491.4 MB');
+  await expect(card).toContainText('Apache-2.0');
+  const reads=new Set(['GET /api/setup/status','GET /api/setup/starter/job','GET /api/status','GET /api/library','GET /api/logs']);
+  await expect.poll(()=>f.requests.filter(r=>r==='GET /api/status').length).toBeGreaterThan(1);
+  expect(f.requests.filter(r=>r.includes(' /api/')||r.startsWith('Network:')).filter(r=>!reads.has(r))).toEqual([]);
+  await guide(page).getByRole('button',{name:'Check again'}).press('Enter');
+  await expect(guide(page).getByText('Setup and model library checked.')).toBeVisible();
+  expect(f.requests.filter(r=>(r.includes(' /api/')||r.startsWith('Network:'))&&!reads.has(r))).toEqual(['POST /api/setup/recheck']);
+  const download=card.getByRole('button',{name:'Download CPU starter'});
+  await download.press('Enter');
+  await expect(card.getByRole('status')).toContainText('Downloading');
+  await expect(download).toBeDisabled();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(f.setupPosts).toEqual([
+    {path:'/api/setup/recheck',body:{},marker:'1'},
+    {path:'/api/setup/starter/download',body:{asset_ids:[starterManifest.engine.id,starterManifest.model.id]},marker:'1'},
+  ]);
+  expect(f.requests.filter(r=>r.startsWith('Network:'))).toEqual([]);
+});
+
+test('CPU starter resumes a detached download, cancels its exact job and stops polling',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest};
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  const download=card.getByRole('button',{name:'Download CPU starter'});
+  const cancel=card.getByRole('button',{name:'Cancel download'});
+  const reads=()=>f.requests.filter(r=>r==='GET /api/setup/starter/job').length;
+  await download.press('Enter');
+  await expect(card.getByRole('status')).toContainText('Downloading');
+  await guide(page).getByRole('button',{name:'Connect a running server'}).press('Enter');
+  const detached=reads();
+  f.setJob(downloadJob('downloading',31_000_000));
+  await page.clock.runFor(4000);
+  expect(reads()).toBe(detached);
+  await local(page);
+  await expect(card.getByRole('progressbar',{name:'CPU starter download progress'})).toHaveAttribute('value','31000000');
+  await cancel.press('Space');
+  await expect(card.getByRole('status')).toContainText('Cancelling');
+  await expect(cancel).toBeDisabled();
+  expect(f.setupPosts.at(-1)).toEqual({path:'/api/setup/starter/cancel',body:{job_id:'starter-job-1'},marker:'1'});
+  f.setJob(downloadJob('cancelled'));
+  await page.clock.runFor(2500);
+  await expect(card.getByRole('status')).toContainText('Download cancelled');
+  const settled=reads();
+  await page.clock.runFor(4000);
+  expect(reads()).toBe(settled);
+  await expect(download).toBeEnabled();
+  expect(f.setupPosts).toHaveLength(2);
+});
+
+test('CPU starter reports a failed download and only retries with explicit approval',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest};
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  await card.getByRole('button',{name:'Download CPU starter'}).press('Enter');
+  await expect(card.getByRole('status')).toContainText('Downloading');
+  f.setJob(downloadJob('failed',0,'Checksum mismatch.'));
+  await expect(card.getByRole('alert')).toContainText('Checksum mismatch.');
+  expect(f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/starter/download']);
+  await card.getByRole('button',{name:'Download CPU starter'}).press('Enter');
+  await expect(card.getByRole('status')).toContainText('Downloading');
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};
+  f.setJob(downloadJob('complete',downloadJob().total));
+  await expect(card.getByRole('status')).toContainText('Download complete');
+  await expect(card.getByText(/Engine download ready to verify/)).toBeVisible();
+  expect(f.setupPosts.map(p=>p.path)).toEqual(Array(2).fill('/api/setup/starter/download'));
+});
+
+test('CPU starter verifies the engine and adds the model only by separate approval',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  const verify=card.getByRole('button',{name:'Verify / Use starter engine'});
+  const add=card.getByRole('button',{name:'Add starter model'});
+  await expect(verify).toBeEnabled();
+  await expect(add).toBeEnabled();
+  expect(f.setupPosts).toEqual([]);
+  await verify.press('Enter');
+  await expect(card.getByText('Starter engine verified.',{exact:true})).toBeVisible();
+  await expect(verify).toBeDisabled();
+  expect(f.setupPosts).toEqual([{path:'/api/setup/starter/engine',body:{},marker:'1'}]);
+  await add.press('Enter');
+  await expect(card.getByText('Starter model added to the library.',{exact:true})).toBeVisible();
+  await expect(page.getByRole('region',{name:'Model library'}).getByText(starterManifest.model.filename,{exact:true}).first()).toBeVisible();
+  await expect(add).toBeDisabled();
+  await guide(page).getByRole('button',{name:'Check again'}).press('Enter');
+  await expect(guide(page).getByText('Setup and model library checked.')).toBeVisible();
+  expect(f.setupPosts).toEqual([
+    {path:'/api/setup/starter/engine',body:{},marker:'1'},
+    {path:'/api/setup/starter/model',body:{},marker:'1'},
+    {path:'/api/setup/recheck',body:{},marker:'1'},
+  ]);
+  expect(f.requests.filter(r=>/^POST \/api\/(preview|launch|stop)$/.test(r))).toEqual([]);
+});
+
+test('CPU starter cannot replace a custom engine',async({page})=>{
+  const f=await setupFixture(page,{engine:true});
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true,blocked_engine:true};
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  await expect(card.getByText(/configured llama.cpp engine won’t be replaced/)).toBeVisible();
+  await expect(card.getByRole('button',{name:'Verify / Use starter engine'})).toBeDisabled();
+  await expect(card.getByRole('button',{name:'Add starter model'})).toBeEnabled();
+  expect(f.setupPosts).toEqual([]);
+});
+
+test('CPU starter reviews the exact command before submitting an unchanged Start request',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true,engine_verified:true,model_id:starterLaunch.model_id,launch:starterLaunch};
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  const review=card.getByRole('button',{name:'Review starter command'});
+  const start=card.getByRole('button',{name:'Start CPU starter'});
+  await expect(start).toBeDisabled();
+  await guide(page).getByRole('button',{name:'Check again'}).press('Enter');
+  await expect(guide(page).getByText('Setup and model library checked.')).toBeVisible();
+  expect(f.starterLaunchPosts).toEqual([]);
+  await review.press('Enter');
+  await expect(card.locator('pre:visible')).toHaveText(starterCommand);
+  await expect(start).toBeEnabled();
+  expect(f.starterLaunchPosts).toEqual([{path:'/api/preview',body:starterLaunch,marker:'1'}]);
+  await start.press('Space');
+  await expect(page.getByRole('region',{name:'Active runtime'}).getByRole('heading',{name:'Starter CPU model'})).toBeVisible();
+  expect(f.starterLaunchPosts).toEqual(['/api/preview','/api/launch'].map(path=>({path,body:starterLaunch,marker:'1'})));
+  expect(f.dashboard.posts).toEqual([]);
+});
+
+test('CPU starter Start refuses a run that became managed after review without switching it',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true,engine_verified:true,model_id:starterLaunch.model_id,launch:starterLaunch};
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  await card.getByRole('button',{name:'Review starter command'}).press('Enter');
+  await expect(card.locator('pre:visible')).toHaveText(starterCommand);
+  f.dashboard.run={...active};
+  await card.getByRole('button',{name:'Start CPU starter'}).press('Enter');
+  await expect(card.getByText(/Stop the current managed model before starting the CPU starter/).first()).toBeVisible();
+  expect(f.starterLaunchPosts.map(p=>p.path)).toEqual(['/api/preview']);
+  expect(f.dashboard.posts).toEqual([]);
+  f.dashboard.run={...idle};
+});
+
+test('CPU starter tests only an owned ready run and stops the exact run by confirmation',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
+  const starterRun={...active,name:'Starter CPU model',run_id:'starter-ready-1',starter:true};
+  f.setRun({...starterRun,state:'loading'});
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  const tryModel=card.getByRole('button',{name:'Test starter'});
+  const stop=card.getByRole('button',{name:'Stop starter'});
+  await expect(tryModel).toBeDisabled();
+  await expect(stop).toBeEnabled();
+  expect(f.setupPosts).toEqual([]);
+  f.setRun(starterRun);
+  await page.clock.runFor(2600);
+  await expect(tryModel).toBeEnabled();
+  await tryModel.press('Enter');
+  await expect(card.getByText('Hello from the local model.',{exact:true})).toBeVisible();
+  expect(f.setupPosts).toEqual([{path:'/api/setup/starter/test',body:{expected_run_id:'starter-ready-1'},marker:'1'}]);
+  await stop.press('Space');
+  const dialog=page.getByRole('dialog',{name:'Stop managed model?'});
+  await expect(dialog.getByRole('button',{name:'Cancel'})).toBeFocused();
+  expect(f.dashboard.posts).toEqual([]);
+  await dialog.getByRole('button',{name:'Confirm stop'}).press('Enter');
+  await expect(page.getByRole('heading',{name:'No model running'})).toBeVisible();
+  await expect(card.getByText('Hello from the local model.',{exact:true})).toHaveCount(0);
+  await expect(stop).toHaveCount(0);
+  await expect(guide(page).getByRole('heading',{name:'Get started'})).toBeFocused();
+  expect(f.dashboard.posts).toEqual([{url:'/stop',data:{expected_run_id:'starter-ready-1'},marker:'1',content:'application/json'}]);
+});
+
+test('CPU starter keeps a slow response through unknown status only for the same run',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
+  const starterRun={...active,run_id:'starter-original',starter:true};
+  f.setRun(starterRun);
+  let settle!:(response:string)=>void;
+  const pending=new Promise<string>(resolve=>{settle=resolve;});
+  f.setStarterReply(()=>pending);
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  try{
+    await page.goto('/');
+    await open(page);
+    await local(page);
+    const card=starterCard(page);
+    const tryModel=card.getByRole('button',{name:'Test starter'});
+    await expect(tryModel).toBeEnabled();
+    await tryModel.press('Enter');
+    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:'starter-original'}]);
+    f.setRun({...idle,state:'unknown'});
+    await page.clock.runFor(2600);
+    await expect(page.getByRole('heading',{name:'Runtime unverified'})).toBeVisible();
+    const reply=page.waitForResponse('**/api/setup/starter/test');
+    settle('Slow same-run response.');
+    await (await reply).finished();
+    await expect(card.getByText('Slow same-run response.',{exact:true})).toHaveCount(0);
+    f.setRun(starterRun);
+    await page.clock.runFor(2600);
+    await expect(card.getByText('Slow same-run response.',{exact:true})).toBeVisible();
+    f.setRun({...starterRun,run_id:'starter-new'});
+    await page.clock.runFor(2600);
+    await expect(card.getByText('Slow same-run response.',{exact:true})).toHaveCount(0);
+    await expect(tryModel).toBeEnabled();
+  }finally{settle('Slow same-run response.');}
+});
+
+test('CPU starter discards an in-flight completion after the run identity changes',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
+  f.setRun({...active,run_id:'starter-old',starter:true});
+  let settle!:(response:string)=>void;
+  const pending=new Promise<string>(resolve=>{settle=resolve;});
+  f.setStarterReply(()=>pending);
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  try{
+    await page.goto('/');
+    await open(page);
+    await local(page);
+    const card=starterCard(page);
+    const tryModel=card.getByRole('button',{name:'Test starter'});
+    await expect(tryModel).toBeEnabled();
+    await tryModel.press('Enter');
+    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:'starter-old'}]);
+    f.setRun({...active,run_id:'unrelated-current',name:'Unrelated server'});
+    await page.clock.runFor(2600);
+    await expect(page.getByRole('heading',{name:'Unrelated server'})).toBeVisible();
+    await expect(tryModel).toHaveCount(0);
+    const reply=page.waitForResponse('**/api/setup/starter/test');
+    settle('Stale model response.');
+    await (await reply).finished();
+    f.setRun({...active,run_id:'starter-new',starter:true});
+    await page.clock.runFor(2600);
+    await expect(tryModel).toBeEnabled();
+    await expect(card.getByText('Stale model response.',{exact:true})).toHaveCount(0);
+  }finally{settle('Stale model response.');}
 });
 
 test('existing users open Setup on demand and can skip and resume using the keyboard',async({page})=>{
@@ -266,6 +585,7 @@ test('can save an empty model list without marking onboarding as verified',async
 
 test('guides a missing engine and missing model independently, with pinned CPU starter links',async({page})=>{
   const f=await setupFixture(page);
+  Object.assign(f.setup,{starter:starterManifest});
   await page.goto('/');
   await open(page);
   await local(page);
@@ -273,6 +593,7 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await expect(setup.getByRole('heading',{name:'Run a model on this computer'})).toBeFocused();
   await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
   await expect(setup.getByRole('heading',{name:'Get a model'})).toBeVisible();
+  await setup.getByText('Advanced: manual CPU starter setup',{exact:true}).press('Enter');
   await expect(setup.getByText(/2 GiB and 4 GiB/)).toBeVisible();
   await expect(setup.getByText(/not a whole-system RAM requirement/)).toBeVisible();
   const tryStarter=setup.getByText('Try the pinned CPU starter after launch',{exact:true});
@@ -285,6 +606,7 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
   await expect(command('Check and unpack llama.cpp')).toContainText('0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e');
   await expect(command('Check and unpack llama.cpp')).toContainText('tar --no-same-owner -xzf');
+  await expect(setup.getByText('~/.local/share/lmdash/engines/llama-b12359/',{exact:true})).toBeVisible();
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
   await setup.getByText('Check the model download',{exact:true}).click();
   await expect(command('Check the GGUF download')).toContainText('74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db');
