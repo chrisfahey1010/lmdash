@@ -165,6 +165,7 @@ test('CPU starter shows manifest sources and sizes before an explicit mobile dow
   await expect(guide(page).getByText('Setup and model library checked.')).toBeVisible();
   expect(f.requests.filter(r=>(r.includes(' /api/')||r.startsWith('Network:'))&&!reads.has(r))).toEqual(['POST /api/setup/recheck']);
   const download=card.getByRole('button',{name:'Download CPU starter'});
+  await expect(download).toBeEnabled();
   await download.press('Enter');
   await expect(card.getByRole('status')).toContainText('Downloading');
   await expect(download).toBeDisabled();
@@ -188,6 +189,8 @@ test('CPU starter resumes a detached download, cancels its exact job and stops p
   const download=card.getByRole('button',{name:'Download CPU starter'});
   const cancel=card.getByRole('button',{name:'Cancel download'});
   const reads=()=>f.requests.filter(r=>r==='GET /api/setup/starter/job').length;
+  // Keyboard press does not wait for the initial asynchronous job lookup.
+  await expect(download).toBeEnabled();
   await download.press('Enter');
   await expect(card.getByRole('status')).toContainText('Downloading');
   await guide(page).getByRole('button',{name:'Connect a running server'}).press('Enter');
@@ -218,12 +221,15 @@ test('CPU starter reports a failed download and only retries with explicit appro
   await open(page);
   await local(page);
   const card=starterCard(page);
-  await card.getByRole('button',{name:'Download CPU starter'}).press('Enter');
+  const download=card.getByRole('button',{name:'Download CPU starter'});
+  await expect(download).toBeEnabled();
+  await download.press('Enter');
   await expect(card.getByRole('status')).toContainText('Downloading');
   f.setJob(downloadJob('failed',0,'Checksum mismatch.'));
   await expect(card.getByRole('alert')).toContainText('Checksum mismatch.');
   expect(f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/starter/download']);
-  await card.getByRole('button',{name:'Download CPU starter'}).press('Enter');
+  await expect(download).toBeEnabled();
+  await download.press('Enter');
   await expect(card.getByRole('status')).toContainText('Downloading');
   f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};
   f.setJob(downloadJob('complete',downloadJob().total));
