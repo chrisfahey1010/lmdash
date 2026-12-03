@@ -5,27 +5,43 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Candidate label, e.g. v0.1.0-rc.1 (does not create a tag)'
-        type: string
-        required: true
 
-# Produce workflow artifacts only. Publication requires a separate decision.
+# No release writes. Only a reviewed tag push can produce a publishable candidate;
+# PRs and manual rehearsals always use CI-only labels.
 permissions:
   contents: read
 
 jobs:
   linux-amd64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Identify the exact candidate
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit=$(git rev-parse HEAD)
+          test "$commit" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=$GITHUB_REF_NAME
+            [[ "$tag" != *-ci && "$tag" != *-ci.* ]]
+            test "$commit" = "$(git rev-parse --verify "refs/tags/$tag^{commit}")"
+          else
+            version=$(/usr/bin/python3.12 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+            tag="v${version}-ci.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ && ${#tag} -le 48 ]]
+          printf 'tag=%s\ncommit=%s\n' "$tag" "$commit" >> "$GITHUB_OUTPUT"
+          printf 'deb=lmdash-%s-ubuntu24.04-amd64.deb\ntarball=lmdash-%s-linux-x86_64.tar.gz\n' \
+            "$tag" "$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '22'
+          node-version: '22.23.4'
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: astral-sh/setup-uv@681c641aba71e4a1c380be3ab5e12ad51f415867 # v7.1.6
@@ -34,44 +50,87 @@ jobs:
           enable-cache: false
       - name: Build locked frontend and prepare tests
         run: |
-          uv sync --locked --python /usr/bin/python3 --no-python-downloads
+          uv sync --locked --python /usr/bin/python3.12 --no-python-downloads
           npm --prefix web ci --no-audit --no-fund
           npm --prefix web run build
       - name: Backend and installer tests
-        run: .venv/bin/pytest -q
+        run: env -u PYTHONPATH .venv/bin/python -m pytest -q
       - name: Browser tests
         working-directory: web
         run: |
-          npm exec playwright install --with-deps chromium
-          npm exec playwright test
+          npm exec -- playwright install --with-deps chromium
+          CHROME_BIN=$(node -p 'require("playwright").chromium.executablePath()')
+          test -x "$CHROME_BIN"
+          export CHROME_BIN
+          printf 'CHROME_BIN=%s\n' "$CHROME_BIN" >> "$GITHUB_ENV"
+          npm exec -- playwright test
       - name: Verify the production API and built UI together
         env:
           LMDASH_BROWSER_SMOKE: '1'
         run: |
-          .venv/bin/pytest -qs tests/test_onboarding.py::test_blank_profile_starts_without_scanning_or_probing \
+          env -u PYTHONPATH .venv/bin/python -m pytest -qs \
+            tests/test_onboarding.py::test_blank_profile_starts_without_scanning_or_probing \
             tests/test_onboarding.py::test_source_setup_uses_checkout_cli
-      - name: Build and verify candidate
-        env:
-          CANDIDATE_TAG: ${{ inputs.tag || github.ref_name }}
+      - name: Prepare desktop validation tool
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-            CANDIDATE_TAG="v${version}-ci.${GITHUB_RUN_ID}"
-          else
-            test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+          if ! command -v desktop-file-validate >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --no-install-recommends -y desktop-file-utils
           fi
-          python3 packaging/build_release.py --tag "$CANDIDATE_TAG" --output-dir "$RUNNER_TEMP/lmdash-release"
-          cd "$RUNNER_TEMP/lmdash-release"
-          sha256sum --check --strict ./*.tar.gz.sha256
-      - name: Install and exercise the exact artifact
+      - name: Build and compare both formats, keeping the first build
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ steps.candidate.outputs.tag }}
+          CANDIDATE_COMMIT: ${{ steps.candidate.outputs.commit }}
+          DEB: ${{ steps.candidate.outputs.deb }}
+          TARBALL: ${{ steps.candidate.outputs.tarball }}
         run: |
-          files=("$RUNNER_TEMP/lmdash-release/"*.tar.gz)
-          test "${#files[@]}" -eq 1
-          LMDASH_RELEASE_ARCHIVE="${files[0]}" .venv/bin/pytest -qs tests/test_release.py::test_install_open_doctor_and_uninstall_candidate
+          set -euo pipefail
+          for output in "$RUNNER_TEMP/lmdash-release" "$RUNNER_TEMP/lmdash-repro"; do
+            /usr/bin/python3.12 -I -B -S packaging/build_release.py --tag "$CANDIDATE_TAG" --output-dir "$output"
+            /usr/bin/python3.12 -I -B -S packaging/build_deb.py --tag "$CANDIDATE_TAG" --output-dir "$output"
+          done
+          for file in "$DEB" "$DEB.sha256" "$TARBALL" "$TARBALL.sha256"; do
+            cmp "$RUNNER_TEMP/lmdash-release/$file" "$RUNNER_TEMP/lmdash-repro/$file"
+          done
+          cd "$RUNNER_TEMP/lmdash-release"
+          sha256sum --check --strict -- "$DEB.sha256" "$TARBALL.sha256"
+          tar -xOzf "$TARBALL" "${TARBALL%.tar.gz}/release.json" > "$TARBALL.manifest.json"
+          dpkg-deb --fsys-tarfile "$DEB" | tar -xOf - ./usr/lib/lmdash/desktop-build.json > "$DEB.manifest.json"
+          for manifest in "$DEB.manifest.json" "$TARBALL.manifest.json"; do
+            jq -e --arg tag "$CANDIDATE_TAG" --arg commit "$CANDIDATE_COMMIT" \
+              '.tag == $tag and .source_revision == $commit' "$manifest" >/dev/null
+          done
+      - name: Exercise the exact candidate files
+        shell: bash
+        env:
+          DEB: ${{ steps.candidate.outputs.deb }}
+          TARBALL: ${{ steps.candidate.outputs.tarball }}
+          LMDASH_DEB_REAL_WHEELS: '1'
+        run: |
+          set -euo pipefail
+          export LMDASH_RELEASE_ARCHIVE="$RUNNER_TEMP/lmdash-release/$TARBALL"
+          export LMDASH_RELEASE_DEB="$RUNNER_TEMP/lmdash-release/$DEB"
+          env -u PYTHONPATH .venv/bin/python -m pytest -qs \
+            tests/test_deb.py::test_deb_refuses_a_real_wheel_without_a_matching_hash \
+            tests/test_deb.py::test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui \
+            tests/test_release.py::test_install_open_doctor_and_uninstall_candidate
+          cd "$RUNNER_TEMP/lmdash-release"
+          sha256sum --check --strict -- "$DEB.sha256" "$TARBALL.sha256"
+          printf '### Candidate assets (not a publication)\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+          sha256sum -- "$DEB" "$DEB.sha256" "$DEB.manifest.json" "$TARBALL" "$TARBALL.sha256" \
+            "$TARBALL.manifest.json" >> "$GITHUB_STEP_SUMMARY"
+          printf '\x60\x60\x60\n' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: lmdash-linux-amd64
+          name: lmdash-${{ steps.candidate.outputs.tag }}-linux-amd64-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/lmdash-release/*.tar.gz
-            ${{ runner.temp }}/lmdash-release/*.tar.gz.sha256
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.deb }}
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.deb }}.sha256
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.deb }}.manifest.json
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.tarball }}
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.tarball }}.sha256
+            ${{ runner.temp }}/lmdash-release/${{ steps.candidate.outputs.tarball }}.manifest.json
           if-no-files-found: error
+          compression-level: 0
+          retention-days: 30

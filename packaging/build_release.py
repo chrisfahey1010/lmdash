@@ -21,7 +21,8 @@ REVISION = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
 ASSET = re.compile(r'/assets/index-[A-Za-z0-9_-]{8}\.(js|css)')
 # New modules/public assets must be reviewed and added here explicitly.
 APP_FILES = (
-    'install.py', 'pyproject.toml', 'uv.lock', 'README.md', 'SETUP.md', 'examples/config.example.toml',
+    'install.py', 'pyproject.toml', 'uv.lock', 'README.md', 'SETUP.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
+    'examples/config.example.toml',
     'packaging/install_user.py', 'packaging/lmdash.svg',
     'lmdash/__init__.py', 'lmdash/__main__.py', 'lmdash/_listener_metadata.py', 'lmdash/adapters.py',
     'lmdash/api.py', 'lmdash/endpoints.py', 'lmdash/engine.py', 'lmdash/library.py', 'lmdash/locks.py',

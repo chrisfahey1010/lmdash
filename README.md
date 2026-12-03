@@ -4,15 +4,17 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 ## Open it
 
-Install LMDash, open the dashboard, and choose **Get started**. You don't need an AI agent, a model, or an inference engine. Choose **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to the guide from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
+See [Ubuntu download and installation instructions](https://lmdash.org/#install) for current availability, release notes, checksums, and the exact terminal fallback. If no installer is listed, use the source instructions below.
+
+Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
 
 ### Ubuntu desktop package lifecycle
 
-For a qualified `.deb` candidate on Ubuntu 24.04 (64-bit Intel/AMD), verify the downloaded checksum, open the package from Files in App Center, and authorize installation. Then open **LMDash** from the app menu. Installing requires administrator approval; opening and using LMDash does not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
+On Ubuntu 24.04 (64-bit Intel/AMD), open the downloaded `.deb` from Files in App Center and authorize installation. Then find **LMDash** in the app menu. Installing and removing require administrator approval; opening and using LMDash do not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
 
 Before updating, rolling back, or removing the package, stop your managed model in LMDash, then right-click the packaged **LMDash** icon in the app menu and choose **Quit LMDash**. The terminal equivalent is `/usr/bin/lmdash quit`. Quit refuses an active or unresolved managed run. If you installed an update without quitting and Open reports an older dashboard, return to the existing dashboard tab, stop its managed model, quit the packaged dashboard, and reopen from the app menu. Hot updates are not supported.
 
-Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded candidate, use `sudo apt install ./<downloaded-candidate>.deb`, replacing the placeholder with the actual filename. Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
+Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded package, copy the version-specific APT command from the [download instructions](https://lmdash.org/#install). Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
 
 Removing the `.deb` removes only package files. It leaves your settings, catalog, presets, models, engines, and source or tarball desktop registrations alone. Use the same profile only sequentially, with the previous instance closed. For side-by-side testing, use separate absolute XDG config, data, and state directories and separate dashboard and inference ports. A menu-opened package uses the desktop session's profile, not overrides from an unrelated terminal.
 
@@ -20,16 +22,17 @@ If the package won't open, run `/usr/bin/lmdash open --no-browser` from your des
 
 ### Install a Linux release candidate
 
-The tarball candidate targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
+Use the no-admin tarball if it is listed in the [download instructions](https://lmdash.org/#install), or if a maintainer has given you a candidate and its verified checksum. It targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
 
-From a trusted source, get the candidate `.tar.gz` and its matching `.sha256` file. In their download directory, use the actual candidate filenames in place of this example. Continue only if the checksum passes:
+Download the `.tar.gz` and its matching `.sha256` file into the same directory. In that directory, replace the value of `bundle` below with the filename you downloaded. The checksum command must succeed before extraction:
 
 ```sh
 (
   set -e
-  sha256sum --check --strict lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz.sha256
-  tar -xzf lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz
-  cd lmdash-v0.1.0-rc.1-linux-x86_64
+  bundle='PUT-THE-EXACT-DOWNLOADED-FILENAME-HERE.tar.gz'
+  sha256sum --check --strict -- "$bundle.sha256"
+  tar -xzf "$bundle"
+  cd "${bundle%.tar.gz}"
   python3.12 install.py install
 )
 ```
@@ -135,15 +138,16 @@ LMDASH_BROWSER_SMOKE=1 .venv/bin/pytest -qs tests/test_onboarding.py::test_blank
 
 ### Build a release candidate
 
-Use a clean, isolated checkout of the reviewed commit. Build the assets immediately before packaging; the builder does not run npm itself.
+Use a clean, isolated checkout of the reviewed commit on Ubuntu 24.04 amd64. Build the web assets once; both builders use that same Vite output. The `.deb` builder needs `uv` and Ubuntu's system Python 3.12.
 
 ```sh
 npm --prefix web ci
 npm --prefix web run build
 python3.12 packaging/build_release.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
+python3.12 -I -B -S packaging/build_deb.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
 ```
 
-The archive includes its source commit and a file inventory with SHA-256 hashes. The separate `.sha256` file is used to check the downloaded archive before extraction. GitHub Actions builds, tests, and uploads workflow artifacts; it does not publish a GitHub Release. A public release requires a separate audit and licensing decision.
+Both packages include their source commit, a file inventory with SHA-256 hashes, and the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Check the separate `.sha256` file before extracting or installing. CI exercises both built artifacts and archives them with their checksums and manifests; it does not publish a GitHub Release. Follow the [maintainer release procedure](https://github.com/chrisfahey1010/lmdash/blob/main/RELEASING.md) for qualification and separate publication approval.
 
 ## Remove source-checkout desktop integration
 

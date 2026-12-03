@@ -35,7 +35,7 @@ def candidate_source(tmp_path):
     source.mkdir()
     for name in ('lmdash', 'packaging', 'examples', 'web/dist', 'web/public'):
         shutil.copytree(ROOT / name, source / name, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-    for name in ('pyproject.toml', 'uv.lock', 'README.md', 'SETUP.md'):
+    for name in ('pyproject.toml', 'uv.lock', 'README.md', 'SETUP.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'):
         shutil.copyfile(ROOT / name, source / name)
     (source / 'install.py').write_text('# Stand-in for the builder unit test only\n')
     return source
@@ -45,6 +45,19 @@ def build_export(source, output):
     revision = run('git', 'rev-parse', 'HEAD').stdout.strip()
     return run(sys.executable, source / 'packaging/build_release.py', '--tag', TAG,
                '--output-dir', output, '--revision', revision, cwd=source)
+
+
+def test_dashboard_notice_inventory_matches_the_lock():
+    lock = json.loads((ROOT / 'web/package-lock.json').read_text())['packages']
+    runtime = {path.removeprefix('node_modules/'): info['version']
+               for path, info in lock.items() if path and not info.get('dev')}
+    # Vite is a development dependency but emits the modulepreload polyfill and
+    # CommonJS helpers into the published dashboard JS.
+    runtime['vite'] = lock['node_modules/vite']['version']
+    lines = (ROOT / 'THIRD_PARTY_NOTICES.md').read_text().splitlines()
+    recorded = dict(line.removeprefix('| npm:').removesuffix(' |').split(' | ')
+                    for line in lines if line.startswith('| npm:'))
+    assert recorded == runtime
 
 
 def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate_source):
@@ -75,7 +88,7 @@ def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate_source):
         names = set(payload)
         assert {'install.py', 'release.json', 'uv.lock', 'packaging/install_user.py',
                 'web/dist/index.html', 'lmdash/__main__.py', 'README.md', 'SETUP.md',
-                'examples/config.example.toml'} <= names
+                'examples/config.example.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md'} <= names
         assert not any('private' in p or 'sentinel' in p or 'stray' in p or '.env' in p or 'tests/' in p
                        for p in names)
         assert all(b'PRIVATE LEAK SENTINEL' not in content for content in payload.values())
@@ -145,6 +158,8 @@ def test_install_open_doctor_and_uninstall_candidate(tmp_path):
     cli = home / '.local/bin/lmdash'
     catalog = Path(env['XDG_DATA_HOME']) / 'lmdash/library.sqlite3'
     assert cli.is_file() and app.is_dir() and not catalog.exists()
+    for name in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
+        assert (app / name).read_bytes() == (ROOT / name).read_bytes()
     assert not Path(env['XDG_CONFIG_HOME']).exists() and not Path(env['XDG_STATE_HOME']).exists()
     site = app / '.venv/lib/python3.12/site-packages'
     assert list(site.glob('fastapi-*.dist-info'))

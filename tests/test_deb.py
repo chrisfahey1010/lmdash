@@ -3,6 +3,7 @@
 import base64
 from configparser import ConfigParser
 import csv
+from email import message_from_bytes
 import hashlib
 import io
 import json
@@ -16,6 +17,8 @@ import tarfile
 import tomllib
 
 import pytest
+
+from test_onboarding import listener, local_json, local_read, running_dashboard, spare_port, write_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,6 +123,73 @@ def archive_members(deb, option):
         return members
 
 
+@pytest.mark.skipif('LMDASH_RELEASE_DEB' not in os.environ, reason='Pass a built Noble candidate package')
+def test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui(tmp_path):
+    deb = Path(os.environ['LMDASH_RELEASE_DEB']).resolve(strict=True)
+    assert deb.with_suffix('.deb.sha256').read_text() == (
+        f'{hashlib.sha256(deb.read_bytes()).hexdigest()}  {deb.name}\n')
+    assert set(archive_members(deb, '--ctrl-tarfile')) == {'control'}
+    files = archive_members(deb, '--fsys-tarfile')
+    prefix = 'usr/lib/lmdash/'
+    manifest = files.pop(prefix + 'desktop-build.json')
+    assert Path(str(deb) + '.manifest.json').read_bytes() == manifest
+    meta = json.loads(manifest)
+    assert deb.name == f'lmdash-{meta["tag"]}-ubuntu24.04-amd64.deb'
+    assert meta['source_revision'] == run('git', 'rev-parse', 'HEAD', cwd=ROOT, text=True).strip()
+    assert meta['platform'] == 'ubuntu24.04-amd64' and meta['python'] == '3.12'
+    assert meta['files'] == {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    assert meta['lock_sha256'] == hashlib.sha256((ROOT / 'uv.lock').read_bytes()).hexdigest()
+    for name in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
+        assert files[prefix + name] == (ROOT / name).read_bytes()
+
+    # Check the actual vendored wheels, not just fixture metadata or the venv.
+    rows = re.findall(r'^\| ([a-z0-9-]+) \| ([0-9][^ |]*) \| ([^ |]+) \| `([^`]+)` \|$',
+                      files[prefix + 'THIRD_PARTY_NOTICES.md'].decode(), re.M)
+    assert set(meta['runtime']) == RUNTIME == {dist for dist, *_ in rows}
+    assert len(rows) == len(RUNTIME)
+    for dist, version, spdx, license_file in rows:
+        info = f'{prefix}vendor/{dist.replace("-", "_")}-{version}.dist-info/'
+        headers = message_from_bytes(files[info + 'METADATA'])
+        assert headers['Version'] == version == meta['runtime'][dist]
+        assert headers['License-Expression'] == spdx
+        assert headers.get_all('License-File') == [Path(license_file).name]
+        assert files[info + license_file].strip()
+
+    extraction = tmp_path / 'extracted'
+    run('dpkg-deb', '--extract', deb, extraction)
+    run('desktop-file-validate', extraction / 'usr/share/applications/org.lmdash.LMDash.desktop')
+    app = extraction / prefix
+    dist = app / 'web/dist'
+    cwd = tmp_path / 'unrelated'
+    cwd.mkdir()
+    poison = tmp_path / 'poison'
+    poison.mkdir()
+    (poison / 'uvicorn.py').write_text('raise RuntimeError("PYTHONPATH reached package")')
+    env = {**os.environ, 'HOME': str(tmp_path / 'home'), 'PYTHONPATH': str(poison),
+           'XDG_RUNTIME_DIR': str(tmp_path / 'no-user-manager'),
+           **{f'XDG_{name}_HOME': str(tmp_path / name.lower()) for name in ('CONFIG', 'DATA', 'STATE', 'CACHE')}}
+
+    python = ('/usr/bin/python3.12', '-I', '-B', '-S')
+    native = run(*python, '-c', 'import sys; sys.path.insert(0, sys.argv[1]); '
+                 'from pydantic_core import _pydantic_core; print(_pydantic_core.__file__)',
+                 app / 'vendor', env=env, cwd=cwd, text=True).strip()
+    assert Path(native).parent == app / 'vendor/pydantic_core'
+    # This extracts instead of installing; the guest exercises the actual unit and menu.
+    with listener() as (foreign, inference_port):
+        write_profile(env, spare_port(), inference_port)
+        with running_dashboard(tmp_path, env, command=[*python, app / 'bootstrap.py', 'serve'], cwd=cwd) as url:
+            assert local_json(f'{url}/api/health') == {'app': 'lmdash', 'status': 'ok'}
+            assert local_json(f'{url}/api/library')['models'] == []
+            for name, content in files.items():
+                if name.startswith(prefix + 'web/dist/'):
+                    asset = name.removeprefix(prefix + 'web/dist/')
+                    assert (dist / asset).read_bytes() == content
+                    assert local_read(url + ('/' if asset == 'index.html' else f'/{asset}'))[0] == content
+        foreign.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            foreign.accept()
+
+
 def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, monkeypatch):
     builder, source = builder
     # Excluded source/profile artifacts, also planted at known workstation-specific locations.
@@ -150,7 +220,7 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
     assert deb.with_suffix('.deb.sha256').read_text() == (
         f'{hashlib.sha256(deb.read_bytes()).hexdigest()}  {deb.name}\n')
 
-    release = set('README.md SETUP.md examples/config.example.toml pyproject.toml uv.lock'.split())
+    release = set('README.md SETUP.md LICENSE THIRD_PARTY_NOTICES.md examples/config.example.toml pyproject.toml uv.lock'.split())
     release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {'lmdash/_legacy_higgs.py'}
     release |= {'bootstrap.py', 'web/dist/index.html', 'web/dist/mark.svg',
                 'web/dist/assets/index-abcDEF01.js', 'web/dist/assets/index-abcDEF02.css'}

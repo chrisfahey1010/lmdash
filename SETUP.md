@@ -2,7 +2,7 @@
 
 ## Run your first model from the dashboard
 
-On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed.
+See the [Ubuntu download and installation instructions](https://lmdash.org/#install) for current availability. On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed. The dashboard shows the source and size of each download before you approve it.
 
 1. Review the download sources and sizes. Choose **Download CPU starter**. LMDash doesn't download anything on its own. It checks both files against their pinned SHA-256 hashes before saving them to your profile. A retry reuses any verified files already saved. To quit during a download, choose **Cancel download** and wait for cancellation to finish first.
 2. Choose **Verify / Use starter engine**, then **Add starter model**. These are separate approvals. Nothing starts, and LMDash won't replace a different registered engine.
