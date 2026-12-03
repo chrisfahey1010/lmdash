@@ -151,9 +151,10 @@ def test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui(tmp_path):
         info = f'{prefix}vendor/{dist.replace("-", "_")}-{version}.dist-info/'
         headers = message_from_bytes(files[info + 'METADATA'])
         assert headers['Version'] == version == meta['runtime'][dist]
-        assert headers['License-Expression'] == spdx
-        assert headers.get_all('License-File') == [Path(license_file).name]
-        assert files[info + license_file].strip()
+        # The h11 wheel still declares MIT in the older License header.
+        assert (headers['License-Expression'] or headers['License']) == spdx, dist
+        assert headers.get_all('License-File') == [Path(license_file).name], dist
+        assert files[info + license_file].strip(), dist
 
     extraction = tmp_path / 'extracted'
     run('dpkg-deb', '--extract', deb, extraction)

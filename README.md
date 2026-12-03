@@ -50,15 +50,17 @@ Re-running `python3.12 install.py install` checks the same candidate without rep
 
 ### Install from source
 
-Requirements for a source build: Linux, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session. To launch, switch, or restore models from LMDash, `systemd-run` must also support literal arguments (`--expand-environment=no`). Without that flag, you can still stop an existing managed run and control supported integrations through the working user manager.
+Requirements for a source build: Linux, Git, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session. To launch, switch, or restore models from LMDash, `systemd-run` must also support literal arguments (`--expand-environment=no`). Without that flag, you can still stop an existing managed run and control supported integrations through the working user manager.
 
 ```sh
+git clone https://github.com/chrisfahey1010/lmdash.git
+cd lmdash
 ./install.sh
 # Optional terminal equivalent of the menu shortcut:
 .venv/bin/python -m lmdash open
 ```
 
-The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. It needs no sudo and does not enable autostart at login. Reinstalling keeps same-checkout registrations as written, including local unit environment settings. The installer and menu launcher refuse conflicting systemd units, drop-ins, or pending unit changes rather than replacing or starting an unverified service. Use foreground mode to try a second checkout or run without a working user manager.
+The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. If you register it, find **LMDash** in the app menu to open it. The installer needs no sudo and does not enable autostart at login. Reinstalling keeps same-checkout registrations as written, including local unit environment settings. The installer and menu launcher refuse conflicting systemd units, drop-ins, or pending unit changes rather than replacing or starting an unverified service. Use foreground mode to try a second checkout or run without a working user manager.
 
 ### Run in the foreground
 

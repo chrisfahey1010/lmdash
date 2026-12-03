@@ -97,7 +97,7 @@ Each listed wheel's original metadata and license files are shipped under
 wheel SHA-256 pins are in `uv.lock`. The tarball does not vendor Python; its
 installer resolves the locked runtime from the index or local `uv` cache.
 
-| Distribution | Version | Wheel license expression | License file under `.dist-info` |
+| Distribution | Version | Wheel license | License file under `.dist-info` |
 | --- | --- | --- | --- |
 | annotated-doc | 0.0.7 | MIT | `licenses/LICENSE` |
 | annotated-types | 0.8.0 | MIT | `licenses/LICENSE` |
