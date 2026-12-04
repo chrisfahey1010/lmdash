@@ -271,9 +271,10 @@ test('CPU starter reports a failed download and only retries with explicit appro
   expect(f.setupPosts.map(p=>p.path)).toEqual(Array(2).fill('/api/setup/starter/download'));
 });
 
-for(const source of ['download','model'] as const){
-  test(`CPU starter keyboard recovery after rejected ${source}`,async({page,context})=>{
+for(const [source,settled] of [['download',false],['model',false],['download',true]] as const){
+  test(`CPU starter keyboard recovery after rejected ${source}${settled?' with a settled failed run':''}`,async({page,context})=>{
     const f=await setupFixture(page);
+    if(settled)f.setRun({...active,state:'failed',name:'Settled failed run'});
     await context.grantPermissions(['clipboard-read','clipboard-write']);
     await page.setViewportSize({width:390,height:844});
     const asset_id=source==='download'?'llama-cpu':'qwen-cpu';
@@ -337,6 +338,56 @@ for(const source of ['download','model'] as const){
     await expect.poll(()=>f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/recheck','/api/setup/starter/download']);
   });
 }
+
+test('CPU starter discards a delayed recovery approval when the run changes',async({page})=>{
+  const f=await setupFixture(page);
+  const asset_id='qwen-cpu',name=starterManifest.model.filename,folder='/test/private data/lmdash/starter-assets';
+  const detail='Stop any managed model in LMDash and check again before moving starter files.';
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};
+  f.setJob({...downloadJob('failed',0,'The existing starter asset failed verification.'),recovery:{asset_id}});
+  f.setRun({...active,state:'failed',run_id:'first-failed',name:'First failed run'});
+  let release!:()=>void;
+  const pending=new Promise<void>(resolve=>{release=resolve;});
+  const requests:unknown[]=[];
+  await page.route('**/api/setup/starter/recovery',async route=>{
+    requests.push(route.request().postDataJSON());
+    if(f.dashboard.run.state==='ready')return route.fulfill({status:409,json:{detail}});
+    if(requests.length===1)await pending; // Hold a previously approved reply across the poll.
+    return route.fulfill({json:{asset_id,folder,name}});
+  });
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  try{
+    await page.goto('/');
+    await open(page);
+    await local(page);
+    const card=starterCard(page),show=card.getByRole('button',{name:'Show recovery steps'});
+    const steps=card.getByRole('region',{name:'Recover the CPU starter'});
+    await expect(page.getByRole('heading',{name:'First failed run'})).toBeVisible();
+    await expect(show).toBeEnabled();
+    await show.press('Enter');
+    await expect.poll(()=>requests).toEqual([{asset_id}]);
+    f.setRun({...active,state:'failed',run_id:'replacement-failed',name:'Replacement failed run'});
+    await page.clock.runFor(2600);
+    await expect(page.getByRole('heading',{name:'Replacement failed run'})).toBeVisible();
+    release();
+    await expect(card.getByRole('alert').filter({hasText:'Runtime changed'})).toBeVisible();
+    await expect(show).toBeFocused();
+    await expect(steps).toHaveCount(0);
+    await expect(card.getByText(folder,{exact:true})).toHaveCount(0);
+
+    await show.press('Enter');
+    await expect(steps.getByRole('heading',{name:'Recover the CPU starter'})).toBeFocused();
+    f.setRun({...active,run_id:'active-run',name:'Active run'});
+    await page.clock.runFor(2600);
+    await expect(page.getByRole('heading',{name:'Active run',exact:true})).toBeVisible();
+    await expect(steps).toHaveCount(0);
+    await show.press('Enter');
+    await expect(card.getByRole('alert').filter({hasText:detail})).toBeVisible();
+    await expect(card.getByText(folder,{exact:true})).toHaveCount(0);
+    expect(requests).toEqual([{asset_id},{asset_id},{asset_id}]);
+  }finally{release();}
+});
 
 test('CPU starter verifies the engine and adds the model only by separate approval',async({page})=>{
   const f=await setupFixture(page);

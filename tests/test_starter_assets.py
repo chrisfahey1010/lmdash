@@ -1,5 +1,6 @@
 """The CPU starter is opt-in and accepts only the reviewed upstream assets."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from dataclasses import replace
 from hashlib import sha256
@@ -766,6 +767,55 @@ def test_starter_recovery_refuses_to_show_move_steps_until_owned_run_stops(local
         assert assets.model_path.read_bytes() == corrupt
 
 
+@pytest.mark.parametrize('claim', [{'submission_pending': True}, {'failure': 'Unconfirmed fixture failure'}],
+                         ids=['pending-submission', 'unreleased-failure'])
+def test_starter_recovery_denies_persisted_unresolved_claim(local_starter, monkeypatch, claim):
+    from lmdash import runs, starter_assets
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    settings, assets, _ = local_starter
+    corrupt = b'!' * assets.model_path.stat().st_size
+    assets.model_path.write_bytes(corrupt)
+    port = spare_port()
+    first = backend_for(settings, default_port=port)
+    record = {'id': 'a' * 32, 'owner': 'b' * 32, 'port': port, 'name': 'Fixture',
+              'argv': [str(assets.engine_path), '-m', str(assets.model_path)], **claim}
+    first.runs._write(record)
+    ownership_file = settings.state / 'run.json'
+    original = ownership_file.read_bytes()
+    unit = first.runs._unit(record)
+
+    def describe(requested_unit):
+        assert requested_unit == unit
+        return {'Id': unit, 'LoadState': 'loaded', 'ActiveState': 'inactive', 'MainPID': '0',
+                'Description': 'LMDash ' + record['owner'], 'Transient': 'yes', 'Job': ''}
+
+    monkeypatch.setattr(runs, '_show', describe)
+    monkeypatch.setattr(runs, '_command', lambda *_a, **_kw: pytest.fail('Recovery must not control the runtime'))
+    monkeypatch.setattr(runs, '_json_get', lambda *_a: pytest.fail('Recovery must not probe the runtime'))
+    restored = Settings.load()
+    backend = backend_for(restored, default_port=port)
+    backend.runs.supervisor = Supervisor()
+    path, body = '/api/setup/starter/recovery', {'asset_id': starter_assets.MODEL.id}
+    with client_for(backend, restored) as client:
+        denied = client.post(path, json=body)
+        assert denied.status_code == 409
+        assert denied.json() == {'detail': 'Stop any managed model in LMDash and check again before moving starter files.'}
+        assert ownership_file.read_bytes() == original
+        assert assets.model_path.read_bytes() == corrupt
+
+        # An inactive unit is necessary, but only a settled record allows the location.
+        settled = {key: value for key, value in record.items() if key != 'submission_pending'}
+        backend.runs._write({**settled, 'failure': 'Fixture failure', 'port_released': True})
+        run = client.get('/api/status').json()['run']
+        assert run['managed'] and run['state'] == 'failed' and run['run_id'] == record['id']
+        approved = client.post(path, json=body)
+        assert approved.status_code == 200
+        assert approved.json() == {**body, 'folder': str(assets.root), 'name': assets.model_path.name}
+        assert assets.model_path.read_bytes() == corrupt
+
+
 def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_starter, monkeypatch):
     from lmdash.supervisor import Supervisor
     from lmdash.engine import pinned_cpu_starter_argv
@@ -1123,8 +1173,8 @@ def test_starter_preserves_existing_custom_engine(local_starter, alias):
 
 
 @pytest.mark.parametrize('hidden', [False, True], ids=['visible-model', 'hidden-model'])
-@pytest.mark.parametrize('handoff_during_connect', [False, True])
-def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch, handoff_during_connect, hidden):
+@pytest.mark.parametrize('handoff', ['listener-before-connect', 'listener-during-connect', 'invocation-after-prompt'])
+def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch, handoff, hidden):
     from lmdash import endpoints, runs, setup_dashboard, starter_assets as starter
     from lmdash.settings import Settings
     from lmdash.supervisor import Supervisor
@@ -1147,6 +1197,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers['content-length'])))
         Path(sys.argv[2]).write_text(json.dumps([self.path, data]))
+        if sys.argv[3] == 'hold':
+            print('prompt received', flush=True)
+            sys.stdin.buffer.read(1)
         body = b'{"choices":[{"message":{"content":"  Hello!  "}}]}'
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
@@ -1157,9 +1210,10 @@ print('ready', flush=True)
 server.serve_forever()
 '''
     calls = settings.data / 'starter-requests'
-    argv = [str(assets.engine_path), '-c', script, str(port), str(calls)]
+    reply_mode = 'hold' if handoff == 'invocation-after-prompt' else 'reply'
+    argv = [str(assets.engine_path), '-c', script, str(port), str(calls), reply_mode]
     monkeypatch.setattr(setup_dashboard, 'pinned_cpu_starter_argv',
-                        lambda binary, model, *, port: [str(binary), '-c', script, str(port), str(calls)])
+                        lambda binary, model, *, port: [str(binary), '-c', script, str(port), str(calls), reply_mode])
     monkeypatch.setattr(runs, 'socket_activation_excluded', lambda p: p == port)
     first = backend_for(settings, default_port=configured_default)
     model = first.library.add(str(assets.model_path))
@@ -1172,7 +1226,7 @@ server.serve_forever()
                                 'engine': 'llama.cpp', 'starter_port': port}}
     first.runs._write(record)
     path = '/api/setup/starter/test'
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, env={'PATH': '/usr/bin:/bin'}) as worker:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env={'PATH': '/usr/bin:/bin'}) as worker:
         try:
             assert worker.stdout is not None and select([worker.stdout], [], [], 4)[0]
             assert worker.stdout.readline().strip() == b'ready'
@@ -1204,15 +1258,34 @@ server.serve_forever()
                 assert mismatch.status_code == 409 and 'port' in mismatch.text
                 assert not calls.exists()
                 backend.runs._write(record)
-                result = client.post(path, json=selected)
-                assert result.is_success, result.text
-                assert result.json() == {'response': 'Hello!'}
+                if handoff == 'invocation-after-prompt':
+                    assert worker.stdin is not None
+                    with ThreadPoolExecutor(max_workers=1) as requests:
+                        response = requests.submit(client.post, path, json=selected)
+                        try:
+                            assert select([worker.stdout], [], [], 4)[0]
+                            assert worker.stdout.readline().strip() == b'prompt received'
+                            # The real worker has read the prompt and is holding its reply.
+                            # Change nothing except the verified manager invocation.
+                            props['InvocationID'] = 'e' * 32
+                        finally:
+                            worker.stdin.close()
+                        result = response.result(timeout=5)
+                    assert result.status_code == 409, result.text
+                    assert result.json() == {'detail': 'The starter restarted or stopped during the test. Test the current run again.'}
+                    assert worker.poll() is None
+                else:
+                    result = client.post(path, json=selected)
+                    assert result.is_success, result.text
+                    assert result.json() == {'response': 'Hello!'}
                 target, message = json.loads(calls.read_bytes())
                 assert target == '/v1/chat/completions'
                 assert message == {'model': assets.model_path.stem, 'messages': [
                     {'role': 'user', 'content': 'Say hello in one word.'}], 'max_tokens': 16, 'temperature': 0, 'stream': False}
                 assert backend.runs._read() == record
                 assert [item['id'] for item in backend.library.models()] == ([] if hidden else [model['id']])
+                if handoff == 'invocation-after-prompt':
+                    return
                 # Same port, same persisted claim and manager response, different real socket.
                 with socket.socket() as foreign:
                     def replace_listener():
@@ -1222,7 +1295,7 @@ server.serve_forever()
                         foreign.bind(('127.0.0.1', port))
                         foreign.listen()
 
-                    if handoff_during_connect:
+                    if handoff == 'listener-during-connect':
                         class ConnectAfterHandoff(socket.socket):
                             def connect(self, address):
                                 replace_listener()
@@ -1236,7 +1309,7 @@ server.serve_forever()
                     foreign.settimeout(0.5)
                     result = client.post(path, json=selected)
                     assert result.status_code == 409
-                    if handoff_during_connect:
+                    if handoff == 'listener-during-connect':
                         peer, _ = foreign.accept()
                         with peer:
                             peer.settimeout(0.5)

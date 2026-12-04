@@ -105,6 +105,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const [portText,setPortText]=useState<string|null>(null);
   const [completion,setCompletion]=useState<{id:string;response?:string;issue?:string}|null>(null);
   const observedSession=useRef<{id:string;invocation?:string}|null>(null);
+  const recoverySession=useRef({canShow:false});
   const guard=useRef(false),epoch=useRef(0);
   const lastRecheck=useRef(recheckVersion),downloadButton=useRef<HTMLButtonElement>(null);
   const active=activeJob(job),downloaded=starter.engine_downloaded&&starter.model_downloaded;
@@ -113,7 +114,9 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const instance=run?.starter_invocation;
   const invocation=typeof instance==='string'&&instance.length===32&&/^[0-9a-f]{32}$/.test(instance)&&instance!=='0'.repeat(32)?instance:undefined;
   const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
-  const canShowLocation=knownRuntime&&!runtime?.run.managed;
+  // A settled failure can still be shown as managed. Only the recovery API
+  // can distinguish it from an unresolved failed claim.
+  const canShowLocation=!!runtime&&knownRuntime&&(!runtime.run.managed||runtime.run.state==='failed');
   const error=failure===null?'':errorText(failure);
   const failedJob=job?.state==='failed'&&job.id!==dismissedJob?job:null;
   const recovery=failure instanceof StarterAssetError?failure.recovery:starterRecoveryHint(failedJob?.recovery);
@@ -128,7 +131,11 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
     if(!active&&job!==undefined)downloadButton.current?.focus();
   },[recheckVersion,recovery,failedJob?.id,active,job,starter.engine_downloaded,starter.model_downloaded]);
 
-  useLayoutEffect(()=>{if(!canShowLocation)setLocation(null);},[canShowLocation,location]);
+  useLayoutEffect(()=>{
+    // Don't reuse a recovery approval once the guide, asset or observed run changes.
+    recoverySession.current={canShow:canShowLocation&&visible};
+    setLocation(null);
+  },[canShowLocation,visible,recovery?.asset_id,runtime?.run.state,runtime?.run.run_id,runtime?.run.starter_invocation]);
 
   useLayoutEffect(()=>{
     // The backend reserves the profile during Test. A busy/unknown poll is not a run change.
@@ -196,9 +203,12 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   }
   async function showRecovery(){
     if(!recovery||workBlocked)return;
+    const session=recoverySession.current;
     await perform('recovery',async()=>{
       const result=await api<StarterRecoveryLocation>('/setup/starter/recovery',recovery);
       if(result.asset_id!==recovery.asset_id||!result.folder||!result.name)throw new Error('Starter recovery steps were unavailable.');
+      if(session!==recoverySession.current||!session.canShow)
+        throw new Error('Runtime changed or could not be confirmed. Choose Show recovery steps again after checking the active runtime.');
       setLocation(result);
     });
   }
@@ -266,7 +276,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
       job===undefined&&!jobIssue?'Checking for a download…':''}</p>
     {(jobIssue||error||failedJob)&&<Alert>{error||jobIssue||failedJob?.error||'Download failed. Try again.'}</Alert>}
     {recovery&&!(location&&canShowLocation)&&<div className="setup-actions"><button aria-disabled={workBlocked||!!busy} onClick={()=>void showRecovery()}>Show recovery steps</button></div>}
-    {recoveryIssue&&<Alert>{recoveryIssue}</Alert>}
+    {recovery&&recoveryIssue&&<Alert>{recoveryIssue}</Alert>}
     {recovery&&location&&canShowLocation&&<RecoverySteps location={location}/>}
     <p aria-live="polite">{starter.blocked_engine?'Your configured llama.cpp engine won’t be replaced. You can add the starter model and use your existing engine from the workspace.':
       starter.engine_verified?'Starter engine verified.':starter.engine_downloaded?'Engine download ready to verify.':'Download the starter engine before verifying it.'}</p>
