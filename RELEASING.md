@@ -217,10 +217,16 @@ done
 (cd "$public"; sha256sum -- "${publish_assets[@]}") > "$EVIDENCE_DIR/signed-out.sha256"
 ```
 
-## 4. Update the site only after the signed-out checks pass
+## 4. Sequence the site and documentation separately
 
-In a separate site worktree, populate the single release record from the public
-release just verified. Include the no-admin path only after its separate pass.
+The source-only site may ship first under separate approval with `linuxRelease`
+left `null`. Verify the exact Cloudflare production commit and the public
+`/#install` anchor before changing README or SETUP from the working homepage URL
+to that fragment. Never populate the record just to make the anchor live.
+
+Only after the signed-out release checks pass, populate the single release
+record from the public release just verified. Include the no-admin path only
+after its separate pass.
 Run `npm test` at desktop and mobile sizes and check the preview links against
 signed-out downloads. Publish only with approval through existing Cloudflare
 Git integration. Verify the exact production commit and live CTA, download and
