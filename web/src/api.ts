@@ -16,10 +16,24 @@ export function catalogEntries(data:Library|null):ModelEntry[]{
 }
 export function includesTarget(entry:ModelEntry,id:string|null|undefined){return !!id&&engineIds.some(engine=>entry.targets[engine]?.includes(id));}
 export type PreviousRun = {name:string;port:number;engine?:EngineId};
-export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null};
-export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration};
+export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null;starter_port?:number};
+export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:true;starter_invocation?:string};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string;action_token?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
+export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
+export type StarterLaunch = {model_id:string;engine:'llama.cpp';options:Record<string,never>;starter:true;starter_port?:number};
+export type ReviewedStarterLaunch = StarterLaunch & {starter_port:number};
+export type Starter = {engine:StarterAsset;model:StarterAsset;engine_downloaded:boolean;model_downloaded:boolean;engine_verified:boolean;model_id:string|null;blocked_engine:boolean;launch:StarterLaunch|null};
+export type StarterRecoveryHint = {asset_id:'llama-cpu'|'qwen-cpu'};
+export type StarterRecoveryLocation = StarterRecoveryHint & {folder:string;name:string};
+export type StarterJob = {id:string;state:'downloading'|'cancelling'|'cancelled'|'failed'|'complete';received:number;total:number;error:string|null;recovery?:StarterRecoveryHint};
+export class StarterAssetError extends Error {
+  constructor(message:string,readonly recovery:StarterRecoveryHint){super(message);}
+}
+export function starterRecoveryHint(value:unknown):StarterRecoveryHint|null{
+  const id=(value as Partial<StarterRecoveryHint>|null|undefined)?.asset_id;
+  return id==='llama-cpu'||id==='qwen-cpu'?{asset_id:id}:null;
+}
 export type SetupStatus = {
   version:1;
   legacy:boolean;
@@ -29,7 +43,8 @@ export type SetupStatus = {
   supervisor:Supervisor;
   observation:Observation|null;
   manual_command?:string|null;
-  install_kind:'source'|'bundle';
+  starter?:Starter|null;
+  install_kind:'source'|'bundle'|'deb';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
 export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
@@ -78,7 +93,11 @@ export async function api<T=unknown>(path:string, body?:unknown, signal?:AbortSi
   const timeout=AbortSignal.timeout(body===undefined?15000:120000);
   const res=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?undefined:{'Content-Type':'application/json','X-LMDash-Request':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([timeout,signal]):timeout,cache:'no-store'});
   const text=await res.text(); let result; try{result=text?JSON.parse(text):null;}catch{throw new Error(res.ok?'The dashboard API returned an unreadable response.':`Request failed (HTTP ${res.status}).`);}
-  if(!res.ok)throw new Error(typeof result?.detail==='string'?result.detail:`Request failed (HTTP ${res.status}).`);
+  if(!res.ok){
+    const message=typeof result?.detail==='string'?result.detail:`Request failed (HTTP ${res.status}).`;
+    const recovery=res.status===409?starterRecoveryHint(result?.recovery):null;
+    throw recovery?new StarterAssetError(message,recovery):new Error(message);
+  }
   return result as T;
 }
 export function remembered(){try{return localStorage.getItem('lmdash.selected-model');}catch{return null;}}

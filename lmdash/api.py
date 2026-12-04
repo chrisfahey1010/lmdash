@@ -2,17 +2,18 @@
 
 import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
 from .settings import PublicService, ReservationBusy
+from .starter_assets import RejectedCachedAsset, StarterAssetId
 from .strata import STRATA
 from .telemetry import ram_info
 
@@ -28,6 +29,8 @@ class ModelInput(Input):
     model_id: str = Field(min_length=1, max_length=128)
     options: dict[str, Any]
     engine: Literal['llama.cpp', 'strata', 'maya'] | None = None
+    starter: bool = False
+    starter_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
 class LaunchConfiguration(ModelInput):
@@ -54,6 +57,10 @@ class Add(Input):
     path: str = Field(min_length=1, max_length=4096)
 
 
+class Remove(Input):
+    model_ids: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(min_length=1)
+
+
 class SetupPort(Input):
     port: int = Field(ge=1024, le=65535)
 
@@ -62,12 +69,30 @@ class SetupEngine(Input):
     candidate_id: str = Field(min_length=1, max_length=32)
 
 
+class StarterDownload(Input):
+    asset_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(min_length=1, max_length=2)
+
+
+class StarterCancel(Input):
+    job_id: str = Field(min_length=32, max_length=32, pattern=r'^[a-f0-9]+$')
+
+
+class StarterRecovery(Input):
+    asset_id: StarterAssetId
+
+
+class StarterTest(Input):
+    expected_run_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    expected_invocation_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+
 class ServiceAction(Input):
     expected_action_token: str | None = Field(None, min_length=1, max_length=128)
 
 
 def create_app(*, backend, port: int, static_dir: Path | None = None,
-               setup: 'SetupDashboard | None' = None) -> FastAPI:
+               setup: 'SetupDashboard | None' = None, deb: bool = False,
+               web_assets: Mapping[str, tuple[bytes, str]] | None = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
@@ -94,6 +119,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                 return JSONResponse(
                     {"detail": "Request must have a bounded JSON body."}, 413
                 )
+        package_index = deb and request.url.path in ('/', '/index.html')
+
         response = await call_next(request)
         response.headers.update(
             {
@@ -103,7 +130,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                 "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
             }
         )
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith("/api/") or package_index:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -131,16 +158,24 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     async def conflict(_, exc):
         return JSONResponse({"detail": str(exc)}, 409)
 
+    @app.exception_handler(RejectedCachedAsset)
+    async def rejected_starter_asset(_, exc):
+        return JSONResponse({'detail': str(exc), 'recovery': exc.hint}, 409)
+
     @app.exception_handler(OSError)
     async def machine_error(_, exc):
         return JSONResponse({"detail": f"Local operation failed: {exc}"}, 503)
 
-    def source(model_id):
+    def source(model_id, *, restore=False):
         adapter = backend.engines.engine_for(model_id)
         if adapter is not None:
             for item in adapter.models():
                 if item["id"] == model_id:
                     return adapter, item
+            # A confirmed recovery of persisted configuration is not a new
+            # library launch. Removing an entry must not break rollback.
+            if restore and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
+                return adapter, item
         raise HTTPException(404, "Model is not in the library.")
 
     def gguf_source(model_id):
@@ -149,11 +184,22 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise ValueError("Native engine profiles cannot be refreshed as GGUF library entries.")
         return adapter, item
 
-    def command(model_id, options, engine=None):
-        adapter, item = source(model_id)
+    def command(data: ModelInput, *, restore=False, previous_port=None):
+        model_id, options, engine = data.model_id, data.options, data.engine
+        if not data.starter and 'starter_port' in data.model_fields_set:
+            raise ValueError('starter_port is only available for the CPU starter.')
+        adapter, item = source(model_id, restore=restore)
         if engine is not None and engine != adapter.id:
             raise ValueError('The selected launch target does not belong to the requested inference engine.')
-        spec = adapter.spec(item, options)
+        if data.starter:
+            if adapter.id != LLAMA_CPP or options or getattr(data, 'preset_id', None) is not None:
+                raise ValueError('The CPU starter accepts only its fixed engine and launch options.')
+            starter_port = data.starter_port if data.starter_port is not None else previous_port
+            spec = setup_controller().starter_spec(item, port=starter_port, restore=restore)
+        else:
+            if setup is not None and adapter.id == LLAMA_CPP:
+                setup.require_current_starter_engine()
+            spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
         if setup is not None and setup.integration_port_reserved(spec.port):
@@ -180,6 +226,37 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/engine')
     def setup_engine(data: SetupEngine):
         return setup_controller().register_engine(data.candidate_id)
+
+    @app.post('/api/setup/starter/download', status_code=202)
+    def starter_download(data: StarterDownload):
+        return setup_controller().starter_access().start(data.asset_ids)
+
+    @app.get('/api/setup/starter/job')
+    def starter_job():
+        return setup_controller().starter_access().job()
+
+    @app.post('/api/setup/starter/cancel')
+    def starter_cancel(data: StarterCancel):
+        return setup_controller().starter_access().cancel(data.job_id)
+
+    @app.post('/api/setup/starter/engine')
+    def starter_engine(_data: Input):
+        return setup_controller().use_starter_engine()
+
+    @app.post('/api/setup/starter/model')
+    def starter_model(_data: Input):
+        return setup_controller().add_starter_model()
+
+    @app.post('/api/setup/starter/recovery')
+    def starter_recovery(data: StarterRecovery):
+        location = setup_controller().starter_access().recovery_location(data.asset_id)
+        backend.runs.require_stopped_for_asset_recovery()
+        return location
+
+    @app.post('/api/setup/starter/test')
+    def starter_test(data: StarterTest):
+        authorize = setup_controller().authorize_starter_test
+        return {'response': backend.runs.test_starter(data.expected_run_id, data.expected_invocation_id, authorize)}
 
     @app.post('/api/setup/test-connection')
     def setup_test_connection(data: SetupPort):
@@ -222,15 +299,26 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             setup.indexed_models_changed()
         return {"model": model}
 
+    @app.post('/api/library/remove')
+    def remove(data: Remove):
+        model_ids = list(dict.fromkeys(data.model_ids))
+        if not backend.library.remove(model_ids):
+            raise HTTPException(404, 'One or more GGUF entries are no longer in the library.')
+        if setup is not None:
+            setup.indexed_models_changed()
+        return {'removed': model_ids}
+
     @app.post("/api/library/{model_id}/refresh")
     def refresh_model(model_id: str):
         _, item = gguf_source(model_id)
         try:
-            model = backend.library.add(item["path"])
+            model = backend.library.recheck(item['path'], model_id)
         except ValueError as exc:
             if item.get('file_issue') in ('missing', 'unreadable'):
                 raise ValueError(item['error']) from exc
             raise
+        if model is None:
+            raise HTTPException(404, 'The selected GGUF entry is no longer in the library.')
         if setup is not None:
             setup.indexed_models_changed()
         return {"model": model}
@@ -253,7 +341,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         return {"presets": backend.library.presets(model_id)}
 
     def save_options(model_id, options):
-        spec = command(model_id, options)
+        spec = command(ModelInput(model_id=model_id, options=options))
         if spec.engine in (STRATA, MAYA):
             return {key: value for key, value in options.items() if key != 'revision'}
         return options
@@ -279,7 +367,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post("/api/preview")
     def preview(data: ModelInput):
-        spec = command(data.model_id, data.options, data.engine)
+        spec = command(data)
         exact = shlex.join(spec.argv)
         if spec.cwd is not None:
             exact = f"cd {shlex.quote(str(spec.cwd))} && {exact}"
@@ -292,17 +380,20 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post("/api/launch")
     def launch(data: Launch):
         require_supervision(launch=True)
+        if data.starter and data.expected_run_id is not None:
+            raise ValueError('Stop the current run before starting the CPU starter.')
         # Preview and execution share the same argv, including generated defaults.
-        spec = command(data.model_id, data.options, data.engine)
+        spec = command(data)
         return backend.runs.launch(
             spec.argv, spec.model_name, spec.port,
             data.expected_run_id,
             engine=spec.engine,
             identity=spec.model_name,
             configuration=data.model_dump(
-                include={"model_id", "options", "preset_id", "engine"}, exclude_unset=True
+                include={"model_id", "options", "preset_id", "engine", "starter", "starter_port"}, exclude_unset=True
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
+            **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),
         )
 
     @app.post("/api/restore")
@@ -311,10 +402,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
             adapter = backend.engines.engine_for(saved.model_id)
-            if adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
+            if not saved.starter and adapter is not None and adapter.id in (LLAMA_CPP, STRATA) and 'port' not in saved.options:
                 # An omitted option inherited the launch-time default, not today's.
                 saved.options['port'] = previous_port
-            return command(saved.model_id, saved.options, saved.engine)
+            return command(saved, restore=True, previous_port=previous_port)
         return backend.runs.restore(
             data.expected_run_id,
             build,
@@ -373,6 +464,15 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise RuntimeError('The integration changed. Refresh status before confirming again.')
         return backend.control(service_id, action)
 
-    if static_dir is not None:
+    if web_assets is not None:
+        @app.api_route('/{path:path}', methods=['GET', 'HEAD'], include_in_schema=False)
+        def package_file(request: Request, path: str):
+            asset = web_assets.get(path or 'index.html')
+            if asset is None:
+                raise HTTPException(404)
+            body, mime = asset
+            return Response(body if request.method == 'GET' else b'', media_type=mime,
+                            headers={'Content-Length': str(len(body))})
+    elif static_dir is not None:
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="ui")
     return app

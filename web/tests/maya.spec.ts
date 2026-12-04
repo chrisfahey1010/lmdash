@@ -93,7 +93,7 @@ test('discovers installed Maya without a GGUF scan and copies its native command
   await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(command);
   expect(m.previews).toEqual([{model_id:model.id,options:{revision:model.revision}}]);
   expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
-  await library.getByRole('button',{name:new RegExp(small.name)}).click();
+  await library.getByRole('button',{name:new RegExp(`^${small.name}`)}).click();
   await expect(editor.getByLabel('Context length')).toHaveValue('32768');
 });
 
@@ -151,7 +151,7 @@ test('keeps a Maya draft across model selection and native revision refresh',asy
   await libraryOf(page).getByRole('button',{name:'Refresh library'}).click();
   await expect(editor.getByLabel('KV cache').locator('option:checked')).toHaveText('Native · fp8');
   await expect(context).toHaveValue('12288');
-  await libraryOf(page).getByRole('button',{name:new RegExp(small.name)}).click();
+  await libraryOf(page).getByRole('button',{name:new RegExp(`^${small.name}`)}).click();
   await inklingOf(page).click();
   await expect(choice).toHaveValue('lab');
   await expect(context).toHaveValue('12288');

@@ -702,5 +702,9 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
             approved = client.post('/api/setup/engine', json={'candidate_id': 'configured'})
             assert approved.is_success and approved.json()['manual_command'] == manual
             assert marker.read_text().splitlines() == ['--version', '--help'] * 2
+            assert client.post('/api/library/remove', json={'model_ids': [model['id']]}).is_success
+            assert client.get('/api/setup/status').json()['manual_command'] is None
+            assert client.post('/api/library/add', json={'path': str(path)}).is_success
+            assert client.get('/api/setup/status').json()['manual_command'] == manual
             path.unlink()
             assert client.get('/api/setup/status').json().get('manual_command') is None

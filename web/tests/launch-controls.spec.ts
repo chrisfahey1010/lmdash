@@ -72,8 +72,8 @@ test('only offers Switch model for a changed launch draft, including preset iden
   const alias=page.getByLabel('Served alias');
   await alias.fill('another alias');await expect(action).toBeEnabled();
   await alias.fill(opts.alias);await expect(action).toBeDisabled();
-  await page.getByRole('button',{name:new RegExp(large.name)}).click();await expect(action).toBeEnabled();
-  await page.getByRole('button',{name:new RegExp(small.name)}).click();await expect(action).toBeDisabled();
+  await page.getByRole('button',{name:new RegExp(`^${large.name}`)}).click();await expect(action).toBeEnabled();
+  await page.getByRole('button',{name:new RegExp(`^${small.name}`)}).click();await expect(action).toBeDisabled();
   await preset.selectOption('same-values');await expect(action).toBeEnabled();
   await action.click();await page.getByRole('button',{name:'Confirm switch'}).click();
   await expect(page.getByText('Loading',{exact:true})).toBeVisible();

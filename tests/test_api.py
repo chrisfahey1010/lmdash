@@ -340,6 +340,86 @@ def test_restored_gguf_is_rechecked_in_place_without_scanning_or_changing_preset
         assert library.presets(model_id) == presets
 
 
+def test_remove_gguf_stays_out_of_scans_until_explicitly_added_again(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_library import gguf
+
+    root = tmp_path / 'models'
+    db = tmp_path / 'db'
+    library = Library(db, root)
+    file = gguf(root / 'retired.gguf')
+    model_id = library.add(str(file))['id']
+    lib_bytes = file.read_bytes()
+    options = library.presets(model_id)[0]['options']
+    library.save_preset(model_id, 'My preset', dict(options, context=2048))
+    original_presets = library.presets(model_id)
+    other_id = library.add(str(gguf(root / 'other.gguf')))['id']
+    backend = SimpleNamespace(library=library, root=root,
+                              engines=EngineCatalog(LlamaCpp(library, None)))
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        response = c.post('/api/library/remove', json={'model_ids': [model_id]})
+        assert response.is_success, response.text
+        assert response.json() == {'removed': [model_id]}
+        assert {m['id'] for m in c.get('/api/library').json()['models']} == {other_id}
+        assert c.post(f'/api/library/{model_id}/refresh', json={}).status_code == 404
+        assert c.get(f'/api/presets/{model_id}').status_code == 404
+        reopened = Library(db, root)
+        assert reopened.scan()['scanned'] == 1
+        assert [m['id'] for m in reopened.models()] == [other_id]
+        assert file.read_bytes() == lib_bytes
+        assert c.post('/api/library/add', json={'path': str(file)}).json()['model']['id'] == model_id
+        assert c.get(f'/api/presets/{model_id}').json()['presets'] == original_presets
+
+
+def test_restore_can_use_removed_gguf_without_adding_it_back(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_engine import fake_build
+    from test_library import gguf
+
+    library = Library(tmp_path / 'db', None)
+    file = gguf(tmp_path / 'previous.gguf')
+    model_id = library.add(str(file))['id']
+    configuration = {'model_id': model_id, 'options': library.presets(model_id)[0]['options']}
+
+    def restore(run_id, build):
+        assert run_id == 'failed-switch'
+        spec = build(configuration, 8080)
+        assert spec.argv[spec.argv.index('-m') + 1] == str(file)
+        return {'run_id': 'restored-previous'}
+
+    backend = SimpleNamespace(library=library, root=None, runs=SimpleNamespace(restore=restore),
+                              engines=EngineCatalog(LlamaCpp(library, fake_build(tmp_path / 'llama-server'))))
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878',
+                    headers={'X-LMDash-Request': '1'}) as c:
+        assert c.post('/api/library/remove', json={'model_ids': [model_id]}).is_success
+        assert c.post('/api/preview', json=configuration).status_code == 404
+        response = c.post('/api/restore', json={'expected_run_id': 'failed-switch'})
+        assert response.is_success, response.text
+        assert response.json()['run_id'] == 'restored-previous'
+        assert c.get('/api/library').json()['models'] == []
+
+
+def test_remove_requires_known_gguf_ids_and_the_local_request_header(tmp_path):
+    from lmdash.api import create_app
+    from lmdash.library import Library
+    from test_library import gguf
+
+    library = Library(tmp_path / 'db', None)
+    model_id = library.add(str(gguf(tmp_path / 'model.gguf')))['id']
+    backend = SimpleNamespace(library=library)
+    with TestClient(create_app(backend=backend, port=7878), base_url='http://localhost:7878') as c:
+        path = '/api/library/remove'
+        marker = {'X-LMDash-Request': '1'}
+        assert c.post(path, json={'model_ids': [model_id]}).status_code == 403
+        assert c.post(path, json={'model_ids': []}, headers=marker).status_code == 422
+        assert c.post(path, json={'path': str(tmp_path)}, headers=marker).status_code == 422
+        assert c.post(path, json={'model_ids': [model_id, 'strata:profile']}, headers=marker).status_code == 404
+        assert [model['id'] for model in library.models()] == [model_id]
+
+
 def test_local_only_and_no_cross_origin_actions():
     from lmdash.api import create_app
 

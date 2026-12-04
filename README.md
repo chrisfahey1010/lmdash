@@ -4,20 +4,37 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 ## Open it
 
-Install LMDash, open the dashboard, and choose **Get started**. You don't need an AI agent, a model, or an inference engine. Choose **Connect a running server**, **Run a model on this computer**, or **Skip for now**. Return to the guide from **Help → Setup**. Prefer the terminal? See [SETUP.md](SETUP.md).
+See [Ubuntu download and installation instructions](https://lmdash.org/) for current availability, release notes, checksums, and the exact terminal fallback. If no installer is listed, use the source instructions below.
+
+Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
+
+### Ubuntu desktop package lifecycle
+
+On Ubuntu 24.04 (64-bit Intel/AMD), open the downloaded `.deb` from Files in App Center and authorize installation. Then find **LMDash** in the app menu. Installing and removing require administrator approval; opening and using LMDash do not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
+
+**Stop → Quit → package manager.** Before updating, rolling back, or removing the `.deb`, stop your managed model in LMDash. Then right-click the packaged **LMDash** icon in the app menu and choose **Quit LMDash** (`/usr/bin/lmdash quit` in a terminal). Wait for Quit to succeed before using the package manager. Quit refuses an active or unresolved managed run.
+
+If you already installed a replacement while a dashboard that retains its own frontend was running, Open refuses the older instance. Return to its original tab (refresh if needed), stop the managed model, Quit, and reopen from the app menu. Older builds that didn't retain their own frontend aren't guaranteed to recover this way. This is recovery, not support for hot updates.
+
+Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded package, copy the version-specific APT command from the [download instructions](https://lmdash.org/). Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
+
+Removing the `.deb` removes only package files. It leaves your settings, catalog, presets, models, engines, and source or tarball desktop registrations alone. Use the same profile only sequentially, with the previous instance closed. For side-by-side testing, use separate absolute XDG config, data, and state directories and separate dashboard and inference ports. A menu-opened package uses the desktop session's profile, not overrides from an unrelated terminal.
+
+If the package won't open, run `/usr/bin/lmdash open --no-browser` from your desktop session for the exact reason. `systemctl --user status lmdash-desktop.service` and `journalctl --user -u lmdash-desktop.service -b` show the package's unit and logs, not the source or tarball unit. If a local override is reported, review it before reloading the user manager; don't forcibly stop an unknown listener or substitute the source dashboard for the packaged one.
 
 ### Install a Linux release candidate
 
-The candidate targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
+Use the no-admin tarball if it is listed in the [download instructions](https://lmdash.org/), or if a maintainer has given you a candidate and its verified checksum. It targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
 
-From a trusted source, get the candidate `.tar.gz` and its matching `.sha256` file. In their download directory, use the actual candidate filenames in place of this example. Continue only if the checksum passes:
+Download the `.tar.gz` and its matching `.sha256` file into the same directory. In that directory, replace the value of `bundle` below with the filename you downloaded. The checksum command must succeed before extraction:
 
 ```sh
 (
   set -e
-  sha256sum --check --strict lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz.sha256
-  tar -xzf lmdash-v0.1.0-rc.1-linux-x86_64.tar.gz
-  cd lmdash-v0.1.0-rc.1-linux-x86_64
+  bundle='PUT-THE-EXACT-DOWNLOADED-FILENAME-HERE.tar.gz'
+  sha256sum --check --strict -- "$bundle.sha256"
+  tar -xzf "$bundle"
+  cd "${bundle%.tar.gz}"
   python3.12 install.py install
 )
 ```
@@ -35,15 +52,17 @@ Re-running `python3.12 install.py install` checks the same candidate without rep
 
 ### Install from source
 
-Requirements for a source build: Linux, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session. To launch, switch, or restore models from LMDash, `systemd-run` must also support literal arguments (`--expand-environment=no`). Without that flag, you can still stop an existing managed run and control supported integrations through the working user manager.
+Requirements for a source build: Linux, Git, Python 3.12, `uv`, Node.js 22.12+ and npm. Desktop registration needs a working `systemd --user` session. To launch, switch, or restore models from LMDash, `systemd-run` must also support literal arguments (`--expand-environment=no`). Without that flag, you can still stop an existing managed run and control supported integrations through the working user manager.
 
 ```sh
+git clone https://github.com/chrisfahey1010/lmdash.git
+cd lmdash
 ./install.sh
 # Optional terminal equivalent of the menu shortcut:
 .venv/bin/python -m lmdash open
 ```
 
-The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. It needs no sudo and does not enable autostart at login. Reinstalling keeps same-checkout registrations as written, including local unit environment settings. The installer and menu launcher refuse conflicting systemd units, drop-ins, or pending unit changes rather than replacing or starting an unverified service. Use foreground mode to try a second checkout or run without a working user manager.
+The installer builds the web UI and optionally registers the LMDash menu entry and dashboard user unit. If you register it, find **LMDash** in the app menu to open it. The installer needs no sudo and does not enable autostart at login. Reinstalling keeps same-checkout registrations as written, including local unit environment settings. The installer and menu launcher refuse conflicting systemd units, drop-ins, or pending unit changes rather than replacing or starting an unverified service. Use foreground mode to try a second checkout or run without a working user manager.
 
 ### Run in the foreground
 
@@ -59,6 +78,8 @@ To build without desktop registration, use `uv sync --locked`, `npm --prefix web
 ## Choose a model and engine
 
 Pick a checkpoint in **Model library**, then choose **Inference engine** below **Launch preset**. llama.cpp is the default when a matching indexed GGUF is available. One checkpoint can have multiple launch targets; different weights and quants remain separate. If two Strata profiles use the same weights, choose between them under **Strata profile** instead of in the library. Launch presets and unsaved edits stay separate for each target.
+
+To declutter the library, hover over a GGUF card or reach it with the keyboard, then use the red trash button and confirm. This leaves your files and other engine profiles in place. Folder scans skip removed entries; use **Add GGUF** with the original file path to bring the entry and its saved presets back.
 
 An unverified engine is still selectable. For an available standalone GGUF, use **Use this GGUF with llama.cpp** to index the same file for a trial, or **Check with Strata** to run the installed CLI's read-only plan. Plan acceptance is not proof that a model loads or fits. Strata serving still needs a prepared profile for the exact weights; Maya needs its prepared Inkling install. LMDash explains a known build-specific incompatibility instead of attempting that launch. Changing a choice does not start, stop, download, or replace a model.
 
@@ -121,15 +142,20 @@ LMDASH_BROWSER_SMOKE=1 .venv/bin/pytest -qs tests/test_onboarding.py::test_blank
 
 ### Build a release candidate
 
-Use a clean, isolated checkout of the reviewed commit. Build the assets immediately before packaging; the builder does not run npm itself.
+Use a clean, isolated Git checkout of the reviewed commit on Ubuntu 24.04 amd64, with system Python 3.12, npm, and `uv` (for the `.deb`). The release build does not use the development `web/dist`. Stage one fresh frontend with Node 22.23.4 and pass its absolute path to both builders. The label below does not create a Git tag.
 
 ```sh
-npm --prefix web ci
-npm --prefix web run build
-python3.12 packaging/build_release.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
+stage_root=$(mktemp -d "${TMPDIR:-/tmp}/lmdash-candidate.XXXXXXXX")
+tag=v0.1.0-ci.0.1
+npm exec --yes --package=node@22.23.4 -- /usr/bin/python3.12 -I -B -S \
+  packaging/build_web.py --output-dir "$stage_root/web"
+/usr/bin/python3.12 -I -B -S packaging/build_release.py --tag "$tag" \
+  --web-build "$stage_root/web" --output-dir "$stage_root/packages"
+/usr/bin/python3.12 -I -B -S packaging/build_deb.py --tag "$tag" \
+  --web-build "$stage_root/web" --output-dir "$stage_root/packages"
 ```
 
-The archive includes its source commit and a file inventory with SHA-256 hashes. The separate `.sha256` file is used to check the downloaded archive before extraction. GitHub Actions builds, tests, and uploads workflow artifacts; it does not publish a GitHub Release. A public release requires a separate audit and licensing decision.
+The private stage records SHA-256 hashes of committed inputs and the allowlisted Vite output, bound to Git HEAD. Both builders verify it; after changing commits, build a new stage. Source exports without a Git checkout are not supported. Both packages include their source commit, a file inventory with SHA-256 hashes, and the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Check the separate `.sha256` file before extracting or installing. CI exercises both artifacts and saves them with their checksums and manifests; it does not publish a GitHub Release. Follow the [maintainer release procedure](https://github.com/chrisfahey1010/lmdash/blob/main/RELEASING.md) for qualification and separate publication approval.
 
 ## Remove source-checkout desktop integration
 

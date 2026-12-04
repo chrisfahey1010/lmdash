@@ -1,0 +1,13 @@
+Package: lmdash
+Version: ${version}
+Architecture: amd64
+Section: utils
+Priority: optional
+Maintainer: LMDash maintainers <chrisfahey1010@users.noreply.github.com>
+Installed-Size: ${installed_size}
+Depends: python3.12, libc6 (>= 2.39), libgcc-s1, systemd (>= 255), libgomp1, ca-certificates, zenity, xdg-utils
+Homepage: https://lmdash.org
+Description: Local model and speech-service dashboard for Ubuntu 24.04
+ LMDash provides a local browser dashboard for managing model libraries,
+ inference servers and integrations. The package includes the dashboard,
+ not engines or models. Open it from the desktop menu to start it.

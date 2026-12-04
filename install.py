@@ -210,6 +210,7 @@ def manifest(root):
         if (not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', name)
                 or any(part.startswith('.') for part in PurePosixPath(name).parts)
                 or not (name in required or name in {'packaging/install_user.py', 'README.md', 'SETUP.md',
+                                                     'LICENSE', 'THIRD_PARTY_NOTICES.md',
                                                      'examples/config.example.toml'}
                         or re.fullmatch(r'lmdash/[A-Za-z0-9_]+\.py', name) or name.startswith('web/dist/'))
                 or not isinstance(checksum, str) or not re.fullmatch(r'[0-9a-f]{64}', checksum)):

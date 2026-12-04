@@ -15,9 +15,9 @@ from threading import Lock
 from time import monotonic
 from typing import Callable, Literal, Protocol, TypedDict, cast
 
-from . import endpoints
+from . import endpoints, starter_assets
 from ._listener_metadata import listener_inodes
-from .adapters import LlamaCpp
+from .adapters import LLAMA_CPP, LaunchSpec, LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
 from .engine import file_signature, files_current, pinned_cpu_starter_argv
 from .library import Library
@@ -34,20 +34,19 @@ from .supervisor import Supervisor
 
 _CANDIDATE_LABELS = {
     'configured': 'Locally configured llama.cpp',
-    'pinned': 'llama.cpp CPU starter (b12359)',
+    'pinned': f'llama.cpp CPU starter ({starter_assets.ENGINE.revision})',
     'system': 'System llama.cpp package',
     'system_local': 'Locally installed llama.cpp',
 }
 
 # The basic foreground offer is for the tested b12359 Linux x64 CPU pair only.
-_STARTER_BINARY = 'engines/llama-b12359/llama-server'
-_STARTER_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
-_STARTER_ENGINE = (17864, 'cf07a7d6b6d2c61064105cc0a81360cb5830aacd3d1a949b80eaea3a96fa409f')
-_STARTER_MODEL = (491400032, '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db')
+_STARTER_ENGINE = starter_assets.MANUAL_ENGINE
+_STARTER_MODEL = starter_assets.MANUAL_MODEL
 
 
 @dataclass(frozen=True)
 class _ManualPreview:
+    model_id: str
     binary: tuple
     signatures: dict
     port: int
@@ -118,7 +117,7 @@ class SetupDashboard:
                  llama: LlamaCpp, supervisor: Supervisor,
                  classify: ListenerClassifier | None = None, boot_settings: Settings | None = None,
                  run_port_claimed: Callable[[int], bool] | None = None,
-                 install_kind: Literal['source', 'bundle'] = 'source'):
+                 install_kind: Literal['source', 'bundle', 'deb'] = 'source'):
         self.paths, self.port = paths, port
         self.library, self.llama, self.supervisor = library, llama, supervisor
         self.install_kind = install_kind
@@ -129,6 +128,9 @@ class SetupDashboard:
         self._saved_observation: _ObservationCheck | None = None
         self._integration_checks: dict[PublicService, dict] = {}
         self._manual: _ManualPreview | None = None
+        self._starter = starter_assets.StarterAssets(paths.data)
+        self._verified_starter_engine: tuple | None = None
+        self._verified_starter_model: tuple | None = None
         self._transaction = Lock()
         self._action_key = secrets.token_bytes(32)
 
@@ -415,11 +417,30 @@ class SetupDashboard:
             self._saved_observation = checked
             return observed
 
-    def register_engine(self, candidate_id: str) -> dict:
-        if candidate_id not in _CANDIDATE_LABELS:
+    def starter_access(self) -> starter_assets.StarterAssets:
+        if not self._starter.supported() or self._settings().legacy:
+            raise RuntimeError('Guided CPU starter setup is unavailable in this profile.')
+        return self._starter
+
+    def guard_shutdown(self, close_run_gate: Callable[[], None]) -> None:
+        self._starter.guard_shutdown(close_run_gate)
+
+    def use_starter_engine(self) -> dict:
+        self.starter_access()
+        return self.register_engine('starter', starter=True)
+
+    def register_engine(self, candidate_id: str, *, starter: bool = False) -> dict:
+        if candidate_id not in _CANDIDATE_LABELS and not (starter and candidate_id == 'starter'):
             raise ValueError('Choose a listed engine candidate.')
         with self._transaction:
-            attempted = _candidate_paths(self._settings()).get(candidate_id)
+            settings = self._settings()
+            attempted = _candidate_paths(settings).get(candidate_id)
+            signature = None
+            if starter and settings.llama_binary_literal not in (None, str(self._starter.engine_path)):
+                raise RuntimeError('A different engine is registered. LMDash did not replace it.')
+            if attempted == self._starter.engine_path:
+                self._verified_starter_engine = None
+                signature = self._starter.engine_signature()
             proposed = plan_engine_candidate(candidate_id, paths=self.paths)
             if proposed.plan_id is not None:
                 attempted = Path(proposed.checks['change_llama_binary'].details['after'])
@@ -427,6 +448,10 @@ class SetupDashboard:
             if result.status != 'ok':
                 self.llama.forget_confirmation(attempted)
                 check = next(iter(result.checks.values()))
+                if starter and check.reason in ('starter_custom_engine', 'plan_stale'):
+                    raise RuntimeError('The engine configuration changed. LMDash did not replace it.')
+                if signature is not None and check.reason == 'starter_asset_changed':
+                    raise starter_assets.RejectedCachedAsset(starter_assets.ENGINE.id)
                 return self._status(engine_issue=check)
             settings = self._settings()
             deployed = settings.registered_llama_binary
@@ -435,11 +460,133 @@ class SetupDashboard:
             if checked is None or deployed != checked.path:
                 self.llama.forget_confirmation(attempted)
                 return self._status(engine_issue=Check('conflict', 'plan_stale'))
+            if signature is not None:
+                if self._starter.engine_signature() != signature:
+                    self.llama.forget_confirmation(attempted)
+                    return self._status(engine_issue=Check('conflict', 'starter_asset_changed'))
+                self._verified_starter_engine = signature
             if not self.llama.accept_confirmation(checked.path, checked):
                 self.llama.forget_confirmation(attempted)
                 return self._status(engine_issue=Check('conflict', 'engine_candidate_changed'))
             self._prepare_manual(settings)
             return self._status()
+
+    def add_starter_model(self) -> dict:
+        with self._transaction:
+            assets = self.starter_access()
+            signature = assets.verify_model()
+            model = self.library.add(str(assets.model_path))
+            if not self._starter_model(model) or signature != assets.model_signature():
+                raise RuntimeError('The starter model changed during registration.')
+            self._verified_starter_model = signature
+            self._prepare_manual(self._settings())
+            return self._status()
+
+    def _starter_model(self, model: dict) -> bool:
+        path = str(self._starter.model_path)
+        return model['available'] and model['path'] == path and model['shards'] == [path]
+
+    def _starter_model_checked(self) -> tuple:
+        signature = self._starter.model_signature()
+        if self._verified_starter_model != signature:
+            signature = self._starter.verify_model()
+            self._verified_starter_model = signature
+        return signature
+
+    def _starter_view(self, settings: Settings, models: list[dict]) -> dict | None:
+        if settings.legacy or not self._starter.supported():
+            return None
+        try:
+            engine = self._starter.engine_signature()
+        except (OSError, RuntimeError, ValueError):
+            engine = None
+        try:
+            self._starter.model_signature()
+            model_downloaded = True
+        except (OSError, RuntimeError, ValueError):
+            model_downloaded = False
+        model_id = next((model['id'] for model in models if model_downloaded and self._starter_model(model)), None)
+        engine_verified = (engine is not None and self._verified_starter_engine == engine
+                           and settings.llama_binary_literal == str(self._starter.engine_path)
+                           and self.llama.confirmed() is not None)
+        launch = ({'model_id': model_id, 'engine': LLAMA_CPP, 'options': {}, 'starter': True}
+                  if engine_verified and model_id and self.supervisor.launch_available else None)
+        return {'engine': starter_assets.ENGINE.public(), 'model': starter_assets.MODEL.public(),
+                'engine_downloaded': engine is not None, 'model_downloaded': model_downloaded,
+                'engine_verified': engine_verified, 'model_id': model_id, 'launch': launch,
+                'blocked_engine': settings.llama_binary_literal not in (None, str(self._starter.engine_path))}
+
+    def _starter_catalog_model(self, model_id: str, *, allow_removed: bool = False) -> dict | None:
+        model = next((item for item in self.library.models() if item['id'] == model_id), None)
+        if model is None and allow_removed:
+            model = self.library.removed_model(model_id)
+        return model if model is not None and self._starter_model(model) else None
+
+    def starter_spec(self, model: dict, *, port: int | None = None, restore: bool = False) -> LaunchSpec:
+        # Restore already holds the run reservation. Neither this builder nor
+        # its guard may take _transaction: registration takes it before apply.
+        assets = self.starter_access()
+        checked = self.llama.confirmed()
+        engine_signature = self._verified_starter_engine
+        if (checked is None or checked.path != assets.engine_path
+                or engine_signature != assets.engine_signature() or not self._starter_model(model)):
+            raise RuntimeError('Verify the starter engine and add the starter model before launching.')
+        model_signature = self._starter_model_checked()
+        port = self.llama.default_port if port is None else port
+        argv = pinned_cpu_starter_argv(assets.engine_path, model, port=port)
+
+        def revalidate() -> None:
+            try:
+                settings = self._settings()
+                current = self._starter_catalog_model(model['id'], allow_removed=restore)
+                if (not settings.legacy and settings.llama_binary_literal == str(assets.engine_path)
+                        and self.llama.confirmed() is checked and self._verified_starter_engine == engine_signature
+                        and assets.engine_signature() == engine_signature and assets.model_signature() == model_signature
+                        and current is not None):
+                    return
+            except (OSError, RuntimeError, ValueError):
+                pass
+            raise RuntimeError('The starter registration or files changed. Check them again before launching.')
+
+        revalidate()
+        return LaunchSpec(LLAMA_CPP, argv, assets.model_path.stem, port, cwd=assets.engine_path.parent,
+                          before_claim=revalidate)
+
+    def require_current_starter_engine(self) -> None:
+        if self.llama.binary != self._starter.engine_path:
+            return
+        try:
+            if self._verified_starter_engine == self._starter.engine_signature() and self.llama.confirmed() is not None:
+                return
+        except (OSError, RuntimeError, ValueError):
+            pass
+        raise RuntimeError('Check the starter engine again before using it.')
+
+    def authorize_starter_test(self, record: dict) -> str:
+        """Re-derive the pinned command without executing an engine, including after restart."""
+        assets = self.starter_access()
+        configuration = record['configuration']
+        model_id = configuration.get('model_id')
+        if (not isinstance(model_id, str) or not model_id
+                or configuration.get('options') != {} or configuration.get('preset_id') is not None):
+            raise RuntimeError('The managed run did not use the fixed CPU starter recipe.')
+        if (saved_port := configuration.get('starter_port')) is not None and (
+                type(saved_port) is not int or saved_port != record['port']):
+            raise RuntimeError('The running starter port does not match its saved configuration.')
+        # Runs supplies only the ownership-checked persisted starter record.
+        model = self._starter_catalog_model(model_id, allow_removed=True)
+        alias = assets.model_path.stem
+        if model is None or record.get('identity') != alias or record['name'] != alias:
+            raise RuntimeError('The pinned starter model is not registered for this run.')
+        verified = assets.engine_signature()
+        if verified != self._verified_starter_engine:
+            verified = assets.verify_engine()
+        model_signature = self._starter_model_checked()
+        argv = pinned_cpu_starter_argv(assets.engine_path, model, port=record['port'])
+        if (argv != record['argv'] or assets.engine_signature() != verified
+                or assets.model_signature() != model_signature):
+            raise RuntimeError('The running starter no longer matches the verified CPU recipe.')
+        return alias
 
     def indexed_models_changed(self) -> None:
         with self._transaction:
@@ -455,44 +602,60 @@ class SetupDashboard:
         return self.status()
 
     def _prepare_manual(self, settings: Settings) -> None:
-        if self._manual_command(settings) is not None:
+        models = self.library.models()
+        if self._manual_command(settings, models) is not None:
             return
         self._manual = None
         binary = settings.binary
         checked = self.llama.confirmed()
         if (self.supervisor.launch_available or not self.llama.basic or binary is None or checked is None or binary != checked.path
-                or binary != settings.data / _STARTER_BINARY):
+                or binary not in (settings.data / starter_assets.MANUAL_BINARY, self._starter.engine_path)):
             return
+        guided = binary == self._starter.engine_path
         identity = _engine_identity(binary)
-        if identity is None or not _matches_asset(binary, _STARTER_ENGINE):
+        if identity is None or (not guided and not _matches_asset(binary, _STARTER_ENGINE)):
+            return
+        if guided and self._starter.engine_signature() != self._verified_starter_engine:
             return
         port = self.llama.default_port
         if self._reserved(port, settings):
             return
-        for model in self.library.models():
+        for model in models:
             path = Path(model['path'])
-            if (not model['available'] or path.name != _STARTER_FILE or not str(path).isprintable()
-                    or model['shards'] != [str(path)] or not _matches_asset(path, _STARTER_MODEL)):
+            if (not model['available'] or path.name != starter_assets.MODEL.filename or not str(path).isprintable()
+                    or model['shards'] != [str(path)]):
                 continue
             try:
+                if guided:
+                    if not self._starter_model(model):
+                        continue
+                    self._starter_model_checked()
+                elif not _matches_asset(path, _STARTER_MODEL):
+                    continue
                 argv = pinned_cpu_starter_argv(binary, model, port=port)
             except (OSError, ValueError, RuntimeError):
                 continue
-            self._manual = _ManualPreview(identity, model['file_signatures'], port, shlex.join(argv))
+            self._manual = _ManualPreview(model['id'], identity, model['file_signatures'], port, shlex.join(argv))
             return
 
-    def _manual_command(self, settings: Settings) -> str | None:
+    def _manual_command(self, settings: Settings, models: list[dict]) -> str | None:
         manual = self._manual
         checked = self.llama.confirmed() if manual is not None else None
         if (manual is not None and checked is not None and checked.path == settings.binary
+                and any(model['id'] == manual.model_id for model in models)
                 and manual.binary == _engine_identity(settings.binary)
                 and not self._reserved(manual.port, settings)
                 and files_current(manual.signatures)):
+            try:
+                self.require_current_starter_engine()
+            except RuntimeError:
+                return None
             return manual.command
         return None
 
     def _status(self, *, engine_issue: Check | None = None) -> dict:
-        model_available = any(model['available'] for model in self.library.models())
+        models = self.library.models()
+        model_available = any(model['available'] for model in models)
         model = {'state': 'available' if model_available else 'not_configured',
                  'reason': 'gguf_available' if model_available else 'gguf_not_configured'}
         try:
@@ -539,7 +702,8 @@ class SetupDashboard:
             'model': model,
             'supervisor': self.supervisor.describe(),
             'observation': self._observation(settings),
-            'manual_command': self._manual_command(settings) if reason == 'engine_capabilities_verified' else None,
+            'manual_command': self._manual_command(settings, models) if reason == 'engine_capabilities_verified' else None,
+            'starter': self._starter_view(settings, models),
         }
 
     def status(self) -> dict:

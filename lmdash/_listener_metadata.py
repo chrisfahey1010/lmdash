@@ -42,7 +42,7 @@ _LOOPBACK_BINDS = {
 }
 
 
-def listener_inodes(port: int, deadline: float) -> frozenset[str]:
+def listener_inodes(port: int, deadline: float, *, exact_loopback: bool = False) -> frozenset[str]:
     """Inodes that could receive an IPv4 localhost connection, at exactly port."""
     inodes = set()
     for table, binds in _LOOPBACK_BINDS.items():
@@ -65,6 +65,8 @@ def listener_inodes(port: int, deadline: float) -> frozenset[str]:
                     raise ValueError("Incomplete TCP metadata row")
                 address, hex_port = fields[1].split(":")
                 if fields[3] == "0A" and int(hex_port, 16) == port and address in binds:
+                    if exact_loopback and (table != 'tcp' or address != _proc_address('127.0.0.1')):
+                        raise ValueError('Listener is not bound exclusively to IPv4 loopback')
                     inode = fields[9]
                     if not inode.isdecimal() or int(inode) <= 0:
                         raise ValueError("TCP listener inode unavailable")
@@ -222,7 +224,7 @@ def _registered_exe(binary: Path | None) -> _Executable | None:
     return _Executable(resolved, info.st_dev, info.st_ino) if S_ISREG(info.st_mode) else None
 
 
-def _process_identity(pid: Path) -> tuple[int, _Executable]:
+def _process_identity(pid: Path, *, allow_deleted: bool = False) -> tuple[int, _Executable]:
     with (pid / "stat").open("rb") as stream:
         row = stream.read(4096)
     # The process name in parentheses may itself contain spaces and ')'.
@@ -234,7 +236,8 @@ def _process_identity(pid: Path) -> tuple[int, _Executable]:
     link = pid / "exe"
     path = link.readlink()
     info = link.stat()
-    if not path.is_absolute() or path.name.endswith(" (deleted)") or not S_ISREG(info.st_mode):
+    if (not path.is_absolute() or not S_ISREG(info.st_mode)
+            or (path.name.endswith(" (deleted)") and not (allow_deleted and info.st_nlink == 0))):
         raise ValueError("Unidentifiable process executable")
     return started, _Executable(path, info.st_dev, info.st_ino)
 

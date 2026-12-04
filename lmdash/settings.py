@@ -27,6 +27,25 @@ PUBLIC_SERVICES: tuple[PublicService, ...] = ('comfyui', 'kokoro', 'parakeet')
 LEGACY_OBSERVED_PORTS = (8090, 18085)
 
 
+def safe_engine_path(path: Path, *, owner: int | None) -> bool:
+    """Fixed package paths must be root-owned; user paths must not be redirected."""
+    protected = False
+    try:
+        for directory in reversed(path.parents):
+            info = directory.lstat()
+            owners = (0,) if owner == 0 else (0, os.geteuid())
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                    or (info.st_mode & 0o022 and (owner == 0 or not protected and not info.st_mode & stat.S_ISVTX))):
+                return False
+            protected |= not bool(info.st_mode & 0o011)
+        info = path.lstat()
+        owners = (0, os.geteuid()) if owner is None else (owner,)
+        return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
+                and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID))
+    except OSError:
+        return False
+
+
 def legacy_integration_port(service: PublicService) -> int:
     if service == 'parakeet':
         value = int(os.environ.get('PARAKEET_PORT', '8765'))
@@ -44,10 +63,12 @@ def _unit_name(value: object, suffix: str) -> str:
     return value
 
 
-def _xdg_base(var: str, fallback: str) -> Path:
+def _xdg_base(var: str, fallback: str, env=None, home: Path | None = None) -> Path:
     """XDG base directories must be absolute; unset, empty and relative use HOME."""
-    path = Path(os.environ.get(var) or Path.home() / fallback)
-    return path if path.is_absolute() else Path.home() / fallback
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else home
+    path = Path(env.get(var) or home / fallback)
+    return path if path.is_absolute() else home / fallback
 
 
 def xdg_home(var: str, fallback: str) -> Path:
@@ -116,12 +137,16 @@ class ProfilePaths:
     state: Path
 
     @classmethod
-    def load(cls):
-        paths = cls(_xdg_base('XDG_CONFIG_HOME', '.config') / 'lmdash/config.toml',
-                    _xdg_base('XDG_DATA_HOME', '.local/share') / 'lmdash',
-                    _xdg_base('XDG_STATE_HOME', '.local/state') / 'lmdash')
+    def load(cls, *, env=None, home: Path | None = None):
+        paths = cls(_xdg_base('XDG_CONFIG_HOME', '.config', env, home) / 'lmdash/config.toml',
+                    _xdg_base('XDG_DATA_HOME', '.local/share', env, home) / 'lmdash',
+                    _xdg_base('XDG_STATE_HOME', '.local/state', env, home) / 'lmdash')
         paths.validate()
         return paths
+
+    def canonical_bases(self):
+        return ProfilePaths(self.config_path.parent.parent.resolve() / 'lmdash/config.toml',
+                            self.data.parent.resolve() / 'lmdash', self.state.parent.resolve() / 'lmdash')
 
     def validate(self) -> None:
         path, data, state = self.config_path, self.data, self.state
@@ -252,7 +277,7 @@ def locked_reservations(state: Path):
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ReservationBusy('Another local operation is reserving a port. Refresh and try again.') from exc
-        yield
+        yield directory
 
 
 def _rename_noreplace(directory: int, source: str, destination: str) -> None:
@@ -333,6 +358,7 @@ class Settings:
     parakeet_port: int | None = None
     private_socket: PrivateSocket | None = None
     comfyui_observe_only: bool = False
+    llama_binary_literal: str | None = None
 
     @property
     def legacy(self):
@@ -389,11 +415,9 @@ class Settings:
 
     @classmethod
     def load(cls):
-        paths = ProfilePaths.load()
         # Preserve the read API's canonical XDG-base paths; setup writers use lexical paths.
-        source = paths.config_path.parent.parent.resolve() / 'lmdash/config.toml'
-        resolved = ProfilePaths(source, paths.data.parent.resolve() / 'lmdash',
-                                paths.state.parent.resolve() / 'lmdash')
+        resolved = ProfilePaths.load().canonical_bases()
+        source = resolved.config_path
         snapshot = read_config_file(source)
         if snapshot is None and source.is_symlink():
             raise ValueError('LMDash configuration must be a regular file.')
@@ -417,9 +441,16 @@ class Settings:
                 fallback = Path.home() / location
                 return fallback if fallback.is_file() else shutil.which(name) or fallback
 
+            llama_default = binary("llama-server", "llama.cpp/build/bin/llama-server")
+            if (CHECKOUT == Path('/usr/lib/lmdash') and 'llama_binary' not in cfg
+                    and llama_default == Path.home() / 'llama.cpp/build/bin/llama-server'
+                    and not llama_default.is_file()):
+                candidate = Path.home() / '.local/bin/llama-server'
+                if safe_engine_path(candidate, owner=None) and os.access(candidate, os.X_OK):
+                    llama_default = candidate
             defaults = {
                 "model_root": "~/LLM",
-                "llama_binary": binary("llama-server", "llama.cpp/build/bin/llama-server"),
+                "llama_binary": llama_default,
                 "strata_binary": binary("strata", ".local/bin/strata"),
                 "maya_root": "~/Applications/maya-inkling-mini",
             }
@@ -469,6 +500,7 @@ class Settings:
             parakeet_port=optional_port('parakeet_port'),
             private_socket=private_socket,
             comfyui_observe_only=comfyui_observe_only,
+            llama_binary_literal=cfg.get('llama_binary'),
         )
 
 

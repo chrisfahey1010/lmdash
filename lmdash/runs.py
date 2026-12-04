@@ -15,15 +15,26 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
 from . import _listener_metadata
 from ._listener_metadata import socket_activation_excluded
 from .adapters import LLAMA_CPP
+from .endpoints import LoopbackEndpoint, read_running_server_json, read_starter_completion
 from .locks import private_lock_file, privatize_legacy_lock
 from .maya import MAYA, MODEL_NAME as MAYA_MODEL, STANDALONE_PORT as MAYA_PORT, STANDALONE_UNITS
-from .settings import locked_reservations
+from .settings import locked_reservations, profile_directory, read_config_file
 from .strata import STRATA
 from .supervisor import Supervisor
+
+# Match the packaged desktop unit: env -i runs only after the loader has
+# processed the service environment. The unit must filter it before exec.
+_STARTER_UNSET = (
+    'LD_ASSUME_KERNEL LD_AUDIT LD_BIND_NOT LD_BIND_NOW LD_DEBUG LD_DEBUG_OUTPUT LD_DYNAMIC_WEAK LD_HWCAP_MASK '
+    'LD_LIBRARY_PATH LD_ORIGIN_PATH LD_POINTER_GUARD LD_PREFER_MAP_32BIT_EXEC LD_PRELOAD LD_PROFILE LD_PROFILE_OUTPUT '
+    'LD_SHOW_AUXV LD_TRACE_LOADED_OBJECTS LD_TRACE_PRELINKING LD_USE_LOAD_BIAS LD_VERBOSE LD_WARN GLIBC_TUNABLES '
+    'GCONV_PATH LOCPATH NLSPATH MALLOC_TRACE'
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +112,7 @@ def _command(argv, timeout: float = 5):
 
 
 def _show(unit):
-    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job"
+    keys = "Id,Description,LoadState,ActiveState,SubState,Result,ExecMainStatus,MainPID,Transient,Job,InvocationID"
     p = _command(["systemctl", "--user", "show", "--all", "-p", keys, unit], timeout=2)
     props = dict(x.split("=", 1) for x in p.stdout.splitlines() if "=" in x)
     if props.get("Id") != unit or not {'Job', 'LoadState', 'ActiveState'} <= props.keys() or (
@@ -112,34 +123,7 @@ def _show(unit):
 
 
 def _json_get(port, path):
-    """Only loopback; no proxy, curlrc, redirects or unbounded waits/bodies."""
-    p = _command(
-        [
-            "curl",
-            "-q",
-            "--noproxy",
-            "*",
-            "--silent",
-            "--fail",
-            "--max-time",
-            "0.65",
-            "--max-filesize",
-            "65536",
-            "--write-out",
-            "\n%{http_code}",
-            f"http://127.0.0.1:{port}{path}",
-        ],
-        timeout=1.5,
-    )
-    body, _, status = p.stdout.rpartition("\n")
-    if p.returncode == 0 and status == "200" and len(body) <= 65536:
-        try:
-            value = json.loads(body)
-            if isinstance(value, dict):
-                return value
-        except (ValueError, RecursionError):
-            pass
-    return {}
+    return read_running_server_json(LoopbackEndpoint(port), path=path)
 
 
 def _ids(port):
@@ -362,16 +346,20 @@ class Runs:
     def __init__(
         self, state_dir: Path, default_port: int = 8080, *, observed_ports=(),
         legacy_observation=True, supervisor=Supervisor(), reservation_check=None, legacy_probe_allowed=None,
+        shutdown_guard=None,
     ):
         self.state_dir = Path(state_dir).resolve()
         if type(default_port) is not int or not 1 <= default_port <= 65535:
             raise ValueError("Invalid default port")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._state_identity = self.state_dir.stat()
         self.default_port = default_port
         self.legacy_observation = legacy_observation
         self.supervisor = supervisor
         self._reserved = reservation_check
         self._legacy_probe_allowed = legacy_probe_allowed
+        self._shutdown_guard = shutdown_guard
+        self._shutting_down = False
         self.observed_ports = tuple(dict.fromkeys((default_port, *observed_ports)))
         self._file = self.state_dir / "run.json"
 
@@ -394,9 +382,16 @@ class Runs:
         return self._read_record(self._file)
 
     @staticmethod
-    def _read_record(path: Path):
+    def _read_record(path: Path, *, directory: int | None = None):
         try:
-            record = json.loads(path.read_text())
+            if directory is None:
+                raw = path.read_text()
+            else:
+                snapshot = read_config_file(path.name, directory=directory, private=True)
+                if snapshot is None:
+                    return None
+                raw = snapshot.raw
+            record = json.loads(raw)
             if not isinstance(record, dict) or not all(
                 re.fullmatch("[a-f0-9]{32}", record.get(k, "")) for k in ("id", "owner")
             ):
@@ -480,6 +475,11 @@ class Runs:
         }
         if isinstance(configuration := r.get("configuration"), dict):
             view["configuration"] = configuration
+            if configuration.get('starter') is True and engine == LLAMA_CPP:
+                view['starter'] = True
+                invocation = props.get('InvocationID', '')
+                if invocation != '0' * 32 and re.fullmatch(r'[0-9a-f]{32}', invocation):
+                    view['starter_invocation'] = invocation
         if props["ActiveState"] == "failed":
             detail = f"{props['Result']} (status {props['ExecMainStatus']})"
             if self.legacy_observation and not r.get("failure"):
@@ -544,6 +544,52 @@ class Runs:
                 "detail": str(exc),
             }
 
+    def require_stopped_for_asset_recovery(self) -> None:
+        # Advanced launches can use the same assets, too. Fail closed on any
+        # managed run or unsettled claim; no HTTP or service control here.
+        try:
+            with locked_reservations(self.state_dir) as directory:
+                if not os.path.samestat(self._state_identity, os.fstat(directory)):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                record = self._read_record(self._file, directory=directory)
+                if record is not None and (record.get('submission_pending')
+                        or (record.get('failure') and record.get('port_released') is not True)
+                        or not _inactive_without_job(self._describe(record))):
+                    raise RuntimeError('An owned model or unsettled claim remains.')
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError('Stop any managed model in LMDash and check again before moving starter files.') from exc
+
+    def begin_shutdown(self) -> None:
+        if self._shutdown_guard is not None:
+            self._shutdown_guard(self._close_launch_gate)
+        else:
+            self._close_launch_gate()
+
+    def _close_launch_gate(self) -> None:
+        """Close the launch gate only if no recorded managed claim remains."""
+        # Keep this check and the gate publication under the same ordered
+        # locks used for Start, Switch, and Restore. In-flight and ambiguous
+        # submissions must be settled with the original run controls.
+        try:
+            with locked_reservations(self.state_dir) as directory, self._lock():
+                if not os.path.samestat(self._state_identity, os.fstat(directory)):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                record = self._read_record(self._file, directory=directory)
+                if record is not None:
+                    if record.get('submission_pending') or not _inactive_without_job(self._describe(record)):
+                        raise RuntimeError('An owned model or unsettled claim remains.')
+                    if record.get('failure') and record.get('port_released') is not True:
+                        raise RuntimeError('An unsettled model claim remains.')
+                if not os.path.samestat(self._state_identity, self.state_dir.stat()):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                self._shutting_down = True
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError('Cannot quit while a managed model or unverified model claim remains. Stop the owned model in the dashboard and retry.') from exc
+
+    def _require_launch_gate(self):
+        if self._shutting_down:
+            raise RuntimeError('LMDash is quitting; reopen it before starting a managed model.')
+
     def launch(
         self,
         argv: list[str],
@@ -555,9 +601,11 @@ class Runs:
         engine: str = LLAMA_CPP,
         identity: str | None = None,
         cwd: Path | None = None,
+        before_claim=None,
     ) -> dict:
         self.supervisor.require(launch=True)
         with self._reservation(), self._lock(mutate=True):
+            self._require_launch_gate()
             self._require_unreserved(port)
             old = self._read()
             current = self._status(old)
@@ -571,12 +619,14 @@ class Runs:
                 raise RuntimeError(
                     f"Confirm switching away from {current['name']} first."
                 )
-            return self._launch_locked(argv, name, port, old, current, configuration, engine, identity, cwd)
+            return self._launch_locked(argv, name, port, old, current, configuration, engine, identity, cwd,
+                                       **({'before_claim': before_claim} if before_claim else {}))
 
     def restore(self, expected_run_id: str, build) -> dict:
         """Rebuild validated argv from the saved model and options, under the run lock."""
         self.supervisor.require(launch=True)
         with self._reservation(), self._lock(mutate=True):
+            self._require_launch_gate()
             old = self._read()
             current = self._status(old)
             if (
@@ -595,10 +645,12 @@ class Runs:
             spec = build(configuration, previous["port"])
             if (spec.model_name, spec.port, spec.engine) != (previous["name"], previous["port"], previous.get("engine", LLAMA_CPP)):
                 raise RuntimeError("Previous launch metadata does not match its configuration.")
+            before_claim = getattr(spec, 'before_claim', None)
             return self._launch_locked(spec.argv, spec.model_name, spec.port, old, current,
-                                       configuration, spec.engine, spec.model_name, spec.cwd)
+                                       configuration, spec.engine, spec.model_name, spec.cwd,
+                                       **({'before_claim': before_claim} if before_claim else {}))
 
-    def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd):
+    def _launch_locked(self, argv, name, port, old, current, configuration, engine, identity, cwd, *, before_claim=None):
         self._require_unreserved(port)
         _validate(argv, name, port, engine)
         if engine not in _POLICIES or (engine != LLAMA_CPP and not identity):
@@ -606,6 +658,7 @@ class Runs:
         if (engine == MAYA and cwd is None) or (cwd is not None and (not cwd.is_absolute() or not cwd.is_dir())):
             raise ValueError("Missing valid engine working directory.")
         policy = _POLICIES[engine]
+        starter = engine == LLAMA_CPP and configuration is not None and configuration.get('starter') is True
         r: dict = {
             "id": uuid.uuid4().hex,
             "owner": uuid.uuid4().hex,
@@ -646,6 +699,8 @@ class Runs:
                 and _owns_listeners(int(self._describe(old)["MainPID"]), standalone_inodes)
             ):
                 raise RuntimeError("The standalone Maya port is occupied; refusing launch without a verified identity.")
+        if before_claim:
+            before_claim()
         if old and current["managed"]:
             if current["state"] == "failed":
                 if previous := _previous(old):
@@ -654,6 +709,8 @@ class Runs:
                 r["previous"] = {**{key: old[key] for key in ("configuration", "name", "port")},
                                  "engine": old.get("engine", LLAMA_CPP)}
             self._stop_owned(old)
+            if before_claim:
+                before_claim()
         r['submission_pending'] = True
         self._write(r)  # Write ownership before submission, not after process startup.
         if _listeners(port) or not _bindable(port):
@@ -673,8 +730,12 @@ class Runs:
             "--expand-environment=no",
             f"--property=TimeoutStopSec={policy.stop_seconds}s",
             *(f"--property={prop}" for prop in policy.properties),
+            *([f'--property=UnsetEnvironment={_STARTER_UNSET}'] if starter else []),
             *([f"--working-directory={cwd}"] if cwd is not None else []),
             "--",
+            # exec the exact reviewed engine argv, without inherited LLAMA_ARG_*
+            # or GGML backend settings from the user's service manager.
+            *(['/usr/bin/env', '-i', 'LC_ALL=C', 'PATH=/usr/bin:/bin'] if starter else []),
             *argv,
         ]
         try:
@@ -717,6 +778,59 @@ class Runs:
         r.pop('submission_pending', None)
         r['port_released'] = True
         self._write(r)
+
+    def test_starter(self, expected_run_id: str, expected_invocation_id: str, authorize) -> str:
+        self.supervisor.require()
+        with self._reservation(), self._lock():
+            with profile_directory(self.state_dir) as directory:
+                record = self._read_record(self._file, directory=directory)
+            if (not record or record['id'] != expected_run_id or record.get('engine') != LLAMA_CPP
+                    or record.get('failure') or record.get('submission_pending') or record.get('port_released')
+                    or not isinstance(record.get('configuration'), dict)
+                    or record['configuration'].get('starter') is not True):
+                raise RuntimeError('The selected CPU starter run changed or is not owned by LMDash.')
+            port = record['port']
+            self._require_unreserved(port)
+            props = self._describe(record)
+            if (props['LoadState'] != 'loaded' or props['ActiveState'] != 'active' or props.get('Job') != ''
+                    or not re.fullmatch(r'[0-9a-f]{32}', props.get('InvocationID', ''))
+                    or props['InvocationID'] == '0' * 32):
+                raise RuntimeError('The starter run is not active or its ownership is unconfirmed.')
+            if props['InvocationID'] != expected_invocation_id:
+                raise RuntimeError('The selected CPU starter invocation changed. Test the current run again.')
+            alias = authorize(record)  # Exact recipe, catalog entry and verified on-disk assets.
+            pid = int(props.get('MainPID', '0'))
+            expected = b'\x00'.join(map(os.fsencode, record['argv'])) + b'\x00'
+
+            def owned_sockets():
+                try:
+                    if pid <= 0 or not os.path.samefile(f'/proc/{pid}/exe', record['argv'][0]):
+                        return frozenset()
+                    with Path(f'/proc/{pid}/cmdline').open('rb') as proc:
+                        if proc.read(len(expected) + 1) != expected:
+                            return frozenset()
+                    sockets = _listener_metadata.listener_inodes(port, monotonic() + 0.5, exact_loopback=True)
+                    return sockets if _owns_listeners(pid, sockets) else frozenset()
+                except (OSError, ValueError):
+                    return frozenset()
+
+            if not socket_activation_excluded(port) or not (sockets := owned_sockets()):
+                raise RuntimeError('The starter does not own this loopback listener. No test was sent.')
+
+            def same_owner() -> bool:
+                current = self._describe(record)
+                return (all(current.get(key) == props.get(key) for key in ('InvocationID', 'MainPID', 'LoadState', 'ActiveState', 'Job'))
+                        and owned_sockets() == sockets)
+
+            def before_send() -> None:
+                # A concurrent handoff may accept TCP, but recheck before writing HTTP.
+                if not socket_activation_excluded(port) or not same_owner():
+                    raise RuntimeError('The starter listener changed. No test was sent.')
+
+            response = read_starter_completion(LoopbackEndpoint(port), alias, before_send=before_send)
+            if not same_owner():
+                raise RuntimeError('The starter restarted or stopped during the test. Test the current run again.')
+            return response
 
     def stop(self, expected_run_id: str) -> dict:
         self.supervisor.require()

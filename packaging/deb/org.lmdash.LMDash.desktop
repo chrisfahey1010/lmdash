@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=LMDash
+Comment=Manage local language models and services
+Exec=/usr/bin/lmdash open --desktop
+Icon=org.lmdash.LMDash
+Terminal=false
+Categories=Utility;
+Actions=Quit;
+
+[Desktop Action Quit]
+Name=Quit LMDash
+Exec=/usr/bin/lmdash quit --desktop
