@@ -445,6 +445,7 @@ test('CPU starter reviews the exact command and pins the reviewed default port i
   await guide(page).getByRole('button',{name:'Check again'}).press('Enter');
   await expect(guide(page).getByText('Setup and model library checked.')).toBeVisible();
   expect(f.starterLaunchPosts).toEqual([]);
+  await expect(review).toBeEnabled();
   await review.press('Enter');
   await expect(card.locator('pre:visible')).toHaveText(starterCommand);
   await expect(start).toBeEnabled();
@@ -530,10 +531,15 @@ test('CPU starter Start refuses a run that became managed after review without s
   await open(page);
   await local(page);
   const card=starterCard(page);
-  await card.getByRole('button',{name:'Review starter command'}).press('Enter');
+  const review=card.getByRole('button',{name:'Review starter command'});
+  const start=card.getByRole('button',{name:'Start CPU starter'});
+  // A keyboard press does not wait for the asynchronous starter job check.
+  await expect(review).toBeEnabled();
+  await review.press('Enter');
   await expect(card.locator('pre:visible')).toHaveText(starterCommand);
+  await expect(start).toBeEnabled();
   f.dashboard.run={...active};
-  await card.getByRole('button',{name:'Start CPU starter'}).press('Enter');
+  await start.press('Enter');
   await expect(card.getByText(/Stop the current managed model before starting the CPU starter/).first()).toBeVisible();
   expect(f.starterLaunchPosts.map(p=>p.path)).toEqual(['/api/preview']);
   expect(f.dashboard.posts).toEqual([]);
