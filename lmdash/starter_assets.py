@@ -370,7 +370,10 @@ def _verify_file(directory: int, name: str, size: int, digest: str, budget: _Bud
                 break
             hashed.update(chunk)
             remaining -= len(chunk)
-        if remaining or hashed.hexdigest() != digest or _file_identity(os.fstat(fd)) != identity:
+        verified = not remaining and hashed.hexdigest() == digest and _file_identity(os.fstat(fd)) == identity
+        # The last read or hash can use up the budget, even with no next chunk.
+        budget.check()
+        if not verified:
             raise _Rejected('An existing starter file failed verification. LMDash did not replace it.')
     return identity
 

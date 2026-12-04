@@ -149,6 +149,35 @@ test('a fresh dashboard offers both routes without scanning, probing or starting
     !['GET /api/setup/status','GET /api/status','GET /api/library','GET /api/logs'].includes(request))).toEqual([]);
 });
 
+test('CPU starter engine verification timeout offers retry without recovery or refresh',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,engine_downloaded:true};
+  const timed:unknown[]=[];
+  await page.route('**/api/setup/starter/engine',async route=>{
+    timed.push(route.request().postDataJSON());
+    await route.fulfill({json:{...f.setup,engine:{state:'needs_input',reason:'starter_verification_timed_out',candidates:[]}}});
+  },{times:1});
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page),verify=card.getByRole('button',{name:'Verify / Use starter engine'});
+  await expect(verify).toBeEnabled();
+  const before=f.requests.length;
+  await verify.press('Enter');
+  await expect(card.getByRole('alert')).toHaveText('Starter engine verification timed out. Choose Verify / Use starter engine to try again.');
+  await expect(card.getByRole('button',{name:'Show recovery steps'})).toHaveCount(0);
+  await expect(verify).toBeEnabled();
+  await expect(verify).toBeFocused();
+  expect(timed).toEqual([{}]);
+  expect(f.requests.slice(before).filter(r=>r.includes(' /api/'))).toEqual([]);
+
+  await verify.press('Enter');
+  await expect(card.getByText('Starter engine verified.',{exact:true})).toBeVisible();
+  expect(f.setupPosts).toEqual([{path:'/api/setup/starter/engine',body:{},marker:'1'}]);
+});
+
 test('CPU starter shows manifest sources and sizes before an explicit mobile download',async({page})=>{
   await page.setViewportSize({width:390,height:780});
   const f=await setupFixture(page);

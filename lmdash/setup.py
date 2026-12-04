@@ -498,6 +498,8 @@ def _confirm_candidate(paths: ProfilePaths, binary: Path, identity: tuple[int, .
         result = _confirm_binary(binary, identity)
         if starter.engine_signature() == before:
             return result
+    except TimeoutError:
+        return Check('needs_input', 'starter_verification_timed_out', 'retry_verification')
     except (OSError, RuntimeError):
         pass
     return Check('conflict', 'starter_asset_changed', 'verify_download')

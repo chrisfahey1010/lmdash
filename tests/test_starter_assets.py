@@ -110,6 +110,34 @@ def download_clock(monkeypatch):
 
 
 @pytest.fixture
+def delay_final_hash(monkeypatch, download_clock):
+    from lmdash import starter_assets as starter
+
+    def delay(*, size, seconds):
+        # Use a real file and SHA-256. Only the last update advances time.
+        monkeypatch.setattr(starter, '_CHUNK', size - 1)
+        chunks = []
+
+        class TimedHash:
+            def __init__(self):
+                self.digest = sha256()
+
+            def update(self, chunk):
+                self.digest.update(chunk)
+                chunks.append(len(chunk))
+                if len(chunk) == 1:
+                    download_clock.now += seconds
+
+            def hexdigest(self):
+                return self.digest.hexdigest()
+
+        monkeypatch.setattr(starter, 'sha256', TimedHash)
+        return chunks
+
+    return delay
+
+
+@pytest.fixture
 def timed_downloads(monkeypatch, download_clock):
     from lmdash import starter_assets as starter
 
@@ -338,6 +366,26 @@ def test_existing_model_is_reused_or_left_untouched(tmp_path, model_fixture, exi
         assert path.readlink() == target
 
 
+@pytest.mark.parametrize('matches_digest', [True, False], ids=['correct-digest', 'wrong-digest'])
+def test_cached_verification_times_out_during_final_hash(tmp_path, model_fixture, delay_final_hash, matches_digest):
+    starter, data = model_fixture
+    assets = starter.StarterAssets(tmp_path / 'data')
+    path = assets.model_path
+    path.parent.mkdir(parents=True, mode=0o700)
+    cached = data if matches_digest else b'!' * len(data)
+    path.write_bytes(cached)
+    path.chmod(0o600)
+    before = starter._file_identity(path.stat())
+    chunks = delay_final_hash(size=len(data), seconds=16)  # Model verification has 15 seconds.
+
+    with pytest.raises(TimeoutError):
+        assets.verify_model()
+
+    assert chunks == [len(data) - 1, 1]
+    assert starter._file_identity(path.stat()) == before
+    assert path.read_bytes() == cached
+
+
 def test_normal_quit_refuses_until_cancel_has_cleaned_staging(profile, model_fixture, monkeypatch):
     from lmdash.__main__ import assemble
     from lmdash import starter_assets
@@ -543,6 +591,37 @@ def local_starter(profile, monkeypatch):
     monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=path.stat().st_size,
                                                 sha256=sha256(path.read_bytes()).hexdigest()))
     return settings, assets, marker
+
+
+def test_explicit_starter_engine_verify_can_retry_after_hash_timeout(local_starter, delay_final_hash):
+    from lmdash import starter_assets as starter
+
+    settings, assets, marker = local_starter
+    binary = assets.engine_path
+    original = binary.read_bytes()
+    identity = starter._file_identity(binary.stat())
+    chunks = delay_final_hash(size=len(original), seconds=11)  # Engine verification has 10 seconds.
+    with listener() as (sock, port):
+        backend = backend_for(settings, default_port=port)
+        config = settings.config_path.read_bytes()
+        with client_for(backend, settings) as client:
+            response = client.post('/api/setup/starter/engine', json={})
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert result['engine']['state'] == 'needs_input'
+            assert result['engine']['reason'] == 'starter_verification_timed_out'
+            assert result['starter']['engine_downloaded'] and not result['starter']['engine_verified']
+            assert 'recovery' not in result and str(assets.root) not in response.text
+            assert chunks == [len(original) - 1, 1] and not marker.exists()
+            assert settings.config_path.read_bytes() == config
+            assert starter._file_identity(binary.stat()) == identity and binary.read_bytes() == original
+            assert not select([sock], [], [], 0)[0]
+
+            delay_final_hash(size=len(original), seconds=0)
+            retry = client.post('/api/setup/starter/engine', json={})
+            assert retry.is_success and retry.json()['starter']['engine_verified'], retry.text
+            assert marker.read_text().splitlines() == ['--version', '--help']
+            assert starter._file_identity(binary.stat()) == identity and binary.read_bytes() == original
 
 
 @pytest.mark.parametrize('rejected', ['engine', 'model'])

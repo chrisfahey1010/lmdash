@@ -205,7 +205,9 @@ export default function Dashboard(){
   async function prepareStarter(asset:'engine'|'model'){
     if(action)return;
     await withLock(async()=>{
-      const {starter}=await setup.load(`/setup/starter/${asset}`,{});
+      const {starter,engine:engineCheck}=await setup.load(`/setup/starter/${asset}`,{});
+      if(asset==='engine'&&engineCheck.reason==='starter_verification_timed_out')
+        throw new Error('Starter engine verification timed out. Choose Verify / Use starter engine to try again.');
       await refreshWorkspace();
       if(asset==='engine'&&!starter?.engine_verified)throw new Error('LMDash could not verify the starter engine. Check setup and try again.');
       if(asset==='model'&&!starter?.model_id)throw new Error('LMDash could not add the starter model. Check setup and try again.');
