@@ -13,6 +13,7 @@ from urllib.request import Request
 
 import pytest
 
+from release_fixtures import candidate_source, git, synthetic_stage
 from test_library import gguf
 from test_onboarding import (LOCAL, exercise_engine_guide, listener, local_json, local_read,
                              read_local_guide_commands, run_setup_example, running_dashboard, spare_port, write_profile)
@@ -28,23 +29,14 @@ def run(*args, cwd=ROOT, env=None):
 
 
 @pytest.fixture
-def candidate_source(tmp_path):
-    if not (ROOT / 'web/dist/index.html').is_file():
-        pytest.skip('Build candidate assets first: npm --prefix web run build')
-    source = tmp_path / 'source'
-    source.mkdir()
-    for name in ('lmdash', 'packaging', 'examples', 'web/dist', 'web/public'):
-        shutil.copytree(ROOT / name, source / name, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
-    for name in ('pyproject.toml', 'uv.lock', 'README.md', 'SETUP.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'):
-        shutil.copyfile(ROOT / name, source / name)
-    (source / 'install.py').write_text('# Stand-in for the builder unit test only\n')
-    return source
+def candidate(tmp_path):
+    source = candidate_source(tmp_path / 'source')
+    return source, synthetic_stage(source, tmp_path / 'web stage')
 
 
-def build_export(source, output):
-    revision = run('git', 'rev-parse', 'HEAD').stdout.strip()
-    return run(sys.executable, source / 'packaging/build_release.py', '--tag', TAG,
-               '--output-dir', output, '--revision', revision, cwd=source)
+def build_candidate(source, stage, output):
+    return run(sys.executable, '-I', '-B', '-S', source / 'packaging/build_release.py', '--tag', TAG,
+               '--output-dir', output, '--web-build', stage, cwd=source)
 
 
 def test_dashboard_notice_inventory_matches_the_lock():
@@ -60,19 +52,18 @@ def test_dashboard_notice_inventory_matches_the_lock():
     assert recorded == runtime
 
 
-def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate_source):
-    source = candidate_source
+def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate, tmp_path):
+    source, stage = candidate
     (source / 'tests').mkdir()
     (source / 'web/src').mkdir()
     for name in ('.env', 'private.db', 'lmdash/private.py', 'lmdash/sentinel.gguf',
                  'lmdash/stray.pyc', 'web/src/private.ts', 'tests/personal.py', 'packaging/private.py'):
         (source / name).write_text('PRIVATE LEAK SENTINEL')
-    (source / 'lmdash/_legacy_higgs.py').write_text('PRIVATE LEAK SENTINEL')
-    revision = run('git', 'rev-parse', 'HEAD').stdout.strip()
-    for output in (source / 'out-a', source / 'out-b'):
-        result = build_export(source, output)
+    revision = git(source, 'rev-parse', 'HEAD')
+    for output in (tmp_path / 'out-a', tmp_path / 'out-b'):
+        result = build_candidate(source, stage, output)
         assert result.returncode == 0, result.stderr
-    a, b = [(source / d / (STEM + '.tar.gz')) for d in ('out-a', 'out-b')]
+    a, b = [(tmp_path / d / (STEM + '.tar.gz')) for d in ('out-a', 'out-b')]
     assert a.read_bytes() == b.read_bytes()
     digest = hashlib.sha256(a.read_bytes()).hexdigest()
     assert a.with_suffix('.gz.sha256').read_text() == f'{digest}  {a.name}\n'
@@ -100,20 +91,22 @@ def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate_source):
         }
 
 
-def test_bundle_refuses_unapproved_asset(candidate_source):
-    (candidate_source / 'web/dist/assets/private.log').write_text('PRIVATE LEAK SENTINEL')
-    output = candidate_source / 'out'
-    result = build_export(candidate_source, output)
+def test_bundle_refuses_unapproved_asset(candidate, tmp_path):
+    source, stage = candidate
+    (stage / 'dist/assets/private.log').write_text('PRIVATE LEAK SENTINEL')
+    output = tmp_path / 'out'
+    result = build_candidate(source, stage, output)
     assert result.returncode == 1 and 'Unapproved entries' in result.stderr
     assert not output.exists()
 
 
-def test_bundle_refuses_a_symlink_even_at_an_allowed_path(candidate_source):
-    icon = candidate_source / 'web/dist/mark.svg'
+def test_bundle_refuses_a_symlink_even_at_an_allowed_path(candidate, tmp_path):
+    source, stage = candidate
+    icon = stage / 'dist/mark.svg'
     icon.unlink()
-    icon.symlink_to('../public/mark.svg')
-    output = candidate_source / 'out'
-    result = build_export(candidate_source, output)
+    icon.symlink_to(source / 'web/public/mark.svg')
+    output = tmp_path / 'out'
+    result = build_candidate(source, stage, output)
     assert result.returncode == 1 and 'Not a standalone regular file' in result.stderr
     assert not output.exists()
 

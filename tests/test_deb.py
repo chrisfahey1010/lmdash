@@ -18,30 +18,19 @@ import tomllib
 
 import pytest
 
+from release_fixtures import candidate_source, commit, git, output_hashes, synthetic_stage
 from test_onboarding import listener, local_json, local_read, running_dashboard, spare_port, write_profile
+from test_web_build import cli, fresh_web
 
 
 ROOT = Path(__file__).resolve().parents[1]
 TAG = 'v0.1.0-rc.1'
-REVISION = '6d36b7d724e384cb468901fda4a51fd5c22bb7e1'
 RUNTIME = set('annotated-doc annotated-types anyio click fastapi h11 idna opentelemetry-api '
               'pydantic pydantic-core starlette typing-extensions typing-inspection uvicorn'.split())
 
 
 def run(*args, **kwargs):
     return subprocess.run(args, capture_output=True, check=True, timeout=90, **kwargs).stdout
-
-
-def candidate_ui(root):
-    # A valid minimal dist matching the release allowlist. The CLI smoke builds Vite separately.
-    assets = root / 'web/dist/assets'
-    assets.mkdir(parents=True)
-    (assets / 'index-abcDEF01.js').write_text('void 0;')
-    (assets / 'index-abcDEF02.css').write_text('body {}')
-    (assets.parent / 'index.html').write_text(
-        '<link rel="icon" href="/mark.svg"><link href="/assets/index-abcDEF02.css">'
-        '<script src="/assets/index-abcDEF01.js"></script>')
-    shutil.copyfile(root / 'web/public/mark.svg', assets.parent / 'mark.svg')
 
 
 def vendor_fixture(_uv, scratch, _requirements, out):
@@ -92,18 +81,13 @@ def builder(tmp_path, monkeypatch):
         pytest.skip('Requires Ubuntu 24.04 amd64')
     monkeypatch.syspath_prepend(str(ROOT / 'packaging'))
     import build_deb
-    import build_release
 
-    source = tmp_path / 'source export'
-    for name in (*build_release.APP_FILES, *build_deb.DEB_INPUTS, 'web/public/mark.svg'):
-        target = source / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / name, target)
-    candidate_ui(source)
+    source = candidate_source(tmp_path / 'source checkout')
+    stage = synthetic_stage(source, tmp_path / 'web stage')
     monkeypatch.setattr(build_deb, 'ROOT', source)
     if os.environ.get('LMDASH_DEB_REAL_WHEELS') != '1':
         monkeypatch.setattr(build_deb, 'install_wheels', vendor_fixture)
-    return build_deb, source
+    return build_deb, source, stage
 
 
 def archive_members(deb, option):
@@ -121,6 +105,33 @@ def archive_members(deb, option):
                 assert stream is not None
                 members[name] = stream.read()
         return members
+
+
+def test_both_formats_embed_the_same_fresh_frontend(builder, fresh_web, tmp_path, monkeypatch):
+    builder, _, _ = builder
+    source, stage = fresh_web
+    output = tmp_path / 'shared output'
+    result = cli(source, 'build_release.py', '--tag', TAG, '--output-dir', output, '--web-build', stage)
+    assert result.returncode == 0, result.stderr
+    monkeypatch.setattr(builder, 'ROOT', source)
+    deb = builder.build(TAG, output, stage)
+    prefix = 'usr/lib/lmdash/'
+    deb_files = archive_members(deb, '--fsys-tarfile')
+    deb_meta = json.loads(deb_files[prefix + 'desktop-build.json'])
+    with tarfile.open(output / f'lmdash-{TAG}-linux-x86_64.tar.gz') as archive:
+        bundle_files = {}
+        for member in archive:
+            stream = archive.extractfile(member)
+            assert stream is not None
+            bundle_files[member.name.split('/', 1)[1]] = stream.read()
+    bundle_meta = json.loads(bundle_files['release.json'])
+    stamp = json.loads((stage / 'provenance.json').read_text())
+    assert bundle_meta['source_revision'] == deb_meta['source_revision'] == stamp['source_revision']
+    assert {n: h for n, h in bundle_meta['files'].items() if n.startswith('web/dist/')} == stamp['outputs']
+    assert {n.removeprefix(prefix): h for n, h in deb_meta['files'].items()
+            if n.startswith(prefix + 'web/dist/')} == stamp['outputs'] == output_hashes(stage / 'dist')
+    for name in stamp['outputs']:
+        assert deb_files[prefix + name] == bundle_files[name] == (stage / name.removeprefix('web/')).read_bytes()
 
 
 @pytest.mark.skipif('LMDASH_RELEASE_DEB' not in os.environ, reason='Pass a built Noble candidate package')
@@ -192,15 +203,15 @@ def test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui(tmp_path):
 
 
 def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, monkeypatch):
-    builder, source = builder
+    builder, source, stage = builder
     # Excluded source/profile artifacts, also planted at known workstation-specific locations.
     for name in ('.env', 'private.db', 'lmdash/private.py', 'lmdash/sentinel.gguf',
-                 'lmdash/_legacy_higgs.py', 'packaging/private.py', 'packaging/deb/postinst'):
+                 'packaging/private.py', 'packaging/deb/postinst'):
         (source / name).write_text('PRIVATE LEAK SENTINEL')
     for key in ('PIP_INDEX_URL', 'UV_INDEX', 'UV_DEFAULT_INDEX', 'UV_EXTRA_INDEX_URL',
                 'UV_CONFIG_FILE', 'UV_CONSTRAINT', 'PYTHONPATH', 'CONDA_PREFIX'):
         monkeypatch.setenv(key, str(tmp_path / 'bogus-index-config'))
-    deb = builder.build(TAG, REVISION, tmp_path / 'out')
+    deb = builder.build(TAG, tmp_path / 'out', stage)
     assert deb.name == 'lmdash-v0.1.0-rc.1-ubuntu24.04-amd64.deb'
     assert run('dpkg-deb', '--field', deb, 'Version', text=True).strip() == '0.1.0~rc.1'
     assert run('dpkg-deb', '--field', deb, 'Architecture', text=True).strip() == 'amd64'
@@ -209,7 +220,7 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
 
     files = archive_members(deb, '--fsys-tarfile')
     meta = json.loads(files.pop('usr/lib/lmdash/desktop-build.json'))
-    assert meta['schema_version'] == 1 and meta['tag'] == TAG and meta['source_revision'] == REVISION
+    assert meta['schema_version'] == 1 and meta['tag'] == TAG and meta['source_revision'] == git(source, 'rev-parse', 'HEAD')
     assert meta['platform'] == 'ubuntu24.04-amd64'
     build_id = meta.pop('build_id')
     assert build_id == hashlib.sha256((json.dumps(meta, sort_keys=True, indent=2) + '\n').encode()).hexdigest()
@@ -240,16 +251,16 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
 
 
 def test_deb_builds_are_reproducible_and_identity_tracks_inputs(builder, tmp_path, monkeypatch):
-    builder, source = builder
-    a = builder.build(TAG, REVISION, tmp_path / 'one')
+    builder, source, stage = builder
+    a = builder.build(TAG, tmp_path / 'one', stage)
     monkeypatch.setenv('SOURCE_DATE_EPOCH', '1234567')
     monkeypatch.setenv('DPKG_DEB_COMPRESSOR_TYPE', 'gzip')
-    for path in (source / 'lmdash/__init__.py', source / 'web/dist/index.html'):
+    for path in (source / 'lmdash/__init__.py', stage / 'dist/index.html'):
         path.chmod(0o600)
         os.utime(path, (1234567, 1234567))
     previous = os.umask(0o077)
     try:
-        b = builder.build(TAG, REVISION, tmp_path / 'two longer')
+        b = builder.build(TAG, tmp_path / 'two longer', stage)
     finally:
         os.umask(previous)
     assert a.read_bytes() == b.read_bytes()
@@ -259,11 +270,13 @@ def test_deb_builds_are_reproducible_and_identity_tracks_inputs(builder, tmp_pat
         files = archive_members(deb, '--fsys-tarfile')
         return json.loads(files['usr/lib/lmdash/desktop-build.json'])
 
-    changed_tag = builder.build('v0.1.0', REVISION, tmp_path / 'three')
+    changed_tag = builder.build('v0.1.0', tmp_path / 'three', stage)
     run('dpkg', '--compare-versions', '0.1.0~rc.1', 'lt', '0.1.0')
     with (source / 'lmdash/__init__.py').open('ab') as app:
         app.write(b'\n# Changed input\n')
-    changed_source = builder.build(TAG, REVISION, tmp_path / 'four')
+    commit(source)
+    rebuilt_stage = synthetic_stage(source, tmp_path / 'new stage')
+    changed_source = builder.build(TAG, tmp_path / 'four', rebuilt_stage)
     for field in ('build_id', 'unit_description'):
         assert len({identity(deb)[field] for deb in (a, changed_tag, changed_source)}) == 3
 
@@ -278,12 +291,12 @@ def test_deb_builds_are_reproducible_and_identity_tracks_inputs(builder, tmp_pat
     ('changed-wheel-bytes', 'Wheel RECORD digest or length differs'),
 ])
 def test_deb_rejects_unsafe_inputs(builder, tmp_path, monkeypatch, defect, error):
-    builder, source = builder
+    builder, source, stage = builder
     if defect == 'stray-asset':
-        (source / 'web/dist/assets/sentinel.txt').touch()
+        (stage / 'dist/assets/sentinel.txt').touch()
     elif defect == 'asset-symlink':
-        (source / 'web/dist/mark.svg').unlink()
-        (source / 'web/dist/mark.svg').symlink_to('../public/mark.svg')
+        (stage / 'dist/mark.svg').unlink()
+        (stage / 'dist/mark.svg').symlink_to(source / 'web/public/mark.svg')
     elif defect == 'unit-symlink':
         unit = source / 'packaging/deb/lmdash-desktop.service'
         unit.rename(unit.with_suffix('.saved'))
@@ -291,6 +304,8 @@ def test_deb_rejects_unsafe_inputs(builder, tmp_path, monkeypatch, defect, error
     elif defect == 'foreign-index':
         lock = source / 'uv.lock'
         lock.write_text(lock.read_text().replace('https://pypi.org/simple', 'https://example.invalid/simple', 1))
+        commit(source)
+        stage = synthetic_stage(source, tmp_path / 'foreign lock stage')
     else:
         def corrupt_vendor(uv, scratch, requirements, target):
             vendor_fixture(uv, scratch, requirements, target)
@@ -304,29 +319,22 @@ def test_deb_rejects_unsafe_inputs(builder, tmp_path, monkeypatch, defect, error
         monkeypatch.setattr(builder, 'install_wheels', corrupt_vendor)
     output = tmp_path / 'out'
     with pytest.raises(ValueError, match=error):
-        builder.build(TAG, REVISION, output)
+        builder.build(TAG, output, stage)
     assert not list(output.glob('*'))
 
 
 def test_git_provenance_requires_the_source_checkout_root(builder, tmp_path, monkeypatch):
-    builder, source = builder
-    repo = shutil.copytree(source, tmp_path / 'repo')
-    run('git', 'init', '-q', cwd=repo)
-    (repo / '.gitignore').write_text('/ignored/\n/web/dist/\n')
-    run('git', 'add', '.', cwd=repo)
-    run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
-        '-c', 'core.hooksPath=/dev/null',
-        'commit', '-qm', 'fixture', cwd=repo)
-    nested = repo / 'ignored'
-    shutil.copytree(source, nested)
+    builder, source, stage = builder
+    nested = source / 'nested export'
+    shutil.copytree(source, nested, ignore=shutil.ignore_patterns('.git', nested.name))
     monkeypatch.setattr(builder, 'ROOT', nested)
     with pytest.raises(ValueError, match='checkout root'):
-        builder.build(TAG, None, tmp_path / 'out')
+        builder.build(TAG, tmp_path / 'out', stage)
 
 
 @pytest.mark.skipif(os.environ.get('LMDASH_DEB_REAL_WHEELS') != '1', reason='Requires reviewed PyPI wheel fetch')
 def test_deb_refuses_a_real_wheel_without_a_matching_hash(builder, tmp_path, monkeypatch):
-    builder, _ = builder
+    builder, _, stage = builder
     export = builder.export_requirements
 
     def mismatched_export(*args):
@@ -339,14 +347,14 @@ def test_deb_refuses_a_real_wheel_without_a_matching_hash(builder, tmp_path, mon
     monkeypatch.setattr(builder, 'export_requirements', mismatched_export)
     output = tmp_path / 'out'
     with pytest.raises(subprocess.CalledProcessError) as failure:
-        builder.build(TAG, REVISION, output)
+        builder.build(TAG, output, stage)
     assert 'hash mismatch' in failure.value.stderr.lower()
     assert not list(output.glob('*'))
 
 
 def test_deb_static_desktop_contract(builder, tmp_path):
-    builder, _ = builder
-    deb = builder.build(TAG, REVISION, tmp_path / 'out')
+    builder, _, stage = builder
+    deb = builder.build(TAG, tmp_path / 'out', stage)
     extraction = tmp_path / 'extract without registering'
     run('dpkg-deb', '--extract', deb, extraction)
     desktop = extraction / 'usr/share/applications/org.lmdash.LMDash.desktop'
@@ -390,8 +398,8 @@ def test_deb_launchers_use_isolated_python_and_keep_the_desktop_session(builder,
     except subprocess.CalledProcessError as exc:
         pytest.skip(f'bwrap namespace unavailable: {exc.stderr.decode().strip()}')
 
-    builder, _ = builder
-    deb = builder.build(TAG, REVISION, tmp_path / 'out')
+    builder, _, stage = builder
+    deb = builder.build(TAG, tmp_path / 'out', stage)
     extraction = tmp_path / 'extracted'
     run('dpkg-deb', '--extract', deb, extraction)
     launcher = extraction / 'usr/bin/lmdash'

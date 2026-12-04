@@ -142,16 +142,20 @@ LMDASH_BROWSER_SMOKE=1 .venv/bin/pytest -qs tests/test_onboarding.py::test_blank
 
 ### Build a release candidate
 
-Use a clean, isolated checkout of the reviewed commit on Ubuntu 24.04 amd64. Build the web assets once; both builders use that same Vite output. The `.deb` builder needs `uv` and Ubuntu's system Python 3.12.
+Use a clean, isolated Git checkout of the reviewed commit on Ubuntu 24.04 amd64, with system Python 3.12, npm, and `uv` (for the `.deb`). The release build does not use the development `web/dist`. Stage one fresh frontend with Node 22.23.4 and pass its absolute path to both builders. The label below does not create a Git tag.
 
 ```sh
-npm --prefix web ci
-npm --prefix web run build
-python3.12 packaging/build_release.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
-python3.12 -I -B -S packaging/build_deb.py --tag v0.1.0-rc.1 --output-dir /absolute/path/to/release-output
+stage_root=$(mktemp -d "${TMPDIR:-/tmp}/lmdash-candidate.XXXXXXXX")
+tag=v0.1.0-ci.0.1
+npm exec --yes --package=node@22.23.4 -- /usr/bin/python3.12 -I -B -S \
+  packaging/build_web.py --output-dir "$stage_root/web"
+/usr/bin/python3.12 -I -B -S packaging/build_release.py --tag "$tag" \
+  --web-build "$stage_root/web" --output-dir "$stage_root/packages"
+/usr/bin/python3.12 -I -B -S packaging/build_deb.py --tag "$tag" \
+  --web-build "$stage_root/web" --output-dir "$stage_root/packages"
 ```
 
-Both packages include their source commit, a file inventory with SHA-256 hashes, and the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Check the separate `.sha256` file before extracting or installing. CI exercises both built artifacts and archives them with their checksums and manifests; it does not publish a GitHub Release. Follow the [maintainer release procedure](https://github.com/chrisfahey1010/lmdash/blob/main/RELEASING.md) for qualification and separate publication approval.
+The private stage records SHA-256 hashes of committed inputs and the allowlisted Vite output, bound to Git HEAD. Both builders verify it; after changing commits, build a new stage. Source exports without a Git checkout are not supported. Both packages include their source commit, a file inventory with SHA-256 hashes, and the [MIT license](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md). Check the separate `.sha256` file before extracting or installing. CI exercises both artifacts and saves them with their checksums and manifests; it does not publish a GitHub Release. Follow the [maintainer release procedure](https://github.com/chrisfahey1010/lmdash/blob/main/RELEASING.md) for qualification and separate publication approval.
 
 ## Remove source-checkout desktop integration
 

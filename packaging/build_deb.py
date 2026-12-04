@@ -1,4 +1,4 @@
-"""Build the Ubuntu Noble amd64 .deb from a reviewed tree and the existing web/dist."""
+"""Build the Ubuntu Noble amd64 .deb from reviewed source and a verified frontend stage."""
 
 import argparse
 import base64
@@ -19,7 +19,8 @@ import tomllib
 
 # Also allow a caller to run the builder with Python's isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_release import ROOT, candidate_identity, read_regular, release_files
+from build_release import candidate_inputs
+from build_web import ROOT, read_regular
 
 
 PLATFORM = 'ubuntu24.04-amd64'
@@ -36,7 +37,8 @@ ASSETS = {
 }
 CONTROL = 'packaging/deb/control'
 DEB_APP_FILES = ('lmdash/package_desktop.py',)
-DEB_INPUTS = ('packaging/build_deb.py', 'packaging/build_release.py', CONTROL, *ASSETS, *DEB_APP_FILES)
+DEB_INPUTS = ('packaging/build_deb.py', 'packaging/build_release.py', 'packaging/build_web.py',
+              CONTROL, *ASSETS, *DEB_APP_FILES)
 TAR_ONLY = {'install.py', 'packaging/install_user.py', 'packaging/lmdash.svg'}
 BUILD_ENV = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8', 'SOURCE_DATE_EPOCH': '0'}
 # Review new (or renamed) packages and top-level modules before redistributing them.
@@ -202,16 +204,14 @@ def stage_package(stage, payload, control, debian_version):
         os.utime(path, (0, 0))
 
 
-def build(tag, revision, out):
-    git_env = {**BUILD_ENV, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
-    version, revision = candidate_identity(ROOT, tag, revision, out, extra_inputs=DEB_INPUTS, git_env=git_env)
+def build(tag, out, web_stage):
+    version, revision, app_files, inputs = candidate_inputs(ROOT, tag, out, web_stage, extra_inputs=DEB_INPUTS)
     prerelease = tag[len(version) + 1:].removeprefix('-')
     if '-' in prerelease:
         raise ValueError('Use dots rather than hyphens within the .deb prerelease suffix.')
     debian_version = version + ('~' + prerelease if prerelease else '')
     check_platform()
-    app_files = release_files(ROOT, version)
-    inputs = {name: read_regular(ROOT, name) for name in DEB_INPUTS}
+
     payload = {f'{APP}/{name}': content for name, content in app_files.items() if name not in TAR_ONLY}
     payload.update({f'{APP}/{name}': inputs[name] for name in DEB_APP_FILES})
     payload.update({target: inputs[source] for source, target in ASSETS.items()})
@@ -269,10 +269,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag', required=True, help='Reviewed label (does not create a Git tag).')
     parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--revision', help='Full commit hash for a reviewed source export without .git.')
+    parser.add_argument('--web-build', required=True, type=Path, help='Absolute stage from build_web.py.')
     args = parser.parse_args()
     try:
-        archive = build(args.tag, args.revision, args.output_dir)
+        archive = build(args.tag, args.output_dir, args.web_build)
     except subprocess.CalledProcessError as exc:
         parser.exit(1, f'Cannot build .deb: {exc.stderr or exc}\n')
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:

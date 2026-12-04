@@ -22,13 +22,27 @@ rebuild or restart the installed workstation checkout.
    run. Record its URL, run ID, attempt, `headSha`, and success. Download its exact
    `lmdash-TAG-linux-amd64-run-RUN-attempt-ATTEMPT` artifact by name with
    `gh run download RUN --name EXACT_NAME --dir QUALIFIED_DIR` into a fresh private
-   directory. Save it before the Actions retention period expires. CI builds from
-   one Vite output, compares the two independent package builds byte-for-byte and
-   exercises the files from the first build. Save those files, not a later rebuild.
+   directory. Save it before the Actions retention period expires. CI stages one
+   locked Vite build from clean Git HEAD, runs browser checks on an exact copy,
+   and builds both formats twice from that stage. It compares archives and
+   checksum sidecars byte-for-byte, checks both manifest UI inventories against
+   the stage, and exercises the files from the first build. Save those files,
+   not a later rebuild.
 4. Check both `.sha256` files before install/extraction. Compare the SHA-256 of
    all six files with that run attempt's job summary and save that evidence off
    the candidate directory. Compare the two exported manifests to the embedded
    manifests and bind both to the reviewed full commit and exact tag.
+
+For a local rehearsal, follow [Build a release candidate](README.md#build-a-release-candidate)
+in an isolated, clean Git worktree. Use the same `--web-build` path with a second
+package output directory and compare each archive and `.sha256` with `cmp`.
+To test the same UI locally, install the locked browser test dependencies with
+`npm --prefix web ci`, copy the stage's `dist/` to an absent `web/dist` in that
+worktree, and run `npm exec -- playwright test` from `web/` (set
+`LMDASH_PLAYWRIGHT_PORT` to a spare loopback port). Do not run `npm test` for this
+check: it rebuilds the UI. `provenance.json` remains private alongside `dist/`;
+it prevents accidental revision/input/output mismatch, not a malicious builder.
+No `--revision` override or unverified source export is accepted.
 
 In the examples below, set `TAG`, `COMMIT` and `QUALIFIED_DIR` to the values
 verified above. Run in Bash (`set -euo pipefail`). File naming is exact:

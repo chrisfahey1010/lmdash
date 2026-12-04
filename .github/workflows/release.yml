@@ -49,10 +49,18 @@ jobs:
           version: '0.11.23'
           enable-cache: false
       - name: Build locked frontend and prepare tests
+        shell: bash
         run: |
+          set -euo pipefail
           uv sync --locked --python /usr/bin/python3.12 --no-python-downloads
+          /usr/bin/python3.12 -I -B -S packaging/build_web.py --output-dir "$RUNNER_TEMP/lmdash-web"
+          # Install the browser test runner, not a second UI build. Playwright and
+          # the Python dashboard both serve this exact copy of the package input.
           npm --prefix web ci --no-audit --no-fund
-          npm --prefix web run build
+          test ! -e web/dist
+          test ! -L web/dist
+          cp -R -- "$RUNNER_TEMP/lmdash-web/dist" web/dist
+          diff -r --no-dereference -- "$RUNNER_TEMP/lmdash-web/dist" web/dist
       - name: Backend and installer tests
         run: env -u PYTHONPATH .venv/bin/python -m pytest -q
       - name: Browser tests
@@ -86,9 +94,11 @@ jobs:
           TARBALL: ${{ steps.candidate.outputs.tarball }}
         run: |
           set -euo pipefail
+          stage="$RUNNER_TEMP/lmdash-web"
+          diff -r --no-dereference -- "$stage/dist" web/dist
           for output in "$RUNNER_TEMP/lmdash-release" "$RUNNER_TEMP/lmdash-repro"; do
-            /usr/bin/python3.12 -I -B -S packaging/build_release.py --tag "$CANDIDATE_TAG" --output-dir "$output"
-            /usr/bin/python3.12 -I -B -S packaging/build_deb.py --tag "$CANDIDATE_TAG" --output-dir "$output"
+            /usr/bin/python3.12 -I -B -S packaging/build_release.py --tag "$CANDIDATE_TAG" --web-build "$stage" --output-dir "$output"
+            /usr/bin/python3.12 -I -B -S packaging/build_deb.py --tag "$CANDIDATE_TAG" --web-build "$stage" --output-dir "$output"
           done
           for file in "$DEB" "$DEB.sha256" "$TARBALL" "$TARBALL.sha256"; do
             cmp "$RUNNER_TEMP/lmdash-release/$file" "$RUNNER_TEMP/lmdash-repro/$file"
@@ -100,6 +110,9 @@ jobs:
           for manifest in "$DEB.manifest.json" "$TARBALL.manifest.json"; do
             jq -e --arg tag "$CANDIDATE_TAG" --arg commit "$CANDIDATE_COMMIT" \
               '.tag == $tag and .source_revision == $commit' "$manifest" >/dev/null
+            jq -e --slurpfile stamp "$stage/provenance.json" '
+              (.files | with_entries(.key |= ltrimstr("usr/lib/lmdash/") | select(.key | startswith("web/dist/"))))
+              == $stamp[0].outputs' "$manifest" >/dev/null
           done
       - name: Exercise the exact candidate files
         shell: bash
