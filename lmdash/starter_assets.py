@@ -434,7 +434,7 @@ class StarterAssets:
             self._cancel = Event()
             self._job = {'id': secrets.token_hex(16), 'state': 'downloading', 'received': 0,
                          'total': sum(asset.size for asset in selected), 'error': None}
-            Thread(target=self._run, args=(selected, _Budget(monotonic() + 600, self._cancel)),
+            Thread(target=self._run, args=(selected, self._cancel),
                    daemon=True, name='lmdash-starter-download').start()
             return self._job.copy()
 
@@ -459,11 +459,12 @@ class StarterAssets:
             assert self._job is not None
             self._job['received'] += size
 
-    def _run(self, selected: tuple[Asset, ...], budget: _Budget) -> None:
+    def _run(self, selected: tuple[Asset, ...], cancelled: Event) -> None:
         failed = 'The starter download was interrupted or could not be saved. Check your connection and available disk space, then try again.'
         state, error = 'failed', failed
         try:
-            budget.check()
+            if cancelled.is_set():
+                raise _Cancelled
             with profile_directory(self.root, create=True, private=True) as root:
                 try:
                     fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -473,6 +474,10 @@ class StarterAssets:
                 # A process exit can leave it behind; never follow aliases when cleaning up.
                 self._clean_staging(root)
                 for asset in selected:
+                    # A slow first asset does not eat into the next one's budget.
+                    # Use the same deadline through verification and engine extraction.
+                    minutes = 10 if asset.id == ENGINE.id else 45
+                    budget = _Budget(monotonic() + minutes * 60, cancelled)
                     budget.check()
                     self._install(root, asset, budget)
         except _Cancelled:
@@ -488,7 +493,7 @@ class StarterAssets:
         finally:
             with self._lock:
                 assert self._job is not None
-                if budget.cancelled.is_set():
+                if cancelled.is_set():
                     state, error = 'cancelled', None
                 self._job.update(state=state, error=error)
 

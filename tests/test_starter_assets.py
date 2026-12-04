@@ -4,6 +4,7 @@ from pathlib import Path
 from dataclasses import replace
 from hashlib import sha256
 import io
+from itertools import chain
 import json
 import os
 from select import select
@@ -47,14 +48,14 @@ def test_manifest_is_the_pinned_cpu_pair():
     assert 'libgomp1' in next(line for line in control.read_text().splitlines() if line.startswith('Depends: '))
 
 
-def finished(assets):
+def finished(assets) -> dict:
     until = monotonic() + 4
     while monotonic() < until:
         job = assets.job()
-        if job and job['state'] not in ('downloading', 'cancelling'):
+        if job is not None and job['state'] not in ('downloading', 'cancelling'):
             return job
         sleep(0.01)
-    pytest.fail('Starter job did not settle')
+    raise AssertionError('Starter job did not settle')
 
 
 @pytest.fixture
@@ -63,6 +64,204 @@ def model_fixture(monkeypatch):
     data = b'the pinned test bytes'
     monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=len(data), sha256=sha256(data).hexdigest()))
     return starter, data
+
+
+@pytest.fixture
+def timed_model_fixture(monkeypatch):
+    from lmdash import starter_assets as starter
+
+    data = b'GGUF' * 100
+    monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=len(data), sha256=sha256(data).hexdigest()))
+    return starter, data
+
+
+@pytest.fixture
+def engine_archive_fixture(monkeypatch):
+    from lmdash import starter_assets as starter
+
+    binary = b'synthetic-llama-server'
+    monkeypatch.setattr(starter, '_ENGINE_MEMBERS', {starter.ENGINE_BIN: (len(binary), sha256(binary).hexdigest())})
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+        directory = tarfile.TarInfo(starter.ENGINE_DIR)
+        directory.type = tarfile.DIRTYPE
+        tar.addfile(directory)
+        member = tarfile.TarInfo(f'{starter.ENGINE_DIR}/{starter.ENGINE_BIN}')
+        member.size = len(binary)
+        tar.addfile(member, io.BytesIO(binary))
+    data = archive.getvalue()
+    monkeypatch.setattr(starter, 'ENGINE', replace(starter.ENGINE, size=len(data), sha256=sha256(data).hexdigest()))
+    return data, binary
+
+
+@pytest.fixture
+def download_clock(monkeypatch):
+    from lmdash import starter_assets as starter
+
+    class Clock:
+        now = 0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(starter, 'monotonic', clock)
+    return clock
+
+
+@pytest.fixture
+def timed_downloads(monkeypatch, download_clock):
+    from lmdash import starter_assets as starter
+
+    responses, requests = {}, []
+
+    class Peer:
+        def __init__(self, size, packets):
+            header = f'HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n'.encode()
+            self.packets = iter(chain([(0, header)], packets))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def settimeout(self, timeout):
+            self.timeout = timeout
+
+        def sendall(self, request):
+            requests.append(request)
+
+        def recv_into(self, buffer, size):
+            delay, data = next(self.packets, (0, b''))
+            download_clock.now += min(delay, self.timeout)
+            if delay >= self.timeout:
+                raise TimeoutError
+            assert len(data) <= size
+            buffer[:len(data)] = data
+            return len(data)
+
+    def connect(host, _budget):
+        return Peer(*responses[host].pop(0))
+
+    monkeypatch.setattr(starter, '_connect_tls', connect)
+    return responses, requests
+
+
+def _throttle(data, packets, delay):
+    assert len(data) >= packets
+    for i in range(packets):
+        yield delay, data[i * len(data) // packets:(i + 1) * len(data) // packets]
+
+
+def test_throttled_pair_gets_a_fresh_deadline_for_each_asset(
+        tmp_path, engine_archive_fixture, timed_model_fixture, timed_downloads, download_clock):
+    starter, model = timed_model_fixture
+    archive, binary = engine_archive_fixture
+    responses, _ = timed_downloads
+    responses[starter.ENGINE.hosts[0]] = [(len(archive), _throttle(archive, 80, 7))]
+    responses[starter.MODEL.hosts[0]] = [(len(model), _throttle(model, 360, 7))]
+    assets = starter.StarterAssets(tmp_path / 'data')
+
+    assets.start([starter.ENGINE.id, starter.MODEL.id])
+
+    # Engine takes 560s and model takes 2520s, with no socket idle over 7s.
+    outcome = finished(assets)
+    assert (outcome['state'], outcome['error']) == ('complete', None)
+    assert download_clock.now == 3080
+    assert outcome['received'] == outcome['total'] == len(archive) + len(model)
+    assert assets.engine_path.read_bytes() == binary
+    assert assets.model_path.read_bytes() == model
+    assert set(assets.root.iterdir()) == {assets.engine_path.parent, assets.model_path}
+
+
+def test_model_socket_idle_limit_stays_short_after_a_slow_engine(
+        tmp_path, engine_archive_fixture, model_fixture, timed_downloads, download_clock):
+    starter, model = model_fixture
+    archive, binary = engine_archive_fixture
+    responses, _ = timed_downloads
+    responses[starter.ENGINE.hosts[0]] = [(len(archive), _throttle(archive, 85, 7))]
+    responses[starter.MODEL.hosts[0]] = [(len(model), [(0, model[:1]), (9, model[1:])])]
+    assets = starter.StarterAssets(tmp_path / 'data')
+
+    assets.start([starter.ENGINE.id, starter.MODEL.id])
+
+    outcome = finished(assets)
+    assert (outcome['state'], outcome['error']) == ('failed', 'The starter download timed out. Try again.')
+    assert download_clock.now == 595 + 8
+    assert assets.engine_path.read_bytes() == binary
+    assert list(assets.root.iterdir()) == [assets.engine_path.parent]
+
+
+@pytest.mark.parametrize('interrupt', ['deadline', 'cancel'])
+def test_engine_extraction_stops_without_publishing(
+        tmp_path, monkeypatch, engine_archive_fixture, timed_model_fixture, timed_downloads, download_clock, interrupt):
+    starter, model = timed_model_fixture
+    archive, _ = engine_archive_fixture
+    responses, _ = timed_downloads
+    responses[starter.MODEL.hosts[0]] = [(len(model), _throttle(model, 90, 7))]
+    responses[starter.ENGINE.hosts[0]] = [(len(archive), _throttle(archive, 85, 7))]
+    assets = starter.StarterAssets(tmp_path / 'data')
+    extracting, resume = Event(), Event()
+    extractfile = tarfile.TarFile.extractfile
+
+    def pause_extraction(tar, member):
+        extracting.set()
+        assert resume.wait(4)
+        return extractfile(tar, member)
+
+    monkeypatch.setattr(tarfile.TarFile, 'extractfile', pause_extraction)
+    job = assets.start([starter.MODEL.id, starter.ENGINE.id])
+    try:
+        if not extracting.wait(2):
+            pytest.fail(f'Engine extraction never started: {assets.job()}')
+        assert download_clock.now == 630 + 595
+        if interrupt == 'cancel':
+            assert assets.cancel(job['id'])['state'] == 'cancelling'
+        else:
+            download_clock.now += 5  # The engine's own ten minutes run out in extraction.
+    finally:
+        resume.set()
+
+    outcome = finished(assets)
+    expected = ('cancelled', None) if interrupt == 'cancel' else ('failed', 'The starter download timed out. Try again.')
+    assert (outcome['state'], outcome['error']) == expected
+    assert assets.model_path.read_bytes() == model
+    assert list(assets.root.iterdir()) == [assets.model_path]
+
+
+def test_model_deadline_discards_partial_and_retry_fetches_only_the_model(
+        tmp_path, monkeypatch, engine_archive_fixture, timed_model_fixture, timed_downloads, download_clock):
+    starter, model = timed_model_fixture
+    archive, binary = engine_archive_fixture
+    responses, requests = timed_downloads
+    responses[starter.ENGINE.hosts[0]] = [(len(archive), [(0, archive)])]
+    responses[starter.MODEL.hosts[0]] = [(len(model), _throttle(model, 400, 7)), (len(model), [(0, model)])]
+    # Write several chunks to staging before the tiny throttled response times out.
+    monkeypatch.setattr(starter, '_CHUNK', 16)
+    assets = starter.StarterAssets(tmp_path / 'data')
+    selected = [starter.ENGINE.id, starter.MODEL.id]
+
+    assets.start(selected)
+
+    timeout = finished(assets)
+    assert (timeout['state'], timeout['error']) == ('failed', 'The starter download timed out. Try again.')
+    assert download_clock.now == 2700
+    assert len(archive) < timeout['received'] < timeout['total']
+    assert list(assets.root.iterdir()) == [assets.engine_path.parent]
+    engine_before = assets.engine_path.stat()
+    assert assets.engine_path.read_bytes() == binary
+
+    assets.start(selected)
+
+    retry = finished(assets)
+    assert retry['state'] == 'complete'
+    assert retry['received'] == retry['total'] == len(archive) + len(model)
+    assert os.path.samestat(assets.engine_path.stat(), engine_before)
+    assert assets.model_path.read_bytes() == model
+    assert set(assets.root.iterdir()) == {assets.engine_path.parent, assets.model_path}
+    assert len(requests) == 3 and requests[1] == requests[2]
+    assert b'\r\nrange:' not in requests[2].lower()
 
 
 def test_unknown_asset_and_duplicate_ids_are_rejected_without_network_or_storage(tmp_path, model_fixture):
