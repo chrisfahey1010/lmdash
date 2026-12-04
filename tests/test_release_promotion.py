@@ -42,6 +42,10 @@ def remote(tmp_path):
     second = commit(work)
     bare = tmp_path / 'remote.git'
     git(tmp_path, 'clone', '-q', '--bare', str(work), str(bare))
+    # Annotated tags need a tagger even on a runner without a Git identity.
+    git(bare, 'config', '--local', 'user.name', 'Test')
+    git(bare, 'config', '--local', 'user.email', 'test@example.invalid')
+    git(bare, 'config', '--local', 'tag.gpgSign', 'false')
     return bare, first, second
 
 
