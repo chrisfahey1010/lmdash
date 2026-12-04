@@ -39,17 +39,22 @@ def test_open_refuses_unapproved_effective_units_before_start(runtime, monkeypat
 
 
 @pytest.fixture
-def runtime(tmp_path, monkeypatch):
+def packaged_profile(tmp_path, monkeypatch):
     from lmdash import package_desktop as desktop
     from lmdash.settings import Settings
 
     monkeypatch.setenv('HOME', str(tmp_path))
     for key in ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(desktop, '_build', lambda: 'a' * 64)
-    monkeypatch.setattr(desktop, '_index', lambda: '1' * 64)
     monkeypatch.setattr(desktop, '_fragment', lambda: 'LMDash packaged dashboard (' + 'a' * 64 + ')')
     return desktop, Settings.load()
+
+
+@pytest.fixture
+def runtime(packaged_profile, monkeypatch):
+    desktop, _ = packaged_profile
+    monkeypatch.setattr(desktop, '_ui_identity', lambda: ('a' * 64, '1' * 64))
+    return packaged_profile
 
 
 def test_unknown_listener_gets_no_connections_or_start(runtime, monkeypatch):
@@ -86,7 +91,6 @@ def test_open_reclassifies_occupied_port_after_another_open_started(runtime, mon
         monkeypatch.setattr(desktop, '_process', lambda owner: 42)
         monkeypatch.setattr(desktop, '_request', lambda *_: desktop._identity(now.id, settings, 'a' * 64, '1' * 64))
         monkeypatch.setattr(desktop.Settings, 'load', lambda: settings)
-        monkeypatch.setattr(desktop, '_health', lambda port: port == server.server_port)
         monkeypatch.setattr(desktop, '_command', lambda *a, **kw: pytest.fail('started or reloaded twice'))
         desktop.open_dashboard(settings, browser=False)
         assert capsys.readouterr().out.strip() == f'http://127.0.0.1:{server.server_port}'
@@ -105,15 +109,16 @@ def test_profile_identity_survives_first_legacy_config_write(runtime):
     assert desktop._identity('b' * 32, desktop.Settings.load(), 'a' * 64, '1' * 64) == before
 
 
-@pytest.mark.parametrize('problem', ['wrong-profile', 'old-build', 'old-index', 'foreign-listener', None])
-def test_existing_invocation_is_verified_before_http_and_browser(runtime, monkeypatch, problem):
+@pytest.mark.parametrize('problem', ['wrong-profile', 'old-build', 'old-index', 'foreign-listener', 'disappears', None])
+def test_open_uses_peer_verified_readiness_without_http(runtime, monkeypatch, problem):
     from dataclasses import replace
     from threading import Thread
 
     desktop, settings = runtime
     calls = []
     invocation = desktop.Invocation(100, 'b' * 32, '/app.slice/' + desktop.UNIT)
-    monkeypatch.setattr(desktop, '_unit', lambda **kwargs: invocation)
+    monkeypatch.setattr(desktop, '_unit', lambda **kwargs:
+                        'stopped' if problem == 'disappears' and not kwargs.get('starting') else invocation)
     monkeypatch.setattr(desktop, '_process', lambda owner: 42)
 
     def open_browser(cmd, **kwargs):
@@ -152,7 +157,7 @@ def test_existing_invocation_is_verified_before_http_and_browser(runtime, monkey
             else:
                 desktop.open_dashboard(settings, browser=True)
                 desktop.open_dashboard(settings, browser=True)
-                assert calls == ['/api/health', ['/usr/bin/xdg-open', f'http://127.0.0.1:{server.server_port}']] * 2
+                assert calls == [['/usr/bin/xdg-open', f'http://127.0.0.1:{server.server_port}']] * 2
         finally:
             server.shutdown()
             thread.join()
@@ -193,18 +198,15 @@ def test_open_refuses_fragment_with_unmanifested_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(desktop, '_trusted', lambda path: None)
     unit = tmp_path / desktop.UNIT
     monkeypatch.setattr(desktop, 'FRAGMENT', unit)
-    index = tmp_path / 'web/dist/index.html'
-    index.parent.mkdir(parents=True)
-    index.write_text('<title>Packaged dashboard</title>')
+    write_package_ui(tmp_path, 'a')
     description = 'LMDash packaged dashboard (' + 'c' * 64 + ')'
     approved = (f'[Unit]\nDescription={description}\n[Service]\nWorkingDirectory={tmp_path}\n'
                 f'ExecStart={" ".join(desktop.ARGV)}\n').encode()
-    files = {'usr/lib/systemd/user/' + desktop.UNIT: sha256(approved).hexdigest(),
-             'usr/lib/lmdash/web/dist/index.html': sha256(index.read_bytes()).hexdigest()}
-    (tmp_path / 'desktop-build.json').write_text(json.dumps({
-        'schema_version': 1, 'tag': 'v0.1.0-rc.1', 'source_revision': 'c' * 40,
-        'build_id': 'a' * 64, 'unit_description': description, 'files': files,
-    }))
+    build_path = tmp_path / 'desktop-build.json'
+    manifest = json.loads(build_path.read_text())
+    manifest['unit_description'] = description
+    manifest['files']['usr/lib/systemd/user/' + desktop.UNIT] = sha256(approved).hexdigest()
+    build_path.write_text(json.dumps(manifest))
     # This harmless operational change preserves the expected argv and cwd.
     unit.write_bytes(approved + b'UMask=0022\n')
     monkeypatch.setattr(desktop, 'user_systemctl', lambda *a, **kw: pytest.fail('queried manager before auditing disk'))
@@ -373,7 +375,6 @@ def test_package_quit_uses_the_verified_old_invocation_not_current_config(runtim
 
     desktop, _ = runtime
     monkeypatch.setattr(desktop.Settings, 'load', lambda: pytest.fail('Quit must not read the edited config'))
-    monkeypatch.setattr(desktop, '_health', lambda *_: pytest.fail('Quit must not use TCP'))
 
     with subprocess.Popen([sys.executable, '-c', "input()"], stdin=subprocess.PIPE) as worker:
         invocation = desktop.Invocation(worker.pid, 'b' * 32, '/app.slice/' + desktop.UNIT)
@@ -396,39 +397,57 @@ def test_package_quit_uses_the_verified_old_invocation_not_current_config(runtim
                 worker.terminate()
 
 
-@pytest.mark.parametrize('executable, trusted', [
-    ('/usr/bin/python3.12 (deleted)', True), ('/home/fixture/python3.12 (deleted)', False),
-])
-def test_only_quit_can_verify_a_replaced_system_interpreter(runtime, tmp_path, monkeypatch, executable, trusted):
+@pytest.mark.parametrize('trusted', [True, False], ids=['system-python', 'wrong-executable'])
+def test_quit_accepts_replaced_system_python_with_real_process_identity(runtime, tmp_path, monkeypatch, trusted):
     import os
     from pathlib import Path
-    import stat
+    from shutil import copy2
+    import subprocess
+    import sys
+
     desktop, _ = runtime
-    invocation = desktop.Invocation(4321, 'b' * 32, '/app.slice/' + desktop.UNIT)
-    monkeypatch.setattr(desktop.metadata, '_PROC', tmp_path)
-    monkeypatch.setattr(desktop.metadata, '_process_identity', lambda _: (99,))
-    pid = tmp_path / str(invocation.pid)
-    pid.mkdir()
-    (pid / 'exe').symlink_to(executable)
-    (pid / 'cmdline').write_bytes(b'\0'.join(map(os.fsencode, desktop.ARGV)) + b'\0')
-    (pid / 'cwd').symlink_to(desktop.ROOT)
-    (pid / 'cgroup').write_text('0::' + invocation.cgroup + '\n')
-    (pid / 'environ').write_bytes(f'INVOCATION_ID={invocation.id}\0'.encode())
-    original_stat = Path.stat
+    expected = tmp_path / 'python3.12'
+    executable = expected if trusted else tmp_path / 'other-python'
+    copy2(sys.executable, executable)
+    argv = (str(expected), '-I', '-S', '-c', 'import sys; sys.stdin.readline()')
+    invocation_id = 'b' * 32
+    monkeypatch.setattr(desktop, 'ARGV', argv)
+    monkeypatch.setattr(desktop, 'ROOT', tmp_path)
 
-    def stat_path(path, **kwargs):
-        if path == pid / 'exe':
-            return os.stat_result((stat.S_IFREG | 0o755, 9471, 3043, 0, 0, 0, 1, 0, 0, 0))
-        return original_stat(path, **kwargs)
+    with subprocess.Popen(argv, executable=executable, cwd=tmp_path, stdin=subprocess.PIPE,
+                          env=os.environ | {'INVOCATION_ID': invocation_id}) as worker:
+        assert worker.stdin is not None
+        try:
+            pid = Path('/proc') / str(worker.pid)
+            invocation = desktop.Invocation(worker.pid, invocation_id, (pid / 'cgroup').read_text().strip()[3:])
+            started = desktop.metadata._process_identity(pid)[0]
+            executable.unlink()
+            copy2(sys.executable, expected)
+            assert (pid / 'exe').readlink() == Path(f'{executable} (deleted)')
+            original_stat = Path.stat
 
-    monkeypatch.setattr(Path, 'stat', stat_path)
-    with pytest.raises(RuntimeError, match='Cannot verify'):
-        desktop._process(invocation)
-    if trusted:
-        assert desktop._process(invocation, quitting=True) == 99
-    else:
-        with pytest.raises(RuntimeError, match='Cannot verify'):
-            desktop._process(invocation, quitting=True)
+            def stat_path(path, **kwargs):
+                result = original_stat(path, **kwargs)
+                if path == pid / 'exe':
+                    # Stand in for root ownership only; device/inode, mode and link count are real.
+                    values = list(result)
+                    values[4] = 0
+                    return os.stat_result(values)
+                return result
+
+            monkeypatch.setattr(Path, 'stat', stat_path)
+            with pytest.raises(RuntimeError, match='Cannot verify'):
+                desktop._process(invocation)
+            if trusted:
+                assert desktop._process(invocation, quitting=True) == started
+                changed = desktop.Invocation(worker.pid, 'a' * 32, invocation.cgroup)
+                with pytest.raises(RuntimeError, match='Cannot verify'):
+                    desktop._process(changed, quitting=True)
+            else:
+                with pytest.raises(RuntimeError, match='Cannot verify'):
+                    desktop._process(invocation, quitting=True)
+        finally:
+            worker.stdin.close()
 
 
 def test_package_desktop_error_has_dialog_and_cli_diagnostic(runtime, monkeypatch, capsys):
@@ -461,21 +480,76 @@ def test_reads_realistic_size_package_manifest_and_checks_index(tmp_path, monkey
 
     monkeypatch.setattr(desktop, 'ROOT', tmp_path)
     monkeypatch.setattr(desktop, '_trusted', lambda path: None)
-    index = tmp_path / 'web/dist/index.html'
-    index.parent.mkdir(parents=True)
-    index.write_text('<title>Current package build</title>')
-    files = {f'usr/lib/lmdash/vendor/sample/module{i}.py': 'a' * 64 for i in range(600)}
-    files['usr/lib/lmdash/web/dist/index.html'] = hashlib.sha256(index.read_bytes()).hexdigest()
-    (tmp_path / 'desktop-build.json').write_text(json.dumps({
-        'schema_version': 1, 'tag': 'v0.1.0-rc.1', 'source_revision': revision, 'build_id': 'a' * 64, 'files': files,
-    }))
-    assert desktop._build() == 'a' * 64
-    index.write_text('<title>Mixed package build</title>')
+    write_package_ui(tmp_path, 'a')
+    path = tmp_path / 'desktop-build.json'
+    manifest = json.loads(path.read_text())
+    manifest['source_revision'] = revision
+    manifest['files'].update({f'usr/lib/lmdash/vendor/sample/module{i}.py': 'a' * 64 for i in range(600)})
+    path.write_text(json.dumps(manifest))
+    assert desktop.load_ui().build == 'a' * 64
+    (tmp_path / 'web/dist/index.html').write_text('<title>Mixed package build</title>')
     with pytest.raises(RuntimeError, match='assets do not match'):
-        desktop._build()
+        desktop.load_ui()
 
 
-def test_real_service_open_refuses_live_upgrade_then_quits_from_boot_profile(runtime, tmp_path, monkeypatch, capsys):
+def write_package_ui(root, label):
+    from hashlib import sha256
+    import json
+
+    assets = {f'assets/index-{label * 8}.js': f'// UI {label}'.encode(),
+              f'assets/index-{label * 8}.css': f'/* UI {label} */'.encode(),
+              'mark.svg': f'<svg><title>{label}</title></svg>'.encode()}
+    assets['index.html'] = (f'<link href="/mark.svg" rel="icon">'
+                            f'<script src="/assets/index-{label * 8}.js"></script>'
+                            f'<link href="/assets/index-{label * 8}.css" rel="stylesheet">').encode()
+    dist = root / 'web/dist'
+    (dist / 'assets').mkdir(parents=True, exist_ok=True)
+    for path in (dist / 'assets').iterdir():
+        path.unlink()
+    for name, body in assets.items():
+        (dist / name).write_bytes(body)
+    (root / 'desktop-build.json').write_text(json.dumps({
+        'schema_version': 1, 'tag': 'v0.1.0-ci.3', 'source_revision': label * 40,
+        'build_id': label * 64,
+        'files': {'usr/lib/lmdash/web/dist/' + name: sha256(body).hexdigest() for name, body in assets.items()},
+    }))
+    return assets
+
+
+def test_running_package_serves_its_original_ui_after_replacement(runtime, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from lmdash import __main__ as cli
+
+    desktop, settings = runtime
+    monkeypatch.setattr(cli, 'ROOT', tmp_path)
+    monkeypatch.setattr(desktop, 'ROOT', tmp_path)
+    monkeypatch.setattr(desktop, '_trusted', lambda _: None)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'no-manager'))
+    original = write_package_ui(tmp_path, 'a')
+    app, _ = cli.dashboard_app(settings, deb=True)
+    replacement = write_package_ui(tmp_path, 'b')
+    newer, _ = cli.dashboard_app(settings, deb=True)
+
+    for application, own, other in ((app, original, replacement), (newer, replacement, original)):
+        client = TestClient(application, base_url=f'http://127.0.0.1:{settings.port}')
+        for name, body in own.items():
+            url = '/' + ('' if name == 'index.html' else name)
+            reply = client.get(url)
+            assert reply.status_code == 200 and reply.content == body, name
+            assert reply.headers['x-content-type-options'] == 'nosniff'
+        reply = client.head('/index.html')
+        assert reply.status_code == 200 and not reply.content
+        assert reply.headers['cache-control'] == 'no-store'
+        assert int(reply.headers['content-length']) == len(own['index.html'])
+        for name in other.keys() - own.keys():
+            assert client.get('/' + name).status_code == 404
+        assert client.get('/', headers={'Origin': 'https://example.test'}).status_code == 403
+    (tmp_path / 'web/dist/mark.svg').write_bytes(b'replaced without its manifest')
+    with pytest.raises(RuntimeError, match='assets do not match'):
+        cli.dashboard_app(settings, deb=True)
+
+
+def test_real_service_open_refuses_live_upgrade_then_quits_from_boot_profile(packaged_profile, tmp_path, monkeypatch, capsys):
     """Stub only manager/filesystem installation evidence, not PID, socket, or HTTP."""
     from http.client import HTTPConnection
     import json
@@ -487,7 +561,7 @@ def test_real_service_open_refuses_live_upgrade_then_quits_from_boot_profile(run
     import tempfile
     from time import monotonic, sleep
 
-    desktop, settings = runtime
+    desktop, settings = packaged_profile
     project = Path(__file__).resolve().parents[1]
     with socket.socket() as temporary:
         temporary.bind(('127.0.0.1', 0))
@@ -496,9 +570,7 @@ def test_real_service_open_refuses_live_upgrade_then_quits_from_boot_profile(run
     settings.config_path.write_text(f'version = 1\nport = {port}\n')
     settings.config_path.chmod(0o600)
     settings = desktop.Settings.load()
-    dist = tmp_path / 'web/dist'
-    dist.mkdir(parents=True)
-    (dist / 'index.html').write_text('<!doctype html><title>Packaged test</title>')
+    ui = write_package_ui(tmp_path, 'a')
     invocation_id = 'b' * 32
     cgroup = Path('/proc/self/cgroup').read_text().strip().removeprefix('0::')
     bootstrap = tmp_path / 'bootstrap.py'
@@ -511,14 +583,14 @@ desktop.ROOT = cli.ROOT = Path({str(tmp_path)!r})
 desktop.ARGV = (sys.executable, '-I', '-B', '-S', sys.argv[0], 'serve-systemd')
 desktop._unit = lambda **kw: desktop.Invocation(os.getpid(), {invocation_id!r}, {cgroup!r})
 desktop._fragment = lambda: None
-desktop._build = lambda: 'a' * 64
-desktop._index = lambda: '1' * 64
+desktop._trusted = lambda _: None
 del os.environ['INVOCATION_ID']  # Production bootstrap removes ambient variables.
 desktop.serve_systemd()
 ''')
     argv = (sys.executable, '-I', '-B', '-S', str(bootstrap), 'serve-systemd')
     monkeypatch.setattr(desktop, 'ROOT', tmp_path)
     monkeypatch.setattr(desktop, 'ARGV', argv)
+    monkeypatch.setattr(desktop, '_trusted', lambda _: None)
     with tempfile.TemporaryDirectory(prefix='ld-') as session:
         monkeypatch.setenv('XDG_RUNTIME_DIR', session)  # No host manager IPC.
         with subprocess.Popen(argv, cwd=tmp_path, env=os.environ | {'INVOCATION_ID': invocation_id},
@@ -536,6 +608,9 @@ desktop.serve_systemd()
                 desktop.open_dashboard(settings, browser=False)
                 assert capsys.readouterr().out.strip() == f'http://127.0.0.1:{port}'
                 connection = HTTPConnection('127.0.0.1', port, timeout=2)
+                connection.request('GET', '/api/health')
+                response = connection.getresponse()
+                assert response.status == 200 and json.loads(response.read()) == {'app': 'lmdash', 'status': 'ok'}
                 connection.request('GET', '/api/setup/status')
                 response = connection.getresponse()
                 body = json.loads(response.read())
@@ -543,11 +618,10 @@ desktop.serve_systemd()
                 connection.request('GET', '/')
                 response = connection.getresponse()
                 assert response.getheader('Cache-Control') == 'no-store'
-                etag = response.getheader('ETag')
-                assert etag is not None and b'Packaged test' in response.read()
-                connection.request('GET', '/', headers={'If-None-Match': etag})
+                assert response.read() == ui['index.html']
+                connection.request('GET', '/', headers={'If-None-Match': '"old-package-index"'})
                 response = connection.getresponse()
-                assert response.status == 200 and b'Packaged test' in response.read()
+                assert response.status == 200 and response.read() == ui['index.html']
                 connection.close()
 
                 settings.state.joinpath('run.json').write_text(json.dumps({
@@ -560,7 +634,7 @@ desktop.serve_systemd()
                 assert worker.poll() is None
                 settings.state.joinpath('run.json').unlink()
 
-                monkeypatch.setattr(desktop, '_build', lambda: 'c' * 64)
+                write_package_ui(tmp_path, 'c')
                 with pytest.raises(RuntimeError, match='Another LMDash package build'):
                     desktop.open_dashboard(settings, browser=False)
                 settings.config_path.write_text('invalid TOML; this must not affect Quit')

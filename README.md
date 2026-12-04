@@ -4,7 +4,7 @@ A local-first inference launcher for llama.cpp, Strata, and Maya on Linux, with 
 
 ## Open it
 
-See [Ubuntu download and installation instructions](https://lmdash.org/#install) for current availability, release notes, checksums, and the exact terminal fallback. If no installer is listed, use the source instructions below.
+See [Ubuntu download and installation instructions](https://lmdash.org/) for current availability, release notes, checksums, and the exact terminal fallback. If no installer is listed, use the source instructions below.
 
 Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
 
@@ -12,9 +12,11 @@ Open **LMDash** from the app menu and choose **Get started**. You don't need an 
 
 On Ubuntu 24.04 (64-bit Intel/AMD), open the downloaded `.deb` from Files in App Center and authorize installation. Then find **LMDash** in the app menu. Installing and removing require administrator approval; opening and using LMDash do not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.
 
-Before updating, rolling back, or removing the package, stop your managed model in LMDash, then right-click the packaged **LMDash** icon in the app menu and choose **Quit LMDash**. The terminal equivalent is `/usr/bin/lmdash quit`. Quit refuses an active or unresolved managed run. If you installed an update without quitting and Open reports an older dashboard, return to the existing dashboard tab, stop its managed model, quit the packaged dashboard, and reopen from the app menu. Hot updates are not supported.
+**Stop → Quit → package manager.** Before updating, rolling back, or removing the `.deb`, stop your managed model in LMDash. Then right-click the packaged **LMDash** icon in the app menu and choose **Quit LMDash** (`/usr/bin/lmdash quit` in a terminal). Wait for Quit to succeed before using the package manager. Quit refuses an active or unresolved managed run.
 
-Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded package, copy the version-specific APT command from the [download instructions](https://lmdash.org/#install). Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
+If you already installed a replacement while a dashboard that retains its own frontend was running, Open refuses the older instance. Return to its original tab (refresh if needed), stop the managed model, Quit, and reopen from the app menu. Older builds that didn't retain their own frontend aren't guaranteed to recover this way. This is recovery, not support for hot updates.
+
+Use the package manager to install, update, or remove the `.deb`. For terminal installation of an already downloaded package, copy the version-specific APT command from the [download instructions](https://lmdash.org/). Use `/usr/bin/lmdash serve` only if you want to run the dashboard in the foreground. Closing its browser tab does not quit a menu-launched dashboard.
 
 Removing the `.deb` removes only package files. It leaves your settings, catalog, presets, models, engines, and source or tarball desktop registrations alone. Use the same profile only sequentially, with the previous instance closed. For side-by-side testing, use separate absolute XDG config, data, and state directories and separate dashboard and inference ports. A menu-opened package uses the desktop session's profile, not overrides from an unrelated terminal.
 
@@ -22,7 +24,7 @@ If the package won't open, run `/usr/bin/lmdash open --no-browser` from your des
 
 ### Install a Linux release candidate
 
-Use the no-admin tarball if it is listed in the [download instructions](https://lmdash.org/#install), or if a maintainer has given you a candidate and its verified checksum. It targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
+Use the no-admin tarball if it is listed in the [download instructions](https://lmdash.org/), or if a maintainer has given you a candidate and its verified checksum. It targets Ubuntu 24.04 on x86-64 with **Python 3.12** and [**uv**](https://docs.astral.sh/uv/getting-started/installation/). It includes the built dashboard. You don't need Node.js, npm, Git, Docker, or sudo. Installation fetches the locked Python runtime dependencies unless they're already in your uv cache. It doesn't install an inference engine or model, start services, or write runtime configuration.
 
 Download the `.tar.gz` and its matching `.sha256` file into the same directory. In that directory, replace the value of `bundle` below with the filename you downloaded. The checksum command must succeed before extraction:
 

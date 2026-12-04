@@ -57,6 +57,47 @@ def test_missing_toml_checks_legacy_install_identity(tmp_path, monkeypatch, same
     assert not config.exists()
 
 
+@pytest.mark.parametrize('layout', ['user-install', 'missing', 'writable', 'symlink',
+                                    'explicit', 'checkout', 'path', 'modern', 'source'])
+def test_packaged_legacy_llama_lookup_preserves_existing_precedence(tmp_path, monkeypatch, layout):
+    from lmdash import settings
+
+    config = private_xdg(tmp_path, monkeypatch)
+    config.parent.mkdir(parents=True)
+    home = Path.home()
+    path = tmp_path / 'other-bin'
+    path.mkdir()
+    monkeypatch.setenv('PATH', str(path))
+    if layout != 'source':
+        monkeypatch.setattr(settings, 'CHECKOUT', Path('/usr/lib/lmdash'))
+    if layout != 'modern':
+        config.write_text('# Legacy profile\n' if layout != 'explicit' else 'llama_binary = "/opt/custom/llama-server"\n')
+
+    user_binary = home / '.local/bin/llama-server'
+    checkout_binary = home / 'llama.cpp/build/bin/llama-server'
+    marker = tmp_path / 'engine-was-run'
+
+    def executable(binary, mode=0o755):
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+        binary.chmod(mode)
+
+    if layout == 'symlink':
+        executable(user_binary.with_name('actual-engine'))
+        user_binary.symlink_to('actual-engine')
+    elif layout != 'missing':
+        executable(user_binary, 0o775 if layout == 'writable' else 0o755)
+    if layout == 'path':
+        executable(path / 'llama-server')
+    if layout == 'checkout':
+        executable(checkout_binary)
+    expected = {'user-install': user_binary, 'path': path / 'llama-server',
+                'explicit': Path('/opt/custom/llama-server'), 'modern': None}
+    actual = settings.Settings.load()
+    assert actual.binary == expected.get(layout, checkout_binary)
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize("version", ['0', '2', 'true', '1.0', '"1"'])
 def test_settings_reject_invalid_versions(tmp_path, monkeypatch, version):
     from lmdash.settings import Settings

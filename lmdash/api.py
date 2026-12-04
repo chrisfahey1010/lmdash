@@ -2,11 +2,11 @@
 
 import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -80,7 +80,8 @@ class ServiceAction(Input):
 
 
 def create_app(*, backend, port: int, static_dir: Path | None = None,
-               setup: 'SetupDashboard | None' = None, deb: bool = False) -> FastAPI:
+               setup: 'SetupDashboard | None' = None, deb: bool = False,
+               web_assets: Mapping[str, tuple[bytes, str]] | None = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
@@ -108,10 +109,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                     {"detail": "Request must have a bounded JSON body."}, 413
                 )
         package_index = deb and request.url.path in ('/', '/index.html')
-        if package_index:
-            # Reproducible package timestamps may match older installations.
-            request.scope['headers'] = [(key, value) for key, value in request.scope['headers']
-                                        if key not in (b'if-none-match', b'if-modified-since')]
+
         response = await call_next(request)
         response.headers.update(
             {
@@ -442,6 +440,15 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise RuntimeError('The integration changed. Refresh status before confirming again.')
         return backend.control(service_id, action)
 
-    if static_dir is not None:
+    if web_assets is not None:
+        @app.api_route('/{path:path}', methods=['GET', 'HEAD'], include_in_schema=False)
+        def package_file(request: Request, path: str):
+            asset = web_assets.get(path or 'index.html')
+            if asset is None:
+                raise HTTPException(404)
+            body, mime = asset
+            return Response(body if request.method == 'GET' else b'', media_type=mime,
+                            headers={'Content-Length': str(len(body))})
+    elif static_dir is not None:
         app.mount("/", StaticFiles(directory=static_dir, html=True), name="ui")
     return app

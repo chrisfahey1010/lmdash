@@ -92,15 +92,22 @@ def dashboard_profile_lock(paths: ProfilePaths):
         yield
 
 
-def dashboard_app(settings: Settings, *, deb: bool = False):
+def dashboard_app(settings: Settings, *, deb: bool = False, packaged_ui=None):
     from .api import create_app
 
     dist = ROOT / "web/dist"
-    if not (dist / "index.html").is_file():
-        raise RuntimeError('Missing web build. ' + ('Reinstall LMDash.' if deb else
-                           'Run npm --prefix web ci && npm --prefix web run build.'))
+    assets = None
+    if deb:
+        if packaged_ui is None:
+            from .package_desktop import load_ui
+
+            packaged_ui = load_ui()
+        assets = packaged_ui.assets
+    elif not (dist / "index.html").is_file():
+        raise RuntimeError('Missing web build. Run npm --prefix web ci && npm --prefix web run build.')
     backend = assemble(settings, deb=deb)
-    app = create_app(backend=backend, port=settings.port, static_dir=dist, setup=backend.setup, deb=deb)
+    app = create_app(backend=backend, port=settings.port, static_dir=None if deb else dist,
+                     web_assets=assets, setup=backend.setup, deb=deb)
     return app, backend
 
 

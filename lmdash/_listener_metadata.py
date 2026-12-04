@@ -224,7 +224,7 @@ def _registered_exe(binary: Path | None) -> _Executable | None:
     return _Executable(resolved, info.st_dev, info.st_ino) if S_ISREG(info.st_mode) else None
 
 
-def _process_identity(pid: Path) -> tuple[int, _Executable]:
+def _process_identity(pid: Path, *, allow_deleted: bool = False) -> tuple[int, _Executable]:
     with (pid / "stat").open("rb") as stream:
         row = stream.read(4096)
     # The process name in parentheses may itself contain spaces and ')'.
@@ -236,7 +236,8 @@ def _process_identity(pid: Path) -> tuple[int, _Executable]:
     link = pid / "exe"
     path = link.readlink()
     info = link.stat()
-    if not path.is_absolute() or path.name.endswith(" (deleted)") or not S_ISREG(info.st_mode):
+    if (not path.is_absolute() or not S_ISREG(info.st_mode)
+            or (path.name.endswith(" (deleted)") and not (allow_deleted and info.st_nlink == 0))):
         raise ValueError("Unidentifiable process executable")
     return started, _Executable(path, info.st_dev, info.st_ino)
 

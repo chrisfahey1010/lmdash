@@ -2,7 +2,7 @@
 
 ## Run your first model from the dashboard
 
-See the [Ubuntu download and installation instructions](https://lmdash.org/#install) for current availability. On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed. The dashboard shows the source and size of each download before you approve it.
+See the [Ubuntu download and installation instructions](https://lmdash.org/) for current availability. On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed. The dashboard shows the source and size of each download before you approve it.
 
 1. Review the download sources and sizes. Choose **Download CPU starter**. LMDash doesn't download anything on its own. It checks both files against their pinned SHA-256 hashes before saving them to your profile. A retry reuses any verified files already saved. To quit during a download, choose **Cancel download** and wait for cancellation to finish first.
 2. Choose **Verify / Use starter engine**, then **Add starter model**. These are separate approvals. Nothing starts, and LMDash won't replace a different registered engine.
@@ -14,7 +14,11 @@ If you already have an engine, a model file, or a running server, use the corres
 
 Use this section if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.
 
-For the `.deb`, `/usr/bin/lmdash open --no-browser` verifies the installed desktop dashboard and prints its URL. Stop any managed model in LMDash, then use **Quit LMDash** or `/usr/bin/lmdash quit` before updating or removing the package. Quit checks the packaged service's running profile, not a different profile selected by your current shell. It does not control source, tarball, or foreground dashboards. If Open reports pending unit changes, review the user unit and sign out and back in (or explicitly run `systemctl --user daemon-reload` after confirming the changes).
+For the `.deb`, `/usr/bin/lmdash open --no-browser` verifies readiness through the packaged dashboard's private control socket, rechecks the owner of the local listener, and prints the URL. This verifies what is running at the time of the check, not what will serve a later browser connection. If Open reports pending unit changes, review the user unit and sign out and back in (or explicitly run `systemctl --user daemon-reload` after confirming the changes).
+
+**Stop → Quit → package manager.** Stop any managed model in LMDash and wait for **Quit LMDash** (or `/usr/bin/lmdash quit`) to succeed before you update, roll back, or remove the `.deb`. Quit checks the packaged service's running profile, not a different profile selected by your shell. It does not control source, tarball, or foreground dashboards. If you already replaced the package, only a previous dashboard that retained its own frontend can reliably refresh its old tab for Stop; don't rely on that recovery for older builds.
+
+On a legacy profile, the `.deb` can find a trusted `~/.local/bin/llama-server` when the existing defaults are missing. If your binary is elsewhere, set `llama_binary` to its absolute path in your profile or use the explicit registration steps below.
 
 Recent source, tarball, and `.deb` builds hold a private `dashboard.lock` while serving a profile. Older builds do not participate in that lock. Close the previous dashboard and stop its managed model before sharing a profile across installations. To run side by side, use separate XDG config, data and state directories and separate dashboard and inference ports.
 

@@ -25,7 +25,7 @@ from .engine import EngineConfirmation, file_identity, parse_capabilities, suppo
 from .runs import run_port_claimed
 from .settings import (CHECKOUT, ConfigChanged, FileSnapshot, ProfilePaths, ReservationBusy, Settings,
                        locked_config, locked_reservations, merge_config, profile_directory, publish_private,
-                       read_config_file, validate_port)
+                       read_config_file, safe_engine_path, validate_port)
 from .starter_assets import MANUAL_BINARY, StarterAssets
 
 SCHEMA_VERSION = 1
@@ -221,25 +221,6 @@ def _inspect_binary(binary: Path) -> tuple[Check, Path | None, tuple[int, ...] |
     return Check('candidate', 'engine_candidate_found', 'validate_engine_on_apply', details), path, file_identity(info)
 
 
-def _safe_engine_path(path: Path, *, owner: int | None) -> bool:
-    """Fixed package paths must be root-owned; user paths must not be redirected."""
-    protected = False
-    try:
-        for directory in reversed(path.parents):
-            info = directory.lstat()
-            owners = (0,) if owner == 0 else (0, os.geteuid())
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
-                    or (info.st_mode & 0o022 and (owner == 0 or not protected and not info.st_mode & stat.S_ISVTX))):
-                return False
-            protected |= not bool(info.st_mode & 0o011)
-        info = path.lstat()
-        owners = (0, os.geteuid()) if owner is None else (owner,)
-        return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
-                and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID))
-    except OSError:
-        return False
-
-
 def _candidate_paths(settings: Settings) -> dict[str, Path]:
     candidates = {'pinned': settings.data / MANUAL_BINARY, **_PACKAGE_BINARIES}
     if not settings.legacy:
@@ -254,7 +235,7 @@ def _trusted_candidate(candidate_id: str, path: Path) -> tuple[Check, Path | Non
     if binary is None:
         return check, None, None
     owner = 0 if candidate_id in _PACKAGE_BINARIES else os.geteuid() if candidate_id in ('pinned', 'starter') else None
-    if (binary != path or not _safe_engine_path(binary, owner=owner)):
+    if (binary != path or not safe_engine_path(binary, owner=owner)):
         return Check('unsupported', 'engine_candidate_not_trusted', 'register_engine_in_cli'), None, None
     return check, binary, identity
 

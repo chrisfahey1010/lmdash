@@ -27,6 +27,25 @@ PUBLIC_SERVICES: tuple[PublicService, ...] = ('comfyui', 'kokoro', 'parakeet')
 LEGACY_OBSERVED_PORTS = (8090, 18085)
 
 
+def safe_engine_path(path: Path, *, owner: int | None) -> bool:
+    """Fixed package paths must be root-owned; user paths must not be redirected."""
+    protected = False
+    try:
+        for directory in reversed(path.parents):
+            info = directory.lstat()
+            owners = (0,) if owner == 0 else (0, os.geteuid())
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
+                    or (info.st_mode & 0o022 and (owner == 0 or not protected and not info.st_mode & stat.S_ISVTX))):
+                return False
+            protected |= not bool(info.st_mode & 0o011)
+        info = path.lstat()
+        owners = (0, os.geteuid()) if owner is None else (owner,)
+        return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
+                and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID))
+    except OSError:
+        return False
+
+
 def legacy_integration_port(service: PublicService) -> int:
     if service == 'parakeet':
         value = int(os.environ.get('PARAKEET_PORT', '8765'))
@@ -422,9 +441,16 @@ class Settings:
                 fallback = Path.home() / location
                 return fallback if fallback.is_file() else shutil.which(name) or fallback
 
+            llama_default = binary("llama-server", "llama.cpp/build/bin/llama-server")
+            if (CHECKOUT == Path('/usr/lib/lmdash') and 'llama_binary' not in cfg
+                    and llama_default == Path.home() / 'llama.cpp/build/bin/llama-server'
+                    and not llama_default.is_file()):
+                candidate = Path.home() / '.local/bin/llama-server'
+                if safe_engine_path(candidate, owner=None) and os.access(candidate, os.X_OK):
+                    llama_default = candidate
             defaults = {
                 "model_root": "~/LLM",
-                "llama_binary": binary("llama-server", "llama.cpp/build/bin/llama-server"),
+                "llama_binary": llama_default,
                 "strata_binary": binary("strata", ".local/bin/strata"),
                 "maya_root": "~/Applications/maya-inkling-mini",
             }

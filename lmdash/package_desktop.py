@@ -4,7 +4,6 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,8 @@ import struct
 import subprocess
 import sys
 from time import monotonic, sleep
+from types import MappingProxyType
+from typing import Mapping
 
 from . import _listener_metadata as metadata
 from ._listener_metadata import user_systemctl
@@ -29,6 +30,11 @@ FRAGMENT = Path('/usr/lib/systemd/user') / UNIT
 ARGV = ('/usr/bin/python3.12', '-I', '-B', '-S', str(ROOT / 'bootstrap.py'), 'serve-systemd')
 _LIMIT = 1024
 _MANIFEST_LIMIT = 2 * 1024 * 1024  # Includes the private wheel file inventory.
+_WEB_PREFIX = 'usr/lib/lmdash/web/dist/'
+_WEB_ASSET = re.compile(r'assets/index-[A-Za-z0-9_-]{8}\.(js|css)')  # packaging/build_release.py
+_WEB_TYPES = {'html': 'text/html', 'svg': 'image/svg+xml', 'js': 'text/javascript', 'css': 'text/css'}
+_WEB_FILE_LIMIT = 16 * 1024 * 1024
+_WEB_TOTAL_LIMIT = 32 * 1024 * 1024
 _UNIT_PATH = 'usr/lib/systemd/user/' + UNIT
 _UNIT_DESCRIPTION = r'LMDash packaged dashboard \([0-9a-f]{64}\)'
 _PROPERTIES = ('Id', 'Description', 'LoadState', 'FragmentPath', 'WorkingDirectory', 'DropInPaths',
@@ -61,46 +67,49 @@ def _manifest() -> dict:
     return data
 
 
-def _build() -> str:
-    data = _manifest()
-    _verify_web_files(data['files'])
-    return data['build_id']
+@dataclass(frozen=True, slots=True)
+class InstalledUI:
+    build: str
+    index: str
+    assets: Mapping[str, tuple[bytes, str]]
+
+
+def load_ui() -> InstalledUI:
+    """Capture exactly the bytes verified against one trusted package manifest."""
+    manifest = _manifest()
+    error = 'The installed LMDash web assets do not match the package manifest. Finish installing or reinstall the package.'
+    files = {key.removeprefix(_WEB_PREFIX): value for key, value in manifest['files'].items()
+             if key.startswith(_WEB_PREFIX)}
+    hashed = files.keys() - {'index.html', 'mark.svg'}
+    if (len(files) != 4 or len(hashed) != 2 or not all(_WEB_ASSET.fullmatch(name) for name in hashed)
+            or {Path(name).suffix for name in hashed} != {'.js', '.css'}):
+        raise RuntimeError(error)
+
+    assets = {}
+    remaining = _WEB_TOTAL_LIMIT
+    for name, digest in files.items():
+        limit = min(remaining, 65536 if name == 'index.html' else _WEB_FILE_LIMIT)
+        path = ROOT / 'web/dist' / name
+        try:
+            _trusted(path)
+            with path.open('rb') as stream:
+                raw = stream.read(limit + 1)
+        except OSError as exc:
+            raise RuntimeError(error) from exc
+        if not raw or len(raw) > limit or sha256(raw).hexdigest() != digest:
+            raise RuntimeError(error)
+        remaining -= len(raw)
+        assets[name] = raw, _WEB_TYPES[name.rsplit('.', 1)[1]]
+    return InstalledUI(manifest['build_id'], files['index.html'], MappingProxyType(assets))
 
 
 def _hex(value, length):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{%s}' % length, value) is not None
 
 
-def _index() -> str:
-    path = ROOT / 'web/dist/index.html'
-    _trusted(path)
-    with path.open('rb') as stream:
-        raw = stream.read(65537)
-    if not raw or len(raw) > 65536:
-        raise RuntimeError('Invalid packaged dashboard index. Reinstall LMDash.')
-    return sha256(raw).hexdigest()
-
-
-def _verify_web_files(files) -> None:
-    prefix = 'usr/lib/lmdash/web/dist/'
-    error = 'The installed LMDash web assets do not match the package manifest. Finish installing or reinstall the package.'
-    if not isinstance(files, dict) or prefix + 'index.html' not in files:
-        raise RuntimeError(error)
-    for name, expected in files.items():
-        if not name.startswith(prefix):
-            continue
-        relative = name.removeprefix(prefix)
-        if not _hex(expected, 64) or any(part in ('', '.', '..') for part in relative.split('/')):
-            raise RuntimeError(error)
-        path = ROOT / 'web/dist' / relative
-        try:
-            _trusted(path)
-            with path.open('rb') as stream:
-                digest = sha256(stream.read(32 * 1024 * 1024 + 1)).hexdigest()
-        except OSError as exc:
-            raise RuntimeError(error) from exc
-        if expected != digest:
-            raise RuntimeError(error)
+def _ui_identity() -> tuple[str, str]:
+    ui = load_ui()
+    return ui.build, ui.index
 
 
 def _fragment() -> str:
@@ -181,7 +190,7 @@ def _process(invocation: Invocation, *, quitting=False) -> int:
     """Verify the live PID, not just the unit's configured ExecStart."""
     pid = metadata._PROC / str(invocation.pid)
     try:
-        identity = metadata._process_identity(pid)
+        identity = metadata._process_identity(pid, allow_deleted=True) if quitting else metadata._process_identity(pid)
         cmdline = (pid / 'cmdline').read_bytes()
         cgroup = (pid / 'cgroup').read_text().splitlines()
         environment = (pid / 'environ').read_bytes().split(b'\0')
@@ -201,7 +210,8 @@ def _process(invocation: Invocation, *, quitting=False) -> int:
                 and (pid / 'cwd').readlink() == ROOT and cgroup == ['0::' + invocation.cgroup]
                 and [e for e in environment if e.startswith(b'INVOCATION_ID=')]
                 == [b'INVOCATION_ID=' + invocation.id.encode('ascii')]
-                and metadata._process_identity(pid) == identity):
+                and (metadata._process_identity(pid, allow_deleted=True) if quitting
+                     else metadata._process_identity(pid)) == identity):
             return identity[0]
     except (OSError, ValueError):
         pass
@@ -296,21 +306,8 @@ def _listener(port: int, invocation: Invocation) -> frozenset[str]:
         raise RuntimeError(f'Local port {port} is occupied or ownership could not be verified. No HTTP request was sent.') from exc
 
 
-def _health(port: int) -> bool:
-    connection = HTTPConnection('127.0.0.1', port, timeout=1)
-    try:
-        connection.request('GET', '/api/health')
-        reply = connection.getresponse()
-        return (reply.status == 200 and reply.headers.get_content_type() == 'application/json'
-                and json.loads(reply.read(513)) == {'app': 'lmdash', 'status': 'ok'})
-    except (OSError, HTTPException, ValueError):
-        return False
-    finally:
-        connection.close()
-
-
 def open_dashboard(settings: Settings, *, browser: bool) -> None:
-    build, index = _build(), _index()
+    build, index = _ui_identity()
     description = _fragment()
     owner = _unit(description=description, starting=True, may_reload=True)
     inactive = ('absent', 'stale', 'stopped')
@@ -347,11 +344,12 @@ def open_dashboard(settings: Settings, *, browser: bool) -> None:
             if identity != _identity(owner.id, settings, build, index):
                 raise RuntimeError('The running packaged dashboard uses a different profile or port. Stop any managed model, then Quit LMDash and reopen from the same desktop environment.')
             inodes = _listener(settings.port, owner)
-            if inodes and _process(owner) == started and _health(settings.port):
+            if inodes:
                 current = Settings.load()
-                if (_unit(description=description) != owner or _process(owner) != started or _listener(settings.port, owner) != inodes
-                        or _fragment() != description
-                        or (_build(), _index()) != (build, index) or _identity(owner.id, current, build, index) != identity):
+                if (_fragment() != description or _ui_identity() != (build, index)
+                        or _identity(owner.id, current, build, index) != identity
+                        or _unit(description=description) != owner or _process(owner) != started
+                        or _listener(settings.port, owner) != inodes):
                     raise RuntimeError('LMDash changed while opening. Quit LMDash and reopen with the intended profile.')
                 url = f'http://127.0.0.1:{settings.port}'
                 if browser:
@@ -466,7 +464,7 @@ def serve_systemd() -> None:
     if not isinstance(owner, Invocation) or owner.pid != os.getpid():
         raise RuntimeError(f'serve-systemd requires the owned {UNIT}. Use /usr/bin/lmdash serve for a foreground dashboard.')
     _process(owner)
-    build, index = _build(), _index()
+    ui = load_ui()
     settings = Settings.load()
     with socket.socket() as tcp, _control_socket(_socket_path(owner.id)) as control:
         tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -475,8 +473,8 @@ def serve_systemd() -> None:
         except OSError as exc:
             raise RuntimeError(f'Cannot bind the packaged dashboard to local port {settings.port}. Check for another dashboard or select an unused port.') from exc
         with dashboard_profile_lock(_profile(settings)):
-            app, backend = dashboard_app(settings, deb=True)
-            identity = _identity(owner.id, settings, build, index)
+            app, backend = dashboard_app(settings, deb=True, packaged_ui=ui)
+            identity = _identity(owner.id, settings, ui.build, ui.index)
             server = Server(Config(app, host='127.0.0.1', port=settings.port, proxy_headers=False,
                                    server_header=False, access_log=False, timeout_graceful_shutdown=10))
             asyncio.run(_serve(server, tcp, control, identity, backend.runs.begin_shutdown))
