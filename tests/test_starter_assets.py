@@ -792,6 +792,78 @@ def test_starter_revalidates_after_spec_construction(local_starter, monkeypatch,
             assert submit[submit.index('--') + 1:][:4] == ['/usr/bin/env', '-i', 'LC_ALL=C', 'PATH=/usr/bin:/bin']
 
 
+@pytest.mark.parametrize('changed', [None, 'different-model', 'catalog', 'file'], ids=[
+    'exact-hidden-starter', 'different-model', 'catalog-changed-before-claim', 'file-changed-before-claim',
+])
+def test_restore_hidden_starter_from_saved_configuration(local_starter, monkeypatch, changed):
+    from lmdash import runs
+    from lmdash.engine import pinned_cpu_starter_argv
+    from lmdash.supervisor import Supervisor
+
+    settings, assets, _ = local_starter
+    previous_port = spare_port()
+    backend = backend_for(settings, default_port=previous_port)
+    backend.runs.supervisor = Supervisor()
+    # Identical GGUF bytes elsewhere are not the pinned starter asset.
+    other_path = assets.root / 'different.gguf'
+    shutil.copy2(assets.model_path, other_path)
+    other = backend.library.add(str(other_path))
+    submissions = []
+    reached_claim = False
+
+    def manager(argv, **_):
+        nonlocal reached_claim
+        if argv == ['systemd-run', '--help']:
+            reached_claim = True
+            if changed == 'catalog':
+                with backend.library._db() as db:
+                    db.execute('UPDATE models SET data=? WHERE id=?',
+                               (json.dumps({**other, 'id': pinned['id']}), pinned['id']))
+            elif changed == 'file':
+                # Replace the pinned file with the same bytes but a new inode.
+                other_path.replace(assets.model_path)
+            return subprocess.CompletedProcess(argv, 0, '--expand-environment=no', '')
+        assert argv[0] == 'systemd-run', argv
+        submissions.append(argv)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(runs, '_command', manager)
+    monkeypatch.setattr(runs, '_show', lambda _: {'LoadState': 'not-found', 'ActiveState': 'inactive', 'Job': ''})
+    with client_for(backend, settings) as client:
+        assert client.post('/api/setup/starter/engine', json={}).json()['starter']['engine_verified']
+        configured = client.post('/api/setup/starter/model', json={}).json()['starter']['launch']
+        pinned = next(model for model in backend.library.models() if model['id'] == configured['model_id'])
+        target = other if changed == 'different-model' else pinned
+        configuration = {**configured, 'model_id': target['id']}
+        argv = pinned_cpu_starter_argv(assets.engine_path, pinned, port=previous_port)
+        record = {'id': 'a' * 32, 'owner': 'b' * 32, 'argv': argv, 'name': 'failed replacement',
+                  'port': previous_port, 'failure': 'Replacement failed.', 'engine': 'llama.cpp',
+                  'previous': {'configuration': configuration, 'name': assets.model_path.stem,
+                               'port': previous_port, 'engine': 'llama.cpp'}}
+        backend.runs._write(record)
+        presets = backend.library.presets(target['id'])
+        assert presets and backend.library.remove([target['id']])
+        assert client.post('/api/preview', json=configuration).status_code == 404
+        assert client.post('/api/launch', json=configuration).status_code == 404
+        assert not submissions
+
+        restored = client.post('/api/restore', json={'expected_run_id': record['id']})
+        if changed is None:
+            assert restored.is_success, restored.text
+            assert restored.json()['run_id'] != record['id']
+            [submit] = submissions
+            assert f'--working-directory={assets.engine_path.parent}' in submit
+            assert submit[submit.index('--') + 5:] == argv
+            saved = backend.runs._read()
+            assert (saved['configuration'], saved['port'], saved['argv']) == (configuration, previous_port, argv)
+        else:
+            assert restored.status_code == 409, restored.text
+            assert reached_claim == (changed != 'different-model')
+            assert not submissions and backend.runs._read() == record
+        assert target['id'] not in [model['id'] for model in client.get('/api/library').json()['models']]
+        assert backend.library.presets(target['id']) == presets
+
+
 @pytest.mark.parametrize('alias', [False, True])
 def test_starter_preserves_existing_custom_engine(local_starter, alias):
     from lmdash.settings import Settings
@@ -823,8 +895,9 @@ def test_starter_preserves_existing_custom_engine(local_starter, alias):
     assert os.access(binary, os.X_OK)
 
 
+@pytest.mark.parametrize('hidden', [False, True], ids=['visible-model', 'hidden-model'])
 @pytest.mark.parametrize('handoff_during_connect', [False, True])
-def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch, handoff_during_connect):
+def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, monkeypatch, handoff_during_connect, hidden):
     from lmdash import endpoints, runs, setup_dashboard, starter_assets as starter
     from lmdash.settings import Settings
     from lmdash.supervisor import Supervisor
@@ -859,7 +932,9 @@ server.serve_forever()
     monkeypatch.setattr(runs, 'socket_activation_excluded', lambda p: p == port)
     first = backend_for(settings, default_port=port)
     model = first.library.add(str(assets.model_path))
-    run_id, owner = 'a' * 32, 'b' * 32
+    if hidden:
+        assert first.library.remove([model['id']])
+    run_id, owner, invocation = 'a' * 32, 'b' * 32, 'c' * 32
     record = {'id': run_id, 'owner': owner, 'argv': argv, 'name': assets.model_path.stem, 'port': port,
               'engine': 'llama.cpp', 'identity': assets.model_path.stem,
               'configuration': {'starter': True, 'model_id': model['id'], 'options': {}, 'engine': 'llama.cpp'}}
@@ -870,16 +945,29 @@ server.serve_forever()
             assert worker.stdout is not None and select([worker.stdout], [], [], 4)[0]
             assert worker.stdout.readline().strip() == b'ready'
             props = {'LoadState': 'loaded', 'ActiveState': 'active', 'MainPID': str(worker.pid),
-                     'Transient': 'yes', 'Description': 'LMDash ' + owner, 'Job': '', 'InvocationID': 'c' * 32}
+                     'Transient': 'yes', 'Description': 'LMDash ' + owner, 'Job': '', 'InvocationID': invocation}
             monkeypatch.setattr(runs, '_show', lambda unit: props.copy())
             restored = Settings.load()
             backend = backend_for(restored, default_port=port)
             backend.runs.supervisor = Supervisor()
             with client_for(backend, restored) as client:
-                assert client.post(path, json={'expected_run_id': 'd' * 32}).status_code == 409
-                assert client.post(path, json={'expected_run_id': run_id, 'prompt': 'arbitrary'}).status_code == 422
+                selected = {'expected_run_id': run_id, 'expected_invocation_id': invocation}
+                rejected = [
+                    ({'expected_run_id': run_id}, 422),
+                    ({**selected, 'expected_invocation_id': invocation.upper()}, 422),
+                    ({**selected, 'expected_invocation_id': '0' * 32}, 409),
+                    ({**selected, 'expected_invocation_id': 'e' * 32}, 409),
+                    ({**selected, 'expected_run_id': 'd' * 32}, 409),
+                    ({**selected, 'prompt': 'arbitrary'}, 422),
+                ]
+                outcomes = [(client.post(path, json=body).status_code, calls.exists()) for body, _ in rejected]
+                assert outcomes == [(status, False) for _, status in rejected]
+                # A malformed persisted model ID must not be used for a retained-row lookup.
+                backend.runs._write({**record, 'configuration': {**record['configuration'], 'model_id': {}}})
+                assert client.post(path, json=selected).status_code == 409
                 assert not calls.exists()
-                result = client.post(path, json={'expected_run_id': run_id})
+                backend.runs._write(record)
+                result = client.post(path, json=selected)
                 assert result.is_success, result.text
                 assert result.json() == {'response': 'Hello!'}
                 target, message = json.loads(calls.read_bytes())
@@ -887,6 +975,7 @@ server.serve_forever()
                 assert message == {'model': assets.model_path.stem, 'messages': [
                     {'role': 'user', 'content': 'Say hello in one word.'}], 'max_tokens': 16, 'temperature': 0, 'stream': False}
                 assert backend.runs._read() == record
+                assert [item['id'] for item in backend.library.models()] == ([] if hidden else [model['id']])
                 # Same port, same persisted claim and manager response, different real socket.
                 with socket.socket() as foreign:
                     def replace_listener():
@@ -908,7 +997,7 @@ server.serve_forever()
                     else:
                         replace_listener()
                     foreign.settimeout(0.5)
-                    result = client.post(path, json={'expected_run_id': run_id})
+                    result = client.post(path, json=selected)
                     assert result.status_code == 409
                     if handoff_during_connect:
                         peer, _ = foreign.accept()

@@ -90,7 +90,7 @@ function RecoverySteps({location}:{location:StarterRecoveryLocation}){
   </section>;
 }
 
-type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation?:string)=>Promise<string>;onStop:(id:string)=>void};
+type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation:string)=>Promise<string>;onStop:(id:string)=>void};
 type Review={request:StarterLaunch;command:string;port:number};
 type Action='download'|'cancel'|'engine'|'model'|'recovery'|'review'|'start'|'test';
 export default function CpuStarter({starter,locked,visible,refreshSetup,recheckVersion,onPrepare,runtime,onStart,onTest,onStop}:Props){
@@ -107,7 +107,8 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const active=activeJob(job),downloaded=starter.engine_downloaded&&starter.model_downloaded;
   const run=isOwnedStarterRun(runtime?.run)?runtime.run:null;
   const runId=run?.run_id??null;
-  const invocation=run?.starter_invocation;
+  const instance=run?.starter_invocation;
+  const invocation=typeof instance==='string'&&instance.length===32&&/^[0-9a-f]{32}$/.test(instance)&&instance!=='0'.repeat(32)?instance:undefined;
   const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
   const canShowLocation=knownRuntime&&!runtime?.run.managed;
   const error=failure===null?'':errorText(failure);
@@ -223,11 +224,11 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const controlBlocked=!visible||locked||!!supervisorIssue(runtime?.supervisor);
   async function test(){
     const session=observedSession.current;
-    if(controlBlocked||!ready||!session||session.id!==runId)return;
+    if(controlBlocked||!ready||!invocation||!session||session.id!==runId||session.invocation!==invocation)return;
     await perform('test',async()=>{
       setCompletion(null);
       try{
-        const response=await onTest(session.id,session.invocation);
+        const response=await onTest(session.id,invocation);
         if(session===observedSession.current)setCompletion({id:session.id,response});
       }catch(e){if(session===observedSession.current)setCompletion({id:session.id,issue:errorText(e)});}
     });
@@ -266,12 +267,13 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
       <div className="setup-actions"><button className="primary" aria-disabled={workBlocked||!!busy||!reviewed||!!startBlock} onClick={()=>void start()}>Start CPU starter</button></div>
     </>}
     {run&&<>
-      <p>{ready?'The starter is ready. Test sends one short prompt to the local model.':run.state==='loading'?'Loading the CPU starter…':'Check the active runtime for the starter’s current status.'}</p>
+      <p>{ready?(invocation?'The starter is ready. Test sends one short prompt to the local model.':'Waiting for verified starter invocation before testing.'):
+        run.state==='loading'?'Loading the CPU starter…':'Check the active runtime for the starter’s current status.'}</p>
       <div className="setup-actions">
-        <button className="primary" aria-disabled={controlBlocked||!!busy||!ready} onClick={()=>void test()}>Test starter</button>
+        <button className="primary" aria-disabled={controlBlocked||!!busy||!ready||!invocation} onClick={()=>void test()}>Test starter</button>
         <button className="destructive" aria-disabled={controlBlocked||!!busy} onClick={()=>{if(!controlBlocked&&!guard.current)onStop(run.run_id);}}>Stop starter</button>
       </div>
-      {ready&&completion?.id===run.run_id&&(completion.issue?<Alert>{completion.issue}</Alert>:<div className="setup-result" role="status"><strong>Model response</strong><p>{completion.response}</p></div>)}
+      {ready&&invocation&&completion?.id===run.run_id&&(completion.issue?<Alert>{completion.issue}</Alert>:<div className="setup-result" role="status"><strong>Model response</strong><p>{completion.response}</p></div>)}
     </>}
     <details className="setup-instructions">
       <summary>Advanced: manual CPU starter setup</summary>

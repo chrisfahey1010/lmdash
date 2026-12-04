@@ -779,7 +779,7 @@ class Runs:
         r['port_released'] = True
         self._write(r)
 
-    def test_starter(self, expected_run_id: str, authorize) -> str:
+    def test_starter(self, expected_run_id: str, expected_invocation_id: str, authorize) -> str:
         self.supervisor.require()
         with self._reservation(), self._lock():
             with profile_directory(self.state_dir) as directory:
@@ -790,13 +790,15 @@ class Runs:
                     or record['configuration'].get('starter') is not True):
                 raise RuntimeError('The selected CPU starter run changed or is not owned by LMDash.')
             port = record['port']
-            alias = authorize(record)  # Exact recipe, catalog entry and verified on-disk assets.
             self._require_unreserved(port)
             props = self._describe(record)
             if (props['LoadState'] != 'loaded' or props['ActiveState'] != 'active' or props.get('Job') != ''
                     or not re.fullmatch(r'[0-9a-f]{32}', props.get('InvocationID', ''))
                     or props['InvocationID'] == '0' * 32):
                 raise RuntimeError('The starter run is not active or its ownership is unconfirmed.')
+            if props['InvocationID'] != expected_invocation_id:
+                raise RuntimeError('The selected CPU starter invocation changed. Test the current run again.')
+            alias = authorize(record)  # Exact recipe, catalog entry and verified on-disk assets.
             pid = int(props.get('MainPID', '0'))
             expected = b'\x00'.join(map(os.fsencode, record['argv'])) + b'\x00'
 

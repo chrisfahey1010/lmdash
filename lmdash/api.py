@@ -80,6 +80,11 @@ class StarterRecovery(Input):
     asset_id: StarterAssetId
 
 
+class StarterTest(Input):
+    expected_run_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    expected_invocation_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+
 class ServiceAction(Input):
     expected_action_token: str | None = Field(None, min_length=1, max_length=128)
 
@@ -186,7 +191,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         if data.starter:
             if adapter.id != LLAMA_CPP or options or getattr(data, 'preset_id', None) is not None:
                 raise ValueError('The CPU starter accepts only its fixed engine and launch options.')
-            spec = setup_controller().starter_spec(item, port=previous_port)
+            spec = setup_controller().starter_spec(item, port=previous_port, restore=restore)
         else:
             if setup is not None and adapter.id == LLAMA_CPP:
                 setup.require_current_starter_engine()
@@ -245,9 +250,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         return location
 
     @app.post('/api/setup/starter/test')
-    def starter_test(data: Confirmation):
+    def starter_test(data: StarterTest):
         authorize = setup_controller().authorize_starter_test
-        return {'response': backend.runs.test_starter(data.expected_run_id, authorize)}
+        return {'response': backend.runs.test_starter(data.expected_run_id, data.expected_invocation_id, authorize)}
 
     @app.post('/api/setup/test-connection')
     def setup_test_connection(data: SetupPort):

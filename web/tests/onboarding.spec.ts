@@ -393,7 +393,7 @@ test('CPU starter Start refuses a run that became managed after review without s
 test('CPU starter tests only an owned ready run and stops the exact run by confirmation',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
-  const starterRun={...active,name:'Starter CPU model',run_id:'starter-ready-1',starter:true};
+  const starterRun={...active,name:'Starter CPU model',run_id:'1'.repeat(32),starter:true,starter_invocation:'a'.repeat(32)};
   f.setRun({...starterRun,state:'loading'});
   await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
   await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
@@ -411,7 +411,7 @@ test('CPU starter tests only an owned ready run and stops the exact run by confi
   await expect(tryModel).toBeEnabled();
   await tryModel.press('Enter');
   await expect(card.getByText('Hello from the local model.',{exact:true})).toBeVisible();
-  expect(f.setupPosts).toEqual([{path:'/api/setup/starter/test',body:{expected_run_id:'starter-ready-1'},marker:'1'}]);
+  expect(f.setupPosts).toEqual([{path:'/api/setup/starter/test',body:{expected_run_id:starterRun.run_id,expected_invocation_id:starterRun.starter_invocation},marker:'1'}]);
   await stop.press('Space');
   const dialog=page.getByRole('dialog',{name:'Stop managed model?'});
   await expect(dialog.getByRole('button',{name:'Cancel'})).toBeFocused();
@@ -421,13 +421,31 @@ test('CPU starter tests only an owned ready run and stops the exact run by confi
   await expect(card.getByText('Hello from the local model.',{exact:true})).toHaveCount(0);
   await expect(stop).toHaveCount(0);
   await expect(guide(page).getByRole('heading',{name:'Get started'})).toBeFocused();
-  expect(f.dashboard.posts).toEqual([{url:'/stop',data:{expected_run_id:'starter-ready-1'},marker:'1',content:'application/json'}]);
+  expect(f.dashboard.posts).toEqual([{url:'/stop',data:{expected_run_id:starterRun.run_id},marker:'1',content:'application/json'}]);
 });
+
+for(const [label,starter_invocation] of [['missing',undefined],['zero','0'.repeat(32)],['malformed','a'.repeat(31)+'\n']] as const){
+  test(`CPU starter disables Test with ${label} invocation evidence`,async({page})=>{
+    const f=await setupFixture(page);
+    f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
+    f.setRun({...active,run_id:'1'.repeat(32),starter:true,starter_invocation});
+    await page.goto('/');
+    await open(page);
+    await local(page);
+    const card=starterCard(page);
+    const tryModel=card.getByRole('button',{name:'Test starter'});
+    await expect(tryModel).toBeDisabled();
+    await expect(card.getByText(/waiting for verified starter invocation/i)).toBeVisible();
+    await tryModel.press('Enter');
+    expect(f.setupPosts).toEqual([]);
+    await expect(card.getByRole('button',{name:'Stop starter'})).toBeEnabled();
+  });
+}
 
 test('CPU starter keeps a slow response through unknown status only for the same run',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
-  const starterRun={...active,run_id:'starter-original',starter:true,starter_invocation:'a'.repeat(32)};
+  const starterRun={...active,run_id:'1'.repeat(32),starter:true,starter_invocation:'a'.repeat(32)};
   f.setRun(starterRun);
   let settle!:(response:string)=>void;
   const pending=new Promise<string>(resolve=>{settle=resolve;});
@@ -442,7 +460,7 @@ test('CPU starter keeps a slow response through unknown status only for the same
     const tryModel=card.getByRole('button',{name:'Test starter'});
     await expect(tryModel).toBeEnabled();
     await tryModel.press('Enter');
-    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:'starter-original'}]);
+    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:starterRun.run_id,expected_invocation_id:starterRun.starter_invocation}]);
     f.setRun({...idle,state:'unknown'});
     await page.clock.runFor(2600);
     await expect(page.getByRole('heading',{name:'Runtime unverified'})).toBeVisible();
@@ -463,7 +481,8 @@ test('CPU starter keeps a slow response through unknown status only for the same
 test('CPU starter discards an in-flight completion after the run identity changes',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,model_id:starterLaunch.model_id,engine_verified:true,launch:starterLaunch};
-  f.setRun({...active,run_id:'starter-old',starter:true});
+  const starterRun={...active,run_id:'1'.repeat(32),starter:true,starter_invocation:'a'.repeat(32)};
+  f.setRun(starterRun);
   let settle!:(response:string)=>void;
   const pending=new Promise<string>(resolve=>{settle=resolve;});
   f.setStarterReply(()=>pending);
@@ -477,7 +496,7 @@ test('CPU starter discards an in-flight completion after the run identity change
     const tryModel=card.getByRole('button',{name:'Test starter'});
     await expect(tryModel).toBeEnabled();
     await tryModel.press('Enter');
-    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:'starter-old'}]);
+    await expect.poll(()=>f.setupPosts.map(p=>p.body)).toEqual([{expected_run_id:starterRun.run_id,expected_invocation_id:starterRun.starter_invocation}]);
     f.setRun({...active,run_id:'unrelated-current',name:'Unrelated server'});
     await page.clock.runFor(2600);
     await expect(page.getByRole('heading',{name:'Unrelated server'})).toBeVisible();
@@ -485,7 +504,7 @@ test('CPU starter discards an in-flight completion after the run identity change
     const reply=page.waitForResponse('**/api/setup/starter/test');
     settle('Stale model response.');
     await (await reply).finished();
-    f.setRun({...active,run_id:'starter-new',starter:true});
+    f.setRun({...starterRun,run_id:'2'.repeat(32),starter_invocation:'b'.repeat(32)});
     await page.clock.runFor(2600);
     await expect(tryModel).toBeEnabled();
     await expect(card.getByText('Stale model response.',{exact:true})).toHaveCount(0);

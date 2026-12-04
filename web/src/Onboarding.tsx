@@ -11,7 +11,7 @@ export type SetupDestination='add'|'scan'|'preview';
 type Props={
   startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
   visible:boolean; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
-  runtime:Status|null; onStartStarter:(request:StarterLaunch,port:number)=>Promise<void>; onTestStarter:(id:string,invocation?:string)=>Promise<string>; onStopStarter:(id:string)=>void;
+  runtime:Status|null; onStartStarter:(request:StarterLaunch,port:number)=>Promise<void>; onTestStarter:(id:string,invocation:string)=>Promise<string>; onStopStarter:(id:string)=>void;
   refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };

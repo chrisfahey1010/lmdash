@@ -516,7 +516,13 @@ class SetupDashboard:
                 'engine_verified': engine_verified, 'model_id': model_id, 'launch': launch,
                 'blocked_engine': settings.llama_binary_literal not in (None, str(self._starter.engine_path))}
 
-    def starter_spec(self, model: dict, *, port: int | None = None) -> LaunchSpec:
+    def _starter_catalog_model(self, model_id: str, *, allow_removed: bool = False) -> dict | None:
+        model = next((item for item in self.library.models() if item['id'] == model_id), None)
+        if model is None and allow_removed:
+            model = self.library.removed_model(model_id)
+        return model if model is not None and self._starter_model(model) else None
+
+    def starter_spec(self, model: dict, *, port: int | None = None, restore: bool = False) -> LaunchSpec:
         # Restore already holds the run reservation. Neither this builder nor
         # its guard may take _transaction: registration takes it before apply.
         assets = self.starter_access()
@@ -532,11 +538,11 @@ class SetupDashboard:
         def revalidate() -> None:
             try:
                 settings = self._settings()
-                current = next((item for item in self.library.models() if item['id'] == model['id']), None)
+                current = self._starter_catalog_model(model['id'], allow_removed=restore)
                 if (not settings.legacy and settings.llama_binary_literal == str(assets.engine_path)
                         and self.llama.confirmed() is checked and self._verified_starter_engine == engine_signature
                         and assets.engine_signature() == engine_signature and assets.model_signature() == model_signature
-                        and current is not None and self._starter_model(current)):
+                        and current is not None):
                     return
             except (OSError, RuntimeError, ValueError):
                 pass
@@ -560,10 +566,12 @@ class SetupDashboard:
         """Re-derive the pinned command without executing an engine, including after restart."""
         assets = self.starter_access()
         configuration = record['configuration']
-        if configuration.get('options') != {} or configuration.get('preset_id') is not None:
+        model_id = configuration.get('model_id')
+        if (not isinstance(model_id, str) or not model_id
+                or configuration.get('options') != {} or configuration.get('preset_id') is not None):
             raise RuntimeError('The managed run did not use the fixed CPU starter recipe.')
-        model = next((item for item in self.library.models()
-                      if item['id'] == configuration.get('model_id') and self._starter_model(item)), None)
+        # Runs supplies only the ownership-checked persisted starter record.
+        model = self._starter_catalog_model(model_id, allow_removed=True)
         alias = assets.model_path.stem
         if model is None or record.get('identity') != alias or record['name'] != alias:
             raise RuntimeError('The pinned starter model is not registered for this run.')
