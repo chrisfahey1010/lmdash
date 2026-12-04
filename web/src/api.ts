@@ -23,7 +23,16 @@ export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'l
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
 export type StarterLaunch = {model_id:string;engine:'llama.cpp';options:Record<string,never>;starter:true};
 export type Starter = {engine:StarterAsset;model:StarterAsset;engine_downloaded:boolean;model_downloaded:boolean;engine_verified:boolean;model_id:string|null;blocked_engine:boolean;launch:StarterLaunch|null};
-export type StarterJob = {id:string;state:'downloading'|'cancelling'|'cancelled'|'failed'|'complete';received:number;total:number;error:string|null};
+export type StarterRecoveryHint = {asset_id:'llama-cpu'|'qwen-cpu'};
+export type StarterRecoveryLocation = StarterRecoveryHint & {folder:string;name:string};
+export type StarterJob = {id:string;state:'downloading'|'cancelling'|'cancelled'|'failed'|'complete';received:number;total:number;error:string|null;recovery?:StarterRecoveryHint};
+export class StarterAssetError extends Error {
+  constructor(message:string,readonly recovery:StarterRecoveryHint){super(message);}
+}
+export function starterRecoveryHint(value:unknown):StarterRecoveryHint|null{
+  const id=(value as Partial<StarterRecoveryHint>|null|undefined)?.asset_id;
+  return id==='llama-cpu'||id==='qwen-cpu'?{asset_id:id}:null;
+}
 export type SetupStatus = {
   version:1;
   legacy:boolean;
@@ -83,7 +92,11 @@ export async function api<T=unknown>(path:string, body?:unknown, signal?:AbortSi
   const timeout=AbortSignal.timeout(body===undefined?15000:120000);
   const res=await fetch('/api'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?undefined:{'Content-Type':'application/json','X-LMDash-Request':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([timeout,signal]):timeout,cache:'no-store'});
   const text=await res.text(); let result; try{result=text?JSON.parse(text):null;}catch{throw new Error(res.ok?'The dashboard API returned an unreadable response.':`Request failed (HTTP ${res.status}).`);}
-  if(!res.ok)throw new Error(typeof result?.detail==='string'?result.detail:`Request failed (HTTP ${res.status}).`);
+  if(!res.ok){
+    const message=typeof result?.detail==='string'?result.detail:`Request failed (HTTP ${res.status}).`;
+    const recovery=res.status===409?starterRecoveryHint(result?.recovery):null;
+    throw recovery?new StarterAssetError(message,recovery):new Error(message);
+  }
   return result as T;
 }
 export function remembered(){try{return localStorage.getItem('lmdash.selected-model');}catch{return null;}}

@@ -544,6 +544,21 @@ class Runs:
                 "detail": str(exc),
             }
 
+    def require_stopped_for_asset_recovery(self) -> None:
+        # Advanced launches can use the same assets, too. Fail closed on any
+        # managed run or unsettled claim; no HTTP or service control here.
+        try:
+            with locked_reservations(self.state_dir) as directory:
+                if not os.path.samestat(self._state_identity, os.fstat(directory)):
+                    raise RuntimeError('The running dashboard state directory changed.')
+                record = self._read_record(self._file, directory=directory)
+                if record is not None and (record.get('submission_pending')
+                        or (record.get('failure') and record.get('port_released') is not True)
+                        or not _inactive_without_job(self._describe(record))):
+                    raise RuntimeError('An owned model or unsettled claim remains.')
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError('Stop any managed model in LMDash and check again before moving starter files.') from exc
+
     def begin_shutdown(self) -> None:
         if self._shutdown_guard is not None:
             self._shutdown_guard(self._close_launch_gate)

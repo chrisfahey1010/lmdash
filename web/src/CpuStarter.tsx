@@ -1,5 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
-import {api,errorText,launchSupervisorIssue,supervisorIssue,type Preview,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type Status} from './api';
+import {api,errorText,launchSupervisorIssue,starterRecoveryHint,StarterAssetError,supervisorIssue,type Preview,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type StarterRecoveryLocation,type Status} from './api';
 import {Alert} from './components';
 import ExactCommand from './ExactCommand';
 import {runtimeIssue} from './launch';
@@ -72,23 +72,59 @@ export function isOwnedStarterRun(run:Run|null|undefined):run is Run&{run_id:str
   return run?.starter===true&&run.managed&&!!run.run_id&&run.state!=='unknown'&&run.state!=='external';
 }
 
-type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation?:string)=>Promise<string>;onStop:(id:string)=>void};
-type Review={request:StarterLaunch;command:string;port:number};
-type Action='download'|'cancel'|'engine'|'model'|'review'|'start'|'test';
+function RecoverySteps({location}:{location:StarterRecoveryLocation}){
+  const title=useRef<HTMLHeadingElement>(null);
+  const [copyStatus,setCopyStatus]=useState('');
+  useLayoutEffect(()=>{title.current?.focus();},[]);
+  async function copy(){
+    try{await navigator.clipboard.writeText(location.folder);setCopyStatus('Starter folder copied.');}
+    catch{setCopyStatus('Clipboard unavailable. Select and copy the starter folder above.');}
+  }
+  return <section className="setup-instructions" aria-labelledby="starter-recovery-title">
+    <h5 id="starter-recovery-title" ref={title} tabIndex={-1}>Recover the CPU starter</h5>
+    <p>In Files, press <kbd>Ctrl+L</kbd> and paste this starter folder: <code style={{overflowWrap:'anywhere'}}>{location.folder}</code></p>
+    <div className="setup-actions"><button onClick={()=>void copy()}>Copy starter folder</button></div>
+    <p role="status">{copyStatus}</p>
+    <p>After stopping any server that uses it, rename or move the {location.asset_id==='llama-cpu'?'engine directory':'model file'} <code>{location.name}</code> out of the way in Files. Leave the other starter asset in place. LMDash will not move or delete either asset.</p>
+    <p>Then choose <strong>Check again</strong> below and <strong>Download CPU starter</strong>.</p>
+  </section>;
+}
 
-export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepare,runtime,onStart,onTest,onStop}:Props){
+type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation?:string)=>Promise<string>;onStop:(id:string)=>void};
+type Review={request:StarterLaunch;command:string;port:number};
+type Action='download'|'cancel'|'engine'|'model'|'recovery'|'review'|'start'|'test';
+export default function CpuStarter({starter,locked,visible,refreshSetup,recheckVersion,onPrepare,runtime,onStart,onTest,onStop}:Props){
   const {engine,model}=starter;
   const [job,setJob]=useState<StarterJob|null|undefined>(),[retry,setRetry]=useState(0);
-  const [jobIssue,setJobIssue]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState<Action|null>(null);
+  const [jobIssue,setJobIssue]=useState(''),[failure,setFailure]=useState<unknown>(null),[busy,setBusy]=useState<Action|null>(null);
+  const [location,setLocation]=useState<StarterRecoveryLocation|null>(null),[recoveryIssue,setRecoveryIssue]=useState('');
+  const [dismissedJob,setDismissedJob]=useState<string>();
   const [review,setReview]=useState<Review|null>(null);
   const [completion,setCompletion]=useState<{id:string;response?:string;issue?:string}|null>(null);
   const observedSession=useRef<{id:string;invocation?:string}|null>(null);
   const guard=useRef(false),epoch=useRef(0);
+  const lastRecheck=useRef(recheckVersion),downloadButton=useRef<HTMLButtonElement>(null);
   const active=activeJob(job),downloaded=starter.engine_downloaded&&starter.model_downloaded;
   const run=isOwnedStarterRun(runtime?.run)?runtime.run:null;
   const runId=run?.run_id??null;
   const invocation=run?.starter_invocation;
   const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
+  const canShowLocation=knownRuntime&&!runtime?.run.managed;
+  const error=failure===null?'':errorText(failure);
+  const failedJob=job?.state==='failed'&&job.id!==dismissedJob?job:null;
+  const recovery=failure instanceof StarterAssetError?failure.recovery:starterRecoveryHint(failedJob?.recovery);
+
+  useLayoutEffect(()=>{
+    if(lastRecheck.current===recheckVersion)return;
+    lastRecheck.current=recheckVersion;
+    if(!recovery)return;
+    const stillPresent=recovery.asset_id==='llama-cpu'?starter.engine_downloaded:starter.model_downloaded;
+    if(stillPresent)return;
+    setFailure(null);setLocation(null);setRecoveryIssue('');setDismissedJob(failedJob?.id);
+    if(!active&&job!==undefined)downloadButton.current?.focus();
+  },[recheckVersion,recovery,failedJob?.id,active,job,starter.engine_downloaded,starter.model_downloaded]);
+
+  useLayoutEffect(()=>{if(!canShowLocation)setLocation(null);},[canShowLocation,location]);
 
   useLayoutEffect(()=>{
     // The backend reserves the profile during Test. A busy/unknown poll is not a run change.
@@ -133,8 +169,10 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepar
 
   async function perform(action:Action,work:()=>Promise<void>){
     if(!visible||locked||guard.current)return;
-    guard.current=true;setBusy(action);setError('');
-    try{await work();}catch(e){setError(errorText(e));}finally{guard.current=false;setBusy(null);}
+    guard.current=true;setBusy(action);setRecoveryIssue('');setLocation(null);
+    if(action!=='recovery')setFailure(null);
+    try{await work();}catch(e){if(action==='recovery')setRecoveryIssue(errorText(e));else setFailure(e);}
+    finally{guard.current=false;setBusy(null);}
   }
   async function changeJob(action:'download'|'cancel'){
     if(job===undefined||(action==='cancel'?job?.state!=='downloading':active||downloaded))return;
@@ -151,6 +189,14 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepar
   async function prepare(asset:'engine'|'model'){
     if(workBlocked||(asset==='engine'?engineBlocked:modelBlocked))return;
     await perform(asset,()=>onPrepare(asset));
+  }
+  async function showRecovery(){
+    if(!recovery||workBlocked)return;
+    await perform('recovery',async()=>{
+      const result=await api<StarterRecoveryLocation>('/setup/starter/recovery',recovery);
+      if(result.asset_id!==recovery.asset_id||!result.folder||!result.name)throw new Error('Starter recovery steps were unavailable.');
+      setLocation(result);
+    });
   }
   const request=starter.launch;
   const reviewed=review?.request===request?review:null;
@@ -194,16 +240,19 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,onPrepar
       <li><strong>Model:</strong> <code>{model.filename}</code> · {size(model.size)} · {model.license} · <Source href={model.source_url}>Model source</Source></li>
     </ul>
     <div className="setup-actions">
-      <button className="primary" aria-disabled={locked||!!busy||job===undefined||active||downloaded} onClick={()=>void changeJob('download')}>Download CPU starter</button>
+      <button ref={downloadButton} className="primary" aria-disabled={locked||!!busy||job===undefined||active||downloaded} onClick={()=>void changeJob('download')}>Download CPU starter</button>
       {active&&<button aria-disabled={locked||!!busy||job?.state==='cancelling'} onClick={()=>void changeJob('cancel')}>Cancel download</button>}
       {job===undefined&&jobIssue&&<button onClick={()=>setRetry(n=>n+1)}>Check download status</button>}
     </div>
     {job&&active&&<progress aria-label="CPU starter download progress" max={job.total} value={job.received}/>}
     <p className="setup-result" role="status">{busy==='download'?'Requesting download…':busy==='cancel'?'Requesting cancellation…':
-      busy==='engine'?'Checking starter engine compatibility…':busy==='model'?'Adding starter model…':busy==='review'?'Preparing the exact command…':busy==='start'?'Starting the CPU model…':busy==='test'?'Waiting for a model response…':job?.state==='cancelling'?'Cancelling download…':
+      busy==='engine'?'Checking starter engine compatibility…':busy==='model'?'Adding starter model…':busy==='recovery'?'Checking recovery steps…':busy==='review'?'Preparing the exact command…':busy==='start'?'Starting the CPU model…':busy==='test'?'Waiting for a model response…':job?.state==='cancelling'?'Cancelling download…':
       job?.state==='downloading'?`Downloading · ${size(job.received)} of ${size(job.total)}`:job?.state==='complete'?'Download complete.':job?.state==='cancelled'?'Download cancelled.':
       job===undefined&&!jobIssue?'Checking for a download…':''}</p>
-    {(jobIssue||error||job?.state==='failed')&&<Alert>{error||jobIssue||job?.error||'Download failed. Try again.'}</Alert>}
+    {(jobIssue||error||failedJob)&&<Alert>{error||jobIssue||failedJob?.error||'Download failed. Try again.'}</Alert>}
+    {recovery&&!(location&&canShowLocation)&&<div className="setup-actions"><button aria-disabled={workBlocked||!!busy} onClick={()=>void showRecovery()}>Show recovery steps</button></div>}
+    {recoveryIssue&&<Alert>{recoveryIssue}</Alert>}
+    {recovery&&location&&canShowLocation&&<RecoverySteps location={location}/>}
     <p aria-live="polite">{starter.blocked_engine?'Your configured llama.cpp engine won’t be replaced. You can add the starter model and use your existing engine from the workspace.':
       starter.engine_verified?'Starter engine verified.':starter.engine_downloaded?'Engine download ready to verify.':'Download the starter engine before verifying it.'}</p>
     <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||engineBlocked} onClick={()=>void prepare('engine')}>Verify / Use starter engine</button></div>

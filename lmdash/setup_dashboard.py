@@ -450,6 +450,8 @@ class SetupDashboard:
                 check = next(iter(result.checks.values()))
                 if starter and check.reason in ('starter_custom_engine', 'plan_stale'):
                     raise RuntimeError('The engine configuration changed. LMDash did not replace it.')
+                if signature is not None and check.reason == 'starter_asset_changed':
+                    raise starter_assets.RejectedCachedAsset(starter_assets.ENGINE.id)
                 return self._status(engine_issue=check)
             settings = self._settings()
             deployed = settings.registered_llama_binary

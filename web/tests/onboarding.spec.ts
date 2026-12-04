@@ -238,6 +238,73 @@ test('CPU starter reports a failed download and only retries with explicit appro
   expect(f.setupPosts.map(p=>p.path)).toEqual(Array(2).fill('/api/setup/starter/download'));
 });
 
+for(const source of ['download','model'] as const){
+  test(`CPU starter keyboard recovery after rejected ${source}`,async({page,context})=>{
+    const f=await setupFixture(page);
+    await context.grantPermissions(['clipboard-read','clipboard-write']);
+    await page.setViewportSize({width:390,height:844});
+    const asset_id=source==='download'?'llama-cpu':'qwen-cpu';
+    const name=source==='download'?'llama-b12359':starterManifest.model.filename;
+    const folder='/test/private data/lmdash/starter-assets';
+    const detail='The existing starter asset failed verification. LMDash left it untouched.';
+    const recovery={asset_id} as const;
+    const shows:unknown[]=[];
+    f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};
+    if(source==='download'){
+      // Resume a rejected background job without having to start it again.
+      f.setJob({...downloadJob('failed',0,detail),recovery});
+    }else await page.route('**/api/setup/starter/model',route=>route.fulfill({status:409,json:{detail,recovery}}));
+    await page.route('**/api/setup/starter/recovery',route=>{
+      const request=route.request();
+      expect(request.method()).toBe('POST');
+      expect(request.headers()['x-lmdash-request']).toBe('1');
+      shows.push(request.postDataJSON());
+      return route.fulfill({json:{asset_id,folder,name}});
+    });
+    await page.goto('/');
+    await page.getByRole('button',{name:'Get started',exact:true}).press('Enter');
+    await guide(page).getByRole('button',{name:'Run a model on this computer'}).press('Enter');
+    const card=starterCard(page);
+    const download=card.getByRole('button',{name:'Download CPU starter'});
+    if(source==='model'){
+      const add=card.getByRole('button',{name:'Add starter model'});
+      await expect(add).toBeEnabled();
+      await add.press('Enter');
+      await expect(add).toBeFocused();
+    }
+    await expect(card.getByRole('alert')).toHaveText(detail);
+    await expect(download).toBeDisabled();
+    await expect(page.getByText(folder,{exact:true})).toHaveCount(0);
+    expect(shows).toEqual([]);
+
+    const show=card.getByRole('button',{name:'Show recovery steps'});
+    await expect(show).toBeEnabled();
+    await show.press('Enter');
+    await expect.poll(()=>shows).toEqual([{asset_id}]);
+    const steps=card.getByRole('region',{name:'Recover the CPU starter'});
+    await expect(steps.getByRole('heading',{name:'Recover the CPU starter'})).toBeFocused();
+    await expect(steps.getByText(name,{exact:true})).toBeVisible();
+    await expect(steps.getByText(folder,{exact:true})).toBeVisible();
+    await expect(steps.getByText(/rename or move/i)).toBeVisible();
+    await expect(steps.getByRole('link')).toHaveCount(0);
+    await page.keyboard.press('Tab');
+    await expect(steps.getByRole('button',{name:'Copy starter folder'})).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(folder);
+    await expect(guide(page).getByRole('button',{name:'Add a GGUF you already have'})).toBeEnabled();
+    await expect(guide(page).getByRole('button',{name:'Skip for now'})).toBeEnabled();
+
+    f.setup.starter={...f.setup.starter,[source==='download'?'engine_downloaded':'model_downloaded']:false};
+    await guide(page).getByRole('button',{name:'Check again',exact:true}).press('Enter');
+    await expect(download).toBeEnabled();
+    await expect(download).toBeFocused();
+    await expect(steps).toHaveCount(0);
+    expect(f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/recheck']);
+    await page.keyboard.press('Enter');
+    await expect.poll(()=>f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/recheck','/api/setup/starter/download']);
+  });
+}
+
 test('CPU starter verifies the engine and adds the model only by separate approval',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true};

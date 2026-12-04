@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
 from .settings import PublicService, ReservationBusy
+from .starter_assets import RejectedCachedAsset, StarterAssetId
 from .strata import STRATA
 from .telemetry import ram_info
 
@@ -73,6 +74,10 @@ class StarterDownload(Input):
 
 class StarterCancel(Input):
     job_id: str = Field(min_length=32, max_length=32, pattern=r'^[a-f0-9]+$')
+
+
+class StarterRecovery(Input):
+    asset_id: StarterAssetId
 
 
 class ServiceAction(Input):
@@ -146,6 +151,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.exception_handler(RuntimeError)
     async def conflict(_, exc):
         return JSONResponse({"detail": str(exc)}, 409)
+
+    @app.exception_handler(RejectedCachedAsset)
+    async def rejected_starter_asset(_, exc):
+        return JSONResponse({'detail': str(exc), 'recovery': exc.hint}, 409)
 
     @app.exception_handler(OSError)
     async def machine_error(_, exc):
@@ -228,6 +237,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/starter/model')
     def starter_model(_data: Input):
         return setup_controller().add_starter_model()
+
+    @app.post('/api/setup/starter/recovery')
+    def starter_recovery(data: StarterRecovery):
+        location = setup_controller().starter_access().recovery_location(data.asset_id)
+        backend.runs.require_stopped_for_asset_recovery()
+        return location
 
     @app.post('/api/setup/starter/test')
     def starter_test(data: Confirmation):

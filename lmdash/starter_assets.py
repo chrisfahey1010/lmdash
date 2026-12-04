@@ -1,5 +1,6 @@
 """Pinned upstream downloads and private storage for the Linux CPU starter."""
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import fcntl
 import gzip
@@ -19,16 +20,18 @@ import stat
 import tarfile
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import BinaryIO, Callable, cast
+from typing import BinaryIO, Callable, Literal, cast
 from urllib.parse import urljoin, urlsplit
 from zlib import error as CompressionError
 
 from .settings import _file_identity, _rename_noreplace, profile_directory
 
+StarterAssetId = Literal['llama-cpu', 'qwen-cpu']
+
 
 @dataclass(frozen=True)
 class Asset:
-    id: str
+    id: StarterAssetId
     filename: str
     url: str
     source_url: str
@@ -115,6 +118,13 @@ _IGNORED_LINKS = {name: target for base in ('libggml', 'libggml-base', 'libllama
 
 class _Rejected(RuntimeError):
     """A controlled error safe to include in job status (no URLs or paths)."""
+
+
+class RejectedCachedAsset(_Rejected):
+    def __init__(self, asset_id: StarterAssetId):
+        label = 'engine directory' if asset_id == ENGINE.id else 'model file'
+        super().__init__(f'The existing starter {label} failed verification. LMDash left it untouched.')
+        self.hint = {'asset_id': asset_id}
 
 
 class _Cancelled(Exception):
@@ -388,8 +398,24 @@ class StarterAssets:
     def model_path(self) -> Path:
         return self.root / MODEL.filename
 
+    def _target_name(self, asset_id: StarterAssetId) -> str:
+        return ENGINE_DIR if asset_id == ENGINE.id else MODEL.filename
+
+    @contextmanager
+    def _existing(self, root: int, asset_id: StarterAssetId):
+        # The fixed destination itself must exist before turning a failure into
+        # recovery advice. Do not follow aliases at that name.
+        os.stat(self._target_name(asset_id), dir_fd=root, follow_symlinks=False)
+        try:
+            yield
+        except TimeoutError:
+            raise
+        except (OSError, _Rejected):
+            raise RejectedCachedAsset(asset_id) from None
+
     def engine_signature(self, budget: _Budget | None = None) -> tuple:
-        with profile_directory(self.engine_path.parent, private=True) as directory:
+        with (profile_directory(self.root, private=True) as root, self._existing(root, ENGINE.id),
+              profile_directory(self.engine_path.parent, private=True) as directory):
             with os.scandir(directory) as entries:
                 names = {entry.name for entry in islice(entries, len(_ENGINE_MEMBERS) + 1)}
             if names != {_soname(name) for name in _ENGINE_MEMBERS}:
@@ -404,7 +430,7 @@ class StarterAssets:
             return signatures
 
     def model_signature(self, budget: _Budget | None = None) -> tuple:
-        with profile_directory(self.root, private=True) as directory:
+        with profile_directory(self.root, private=True) as directory, self._existing(directory, MODEL.id):
             if budget is not None:
                 return _verify_file(directory, MODEL.filename, MODEL.size, MODEL.sha256, budget)
             return _signature(directory, MODEL.filename, MODEL.size)
@@ -414,6 +440,21 @@ class StarterAssets:
 
     def verify_model(self) -> tuple:
         return self.model_signature(_Budget(monotonic() + 15, Event()))
+
+    def recovery_location(self, asset_id: StarterAssetId) -> dict[str, str]:
+        # Recheck the explicit request rather than resolving a stale hint or an
+        # arbitrary path. No binary execution and no changes to either asset.
+        try:
+            if asset_id == ENGINE.id:
+                self.verify_engine()
+            else:
+                self.verify_model()
+        except RejectedCachedAsset:
+            if str(self.root).isprintable():
+                return {'asset_id': asset_id, 'folder': str(self.root), 'name': self._target_name(asset_id)}
+        except (OSError, ValueError):
+            pass
+        raise _Rejected('No rejected starter asset could be confirmed. Choose Check again before retrying.')
 
     def job(self) -> dict | None:
         with self._lock:
@@ -462,6 +503,7 @@ class StarterAssets:
     def _run(self, selected: tuple[Asset, ...], cancelled: Event) -> None:
         failed = 'The starter download was interrupted or could not be saved. Check your connection and available disk space, then try again.'
         state, error = 'failed', failed
+        recovery = None
         try:
             if cancelled.is_set():
                 raise _Cancelled
@@ -484,6 +526,8 @@ class StarterAssets:
             state = 'cancelled'
         except TimeoutError:
             state, error = 'failed', 'The starter download timed out. Try again.'
+        except RejectedCachedAsset as exc:
+            error, recovery = str(exc), exc.hint
         except _Rejected as exc:
             state, error = 'failed', str(exc)
         except (OSError, ValueError, HTTPException, tarfile.TarError, EOFError, CompressionError):
@@ -494,8 +538,10 @@ class StarterAssets:
             with self._lock:
                 assert self._job is not None
                 if cancelled.is_set():
-                    state, error = 'cancelled', None
+                    state, error, recovery = 'cancelled', None, None
                 self._job.update(state=state, error=error)
+                if recovery is not None:
+                    self._job['recovery'] = recovery
 
     @staticmethod
     def _clean_staging(root: int) -> None:
@@ -509,7 +555,7 @@ class StarterAssets:
 
     def _install(self, root: int, asset: Asset, budget: _Budget) -> None:
         engine = asset.id == ENGINE.id
-        target = ENGINE_DIR if engine else asset.filename
+        target = self._target_name(asset.id)
         try:
             os.stat(target, dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
@@ -518,7 +564,8 @@ class StarterAssets:
             if engine:
                 self.verify_engine(budget)
             else:
-                _verify_file(root, target, asset.size, asset.sha256, budget)
+                with self._existing(root, asset.id):
+                    _verify_file(root, target, asset.size, asset.sha256, budget)
             self._progress(asset.size)
             return
         os.mkdir(_STAGING, 0o700, dir_fd=root)

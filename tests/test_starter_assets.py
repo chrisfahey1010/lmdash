@@ -545,6 +545,148 @@ def local_starter(profile, monkeypatch):
     return settings, assets, marker
 
 
+@pytest.mark.parametrize('rejected', ['engine', 'model'])
+def test_rejected_cached_asset_can_be_moved_aside_without_clobbering_peer(local_starter, monkeypatch, rejected):
+    from lmdash import starter_assets as starter
+
+    settings, assets, marker = local_starter
+    engine = rejected == 'engine'
+    target = assets.engine_path if engine else assets.model_path
+    peer = assets.model_path if engine else assets.engine_path
+    asset_id, peer_id = (starter.ENGINE.id, starter.MODEL.id) if engine else (starter.MODEL.id, starter.ENGINE.id)
+    original = target.read_bytes()
+    corrupt = b'!' * len(original)  # Same-size contents satisfy passive metadata checks.
+    target.write_bytes(corrupt)
+    peer_identity, peer_bytes = starter._file_identity(peer.stat()), peer.read_bytes()
+    target_identity = starter._file_identity(target.stat())
+    sentinel = assets.root / 'unrelated destination'
+    sentinel.write_bytes(b'leave me alone')
+    moved = assets.root / 'moved aside'
+    payload = original
+    if engine:
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+            directory = tarfile.TarInfo(starter.ENGINE_DIR)
+            directory.type = tarfile.DIRTYPE
+            tar.addfile(directory)
+            member = tarfile.TarInfo(f'{starter.ENGINE_DIR}/{target.name}')
+            member.size = len(original)
+            tar.addfile(member, io.BytesIO(original))
+        payload = archive.getvalue()
+        monkeypatch.setattr(starter, 'ENGINE', replace(starter.ENGINE, size=len(payload), sha256=sha256(payload).hexdigest()))
+
+    fetched, verified = [], []
+    verify_file = starter._verify_file
+
+    def fetch(asset, _budget):
+        fetched.append(asset.id)
+        yield payload
+
+    def verify(directory, name, *args):
+        verified.append(name)
+        return verify_file(directory, name, *args)
+
+    monkeypatch.setattr(starter, '_https_chunks', fetch)
+    monkeypatch.setattr(starter, '_verify_file', verify)
+    base = '/api/setup/starter'
+    backend = backend_for(settings, default_port=spare_port())
+    hint = {'asset_id': asset_id}
+    with client_for(backend, settings) as client:
+        def download_pair():
+            assert client.post(f'{base}/download', json={'asset_ids': [peer_id, asset_id]}).status_code == 202
+            until = monotonic() + 4
+            while monotonic() < until:
+                response = client.get(f'{base}/job')
+                if response.json()['state'] != 'downloading':
+                    return response
+                sleep(0.01)
+            raise AssertionError('Starter job did not settle')
+
+        status = client.get('/api/setup/status')
+        facts = status.json()['starter']
+        assert facts['engine_downloaded'] and facts['model_downloaded']
+        assert not facts['engine_verified'] and facts['model_id'] is None
+        assert not verified and not marker.exists() and not fetched
+        assert str(assets.root) not in status.text
+
+        approved = client.post(f'{base}/{rejected}', json={})
+        assert approved.status_code == 409, approved.text
+        assert approved.json()['recovery'] == hint
+        assert str(assets.root) not in approved.text
+        assert not marker.exists() and not backend.library.models()
+
+        failed_job = download_pair()
+        assert failed_job.json()['state'] == 'failed' and failed_job.json()['recovery'] == hint
+        assert str(assets.root) not in failed_job.text
+        assert not fetched
+
+        for body in ({'asset_id': str(sentinel)}, {**hint, 'path': str(sentinel)}):
+            assert client.post(f'{base}/recovery', json=body).status_code == 422
+        assert client.post(f'{base}/recovery', json={'asset_id': peer_id}).status_code == 409
+        steps = client.post(f'{base}/recovery', json=hint)
+        assert steps.status_code == 200 and steps.headers['cache-control'] == 'no-store'
+        destination = target.parent if engine else target
+        assert steps.json() == {**hint, 'folder': str(assets.root), 'name': destination.name}
+        assert target.read_bytes() == corrupt and starter._file_identity(target.stat()) == target_identity
+        assert sentinel.read_bytes() == b'leave me alone'
+
+        destination.rename(moved)  # Only the user moves the rejected destination.
+        assert client.post(f'{base}/recovery', json=hint).status_code == 409
+        facts = client.post('/api/setup/recheck', json={}).json()['starter']
+        assert not facts[f'{rejected}_downloaded']
+        assert facts[f'{"model" if engine else "engine"}_downloaded']
+        assert not fetched
+        verified.clear()
+        job = download_pair().json()
+        assert job['state'] == 'complete' and job.get('recovery') is None
+        assert fetched == [asset_id] and peer.name in verified
+        assert target.read_bytes() == original
+        assert (moved / target.name if engine else moved).read_bytes() == corrupt
+        assert starter._file_identity(peer.stat()) == peer_identity and peer.read_bytes() == peer_bytes
+        assert sentinel.read_bytes() == b'leave me alone'
+
+
+def test_starter_recovery_refuses_to_show_move_steps_until_owned_run_stops(local_starter, monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdash import runs, starter_assets
+    from lmdash.settings import locked_reservations
+    from lmdash.supervisor import Supervisor
+
+    settings, assets, _ = local_starter
+    corrupt = b'!' * assets.model_path.stat().st_size
+    assets.model_path.write_bytes(corrupt)
+    port = spare_port()
+    backend = backend_for(settings, default_port=port)
+    backend.runs.supervisor = Supervisor()
+    record = {'id': 'a' * 32, 'owner': 'b' * 32, 'port': port, 'name': 'Fixture',
+              'argv': [str(assets.engine_path), '-m', str(assets.model_path)]}
+    backend.runs._write(record)
+    props = {'Id': backend.runs._unit(record), 'Description': 'LMDash ' + record['owner'],
+             'Transient': 'yes', 'LoadState': 'loaded', 'ActiveState': 'active', 'Job': '', 'MainPID': '42'}
+    monkeypatch.setattr(runs, '_show', lambda unit: props.copy())
+
+    def stop(argv, **_):
+        assert argv == ['systemctl', '--user', 'stop', props['Id']]
+        props.update(ActiveState='inactive', MainPID='0')
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(runs, '_command', stop)
+    monkeypatch.setattr(runs, '_json_get', lambda *_: pytest.fail('Recovery must not probe the runtime'))
+    path = '/api/setup/starter/recovery'
+    with client_for(backend, settings) as client:
+        body = {'asset_id': starter_assets.MODEL.id}
+        with locked_reservations(settings.state):
+            busy = client.post(path, json=body)
+            assert busy.status_code == 409 and str(assets.root) not in busy.text
+        blocked = client.post(path, json=body)
+        assert blocked.status_code == 409 and 'Stop' in blocked.json()['detail']
+        assert str(assets.root) not in blocked.text
+        assert client.post('/api/stop', json={'expected_run_id': record['id']}).status_code == 200
+        assert client.post(path, json=body).json()['name'] == assets.model_path.name
+        assert assets.model_path.read_bytes() == corrupt
+
+
 def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_starter, monkeypatch):
     from lmdash.supervisor import Supervisor
     from lmdash.engine import pinned_cpu_starter_argv
