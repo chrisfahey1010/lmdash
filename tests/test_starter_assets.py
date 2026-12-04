@@ -725,6 +725,154 @@ def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_s
         assert not select([sock], [], [], 0)[0]
 
 
+def test_starter_launches_the_reviewed_alternate_port_without_contacting_the_default(local_starter, monkeypatch):
+    from lmdash import runs
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    settings, _, _ = local_starter
+    submissions = []
+
+    def manager(argv, **_):
+        if argv == ['systemd-run', '--help']:
+            return subprocess.CompletedProcess(argv, 0, '--expand-environment=no', '')
+        submissions.append(argv[argv.index('--') + 5:])  # Skip the starter's env wrapper.
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(runs, '_command', manager)
+    with listener() as (foreign, default):
+        settings.initialize()
+        settings.config_path.write_text(f'version = 1\ninference_port = {default}\n')
+        settings = Settings.load()
+        backend = backend_for(settings, default_port=default)
+        backend.runs.supervisor = Supervisor()
+        monkeypatch.setattr(backend.runs, '_describe', lambda _: {'LoadState': 'not-found', 'ActiveState': 'inactive', 'Job': ''})
+        with client_for(backend, settings) as client:
+            assert client.post('/api/setup/starter/engine', json={}).json()['starter']['engine_verified']
+            base = client.post('/api/setup/starter/model', json={}).json()['starter']['launch']
+            config = settings.config_path.read_bytes()
+            presets = client.get(f'/api/presets/{base["model_id"]}').json()
+            [preset] = presets['presets']
+            ordinary = {'model_id': base['model_id'], 'options': {k: v for k, v in preset['options'].items() if k != 'port'}}
+            assert client.post('/api/preview', json=base).json()['port'] == default
+            collision = client.post('/api/launch', json=base)
+            assert collision.status_code == 409 and f'port {default} is occupied' in collision.text
+            assert not submissions and backend.runs._read() is None
+
+            with socket.socket() as newcomer:
+                newcomer.bind(('127.0.0.1', 0))
+                alternate = newcomer.getsockname()[1]
+                request = {**base, 'starter_port': alternate}
+                preview = client.post('/api/preview', json=request)
+                assert preview.is_success, preview.text
+                reviewed = preview.json()
+                assert reviewed['port'] == alternate
+                assert reviewed['argv'][reviewed['argv'].index('--port') + 1] == str(alternate)
+                newcomer.listen()
+                collision = client.post('/api/launch', json=request)
+                assert collision.status_code == 409 and f'port {alternate} is occupied' in collision.text
+                assert not submissions and backend.runs._read() is None
+                assert not select([newcomer], [], [], 0)[0]
+            launched = client.post('/api/launch', json=request)
+            assert launched.is_success, launched.text
+            assert submissions == [reviewed['argv']]
+            saved = backend.runs._read()
+            assert saved['port'] == alternate and saved['configuration'] == request
+            normal_preview = client.post('/api/preview', json=ordinary)
+            assert normal_preview.is_success, normal_preview.text
+            assert normal_preview.json()['port'] == default
+            assert client.get(f'/api/presets/{base["model_id"]}').json() == presets
+            assert settings.config_path.read_bytes() == config
+        assert not select([foreign], [], [], 0)[0]
+
+
+@pytest.mark.parametrize('mismatch', [False, True])
+def test_starter_restore_uses_the_saved_port_and_refuses_mismatched_metadata(local_starter, monkeypatch, mismatch):
+    from lmdash import runs
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    settings, _, _ = local_starter
+    with listener() as (foreign, current_default):
+        with listener() as (_, saved_port):
+            settings.initialize()
+            settings.config_path.write_text(f'version = 1\ninference_port = {current_default}\n')
+            settings = Settings.load()
+        backend = backend_for(settings, default_port=current_default)
+        backend.runs.supervisor = Supervisor()
+        failed_id = 'a' * 32
+        failed = {'LoadState': 'loaded', 'ActiveState': 'failed', 'Job': '', 'Result': 'exit-code', 'ExecMainStatus': '1'}
+        inactive = {'LoadState': 'not-found', 'ActiveState': 'inactive', 'Job': ''}
+        submissions = []
+
+        def manager(argv, **_):
+            if argv == ['systemd-run', '--help']:
+                return subprocess.CompletedProcess(argv, 0, '--expand-environment=no', '')
+            if argv[:3] == ['systemctl', '--user', 'reset-failed']:
+                failed.update(inactive)
+            else:
+                assert argv[0] == 'systemd-run'
+                submissions.append(argv[argv.index('--') + 5:])
+            return subprocess.CompletedProcess(argv, 0, '', '')
+
+        monkeypatch.setattr(runs, '_command', manager)
+        monkeypatch.setattr(backend.runs, '_describe', lambda r: failed.copy() if r['id'] == failed_id else inactive)
+        with client_for(backend, settings) as client:
+            assert client.post('/api/setup/starter/engine', json={}).json()['starter']['engine_verified']
+            base = client.post('/api/setup/starter/model', json={}).json()['starter']['launch']
+            request = {**base, 'starter_port': saved_port}
+            preview = client.post('/api/preview', json=request)
+            assert preview.is_success, preview.text
+            reviewed = preview.json()
+            configuration = {**request, 'starter_port': current_default} if mismatch else request
+            backend.runs._write({'id': failed_id, 'owner': 'b' * 32, 'argv': ['fixture'], 'name': 'Failed',
+                                 'port': current_default, 'engine': 'llama.cpp',
+                                 'previous': {'configuration': configuration, 'port': saved_port,
+                                              'name': reviewed['model_name'], 'engine': 'llama.cpp'}})
+            result = client.post('/api/restore', json={'expected_run_id': failed_id})
+            saved = backend.runs._read()
+            if mismatch:
+                assert result.status_code == 409 and 'metadata' in result.text
+                assert not submissions and saved['id'] == failed_id and failed['ActiveState'] == 'failed'
+            else:
+                assert result.is_success, result.text
+                assert submissions == [reviewed['argv']]
+                assert saved['port'] == saved_port and saved['configuration'] == request
+        assert not select([foreign], [], [], 0)[0]
+
+
+def test_starter_port_is_strict_and_rejects_other_launches_and_reserved_ports(local_starter, monkeypatch):
+    from lmdash.settings import Settings
+    from lmdash.supervisor import Supervisor
+
+    settings, _, _ = local_starter
+    default, integration, observed, alternate = spare_port(), spare_port(), spare_port(), spare_port()
+    settings.initialize()
+    settings.config_path.write_text(f'version = 1\ninference_port = {default}\nobserve_llm_port = {observed}\n'
+                                    f'comfyui_port = {integration}\n')
+    settings = Settings.load()
+    backend = backend_for(settings, default_port=default)
+    backend.runs.supervisor = Supervisor()
+    monkeypatch.setattr(backend.runs, 'launch', lambda *_a, **_kw: pytest.fail('Invalid port reached launch'))
+    with client_for(backend, settings) as client:
+        assert client.post('/api/setup/starter/engine', json={}).json()['starter']['engine_verified']
+        request = client.post('/api/setup/starter/model', json={}).json()['starter']['launch']
+        [preset] = client.get(f'/api/presets/{request["model_id"]}').json()['presets']
+        ordinary = {'model_id': request['model_id'], 'options': preset['options']}
+        for route in ('/api/preview', '/api/launch'):
+            for value in (True, str(alternate), float(alternate), 1023, 65536):
+                reply = client.post(route, json={**request, 'starter_port': value})
+                assert reply.status_code == 422 and 'starter_port' in reply.text
+            for value, detail in ((settings.port, 'dashboard port'), (integration, 'reserved'), (observed, 'reserved')):
+                reply = client.post(route, json={**request, 'starter_port': value})
+                assert reply.status_code == 422 and detail in reply.text
+            reply = client.post(route, json={**ordinary, 'starter_port': alternate})
+            assert reply.status_code == 422 and 'only' in reply.text and 'starter' in reply.text
+        unrelated = client.post('/api/library/add', json={'path': str(gguf(settings.data / 'other.gguf'))}).json()['model']
+        reply = client.post('/api/launch', json={**request, 'model_id': unrelated['id'], 'starter_port': alternate})
+        assert reply.status_code == 409 and 'starter model' in reply.text
+
+
 @pytest.mark.parametrize('changed', ['registration', 'catalog', 'engine', 'model', None])
 def test_starter_revalidates_after_spec_construction(local_starter, monkeypatch, changed):
     from lmdash import runs
@@ -907,7 +1055,11 @@ def test_starter_test_rechecks_the_exact_owned_run_after_restart(local_starter, 
     assets.engine_path.chmod(0o700)
     monkeypatch.setattr(starter, '_ENGINE_MEMBERS', {assets.engine_path.name: (
         assets.engine_path.stat().st_size, sha256(assets.engine_path.read_bytes()).hexdigest())})
-    port = spare_port()
+    with listener() as (_, configured_default):
+        port = spare_port()
+    settings.initialize()
+    settings.config_path.write_text(f'version = 1\ninference_port = {configured_default}\n')
+    settings = Settings.load()
     script = r'''
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -930,14 +1082,15 @@ server.serve_forever()
     monkeypatch.setattr(setup_dashboard, 'pinned_cpu_starter_argv',
                         lambda binary, model, *, port: [str(binary), '-c', script, str(port), str(calls)])
     monkeypatch.setattr(runs, 'socket_activation_excluded', lambda p: p == port)
-    first = backend_for(settings, default_port=port)
+    first = backend_for(settings, default_port=configured_default)
     model = first.library.add(str(assets.model_path))
     if hidden:
         assert first.library.remove([model['id']])
     run_id, owner, invocation = 'a' * 32, 'b' * 32, 'c' * 32
     record = {'id': run_id, 'owner': owner, 'argv': argv, 'name': assets.model_path.stem, 'port': port,
               'engine': 'llama.cpp', 'identity': assets.model_path.stem,
-              'configuration': {'starter': True, 'model_id': model['id'], 'options': {}, 'engine': 'llama.cpp'}}
+              'configuration': {'starter': True, 'model_id': model['id'], 'options': {},
+                                'engine': 'llama.cpp', 'starter_port': port}}
     first.runs._write(record)
     path = '/api/setup/starter/test'
     with subprocess.Popen(argv, stdout=subprocess.PIPE, env={'PATH': '/usr/bin:/bin'}) as worker:
@@ -948,7 +1101,7 @@ server.serve_forever()
                      'Transient': 'yes', 'Description': 'LMDash ' + owner, 'Job': '', 'InvocationID': invocation}
             monkeypatch.setattr(runs, '_show', lambda unit: props.copy())
             restored = Settings.load()
-            backend = backend_for(restored, default_port=port)
+            backend = backend_for(restored, default_port=configured_default)
             backend.runs.supervisor = Supervisor()
             with client_for(backend, restored) as client:
                 selected = {'expected_run_id': run_id, 'expected_invocation_id': invocation}
@@ -965,6 +1118,11 @@ server.serve_forever()
                 # A malformed persisted model ID must not be used for a retained-row lookup.
                 backend.runs._write({**record, 'configuration': {**record['configuration'], 'model_id': {}}})
                 assert client.post(path, json=selected).status_code == 409
+                assert not calls.exists()
+                backend.runs._write(record)
+                backend.runs._write({**record, 'configuration': {**record['configuration'], 'starter_port': configured_default}})
+                mismatch = client.post(path, json=selected)
+                assert mismatch.status_code == 409 and 'port' in mismatch.text
                 assert not calls.exists()
                 backend.runs._write(record)
                 result = client.post(path, json=selected)

@@ -30,6 +30,7 @@ class ModelInput(Input):
     options: dict[str, Any]
     engine: Literal['llama.cpp', 'strata', 'maya'] | None = None
     starter: bool = False
+    starter_port: int | None = Field(default=None, ge=1024, le=65535)
 
 
 class LaunchConfiguration(ModelInput):
@@ -185,13 +186,16 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     def command(data: ModelInput, *, restore=False, previous_port=None):
         model_id, options, engine = data.model_id, data.options, data.engine
+        if not data.starter and 'starter_port' in data.model_fields_set:
+            raise ValueError('starter_port is only available for the CPU starter.')
         adapter, item = source(model_id, restore=restore)
         if engine is not None and engine != adapter.id:
             raise ValueError('The selected launch target does not belong to the requested inference engine.')
         if data.starter:
             if adapter.id != LLAMA_CPP or options or getattr(data, 'preset_id', None) is not None:
                 raise ValueError('The CPU starter accepts only its fixed engine and launch options.')
-            spec = setup_controller().starter_spec(item, port=previous_port, restore=restore)
+            starter_port = data.starter_port if data.starter_port is not None else previous_port
+            spec = setup_controller().starter_spec(item, port=starter_port, restore=restore)
         else:
             if setup is not None and adapter.id == LLAMA_CPP:
                 setup.require_current_starter_engine()
@@ -386,7 +390,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             engine=spec.engine,
             identity=spec.model_name,
             configuration=data.model_dump(
-                include={"model_id", "options", "preset_id", "engine", "starter"}, exclude_unset=True
+                include={"model_id", "options", "preset_id", "engine", "starter", "starter_port"}, exclude_unset=True
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
             **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),

@@ -1,6 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {Activity,ArrowDown,ArrowRight,Box,Check,Folder,MonitorDot,RotateCcw,SlidersHorizontal,Terminal,X} from 'lucide-react';
-import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,launchSupervisorIssue,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type Run,type Service,type SetupStatus,type StarterLaunch,type Status,type StrataModel} from './api';
+import {api,catalogEntries,choose,engineIds,engineLabel,errorText,includesTarget,isLlamaModel,remember,remembered,launchSupervisorIssue,supervisorIssue,type EngineId,type Library as Catalog,type PreviousRun,type ReviewedStarterLaunch,type Run,type Service,type SetupStatus,type Status,type StrataModel} from './api';
 import {useFeed} from './useFeed';
 import {Alert,Modal,titleCase} from './components';
 import Library from './Library';
@@ -211,12 +211,12 @@ export default function Dashboard(){
       if(asset==='model'&&!starter?.model_id)throw new Error('LMDash could not add the starter model. Check setup and try again.');
     });
   }
-  async function startStarter(request:StarterLaunch,port:number){
+  async function startStarter(request:ReviewedStarterLaunch){
     if(action)return;
     await withLock(async()=>{
       const current=(await setup.refreshCurrent()).starter?.launch;
       if(current?.model_id!==request.model_id)throw new Error('Starter setup changed. Review the command again before starting.');
-      const issue=starterStartIssue(await status.refreshCurrent(),port);
+      const issue=starterStartIssue(await status.refreshCurrent(),request.starter_port);
       if(issue)throw new Error(issue);
       await api('/launch',request);
       await status.refresh();

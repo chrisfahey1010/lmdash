@@ -24,6 +24,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
   const libraryPosts:{path:string;body:unknown}[]=[];
   const starterLaunchPosts:typeof setupPosts=[];
+  const occupiedStarterPorts=new Set<number>();
   let engineFailure:SetupStatus['engine']|null=null;
   let reviewedCommand:string|undefined;
   let probe:Observation={port:11434,state:'reachable',reason:'model_list_verified',model_ids:['fixture/chat','fixture/other'],verified:true};
@@ -40,10 +41,13 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.pathname==='/api/setup/starter/job'&&request.method()==='GET')return route.fulfill({json:job});
     if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
     if(['POST /api/preview','POST /api/launch'].includes(`${request.method()} ${url.pathname}`)&&request.postDataJSON().starter===true){
-      starterLaunchPosts.push({path:url.pathname,body:request.postDataJSON(),marker:request.headers()['x-lmdash-request']});
-      if(url.pathname==='/api/preview')return route.fulfill({json:{argv:starterArgv,command:starterCommand,port:8222,engine:'llama.cpp'}});
+      const body:StarterLaunch=request.postDataJSON();
+      const port=body.starter_port??8222;
+      starterLaunchPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
+      if(url.pathname==='/api/preview')return route.fulfill({json:{argv:starterArgv.map((arg,i)=>i===starterArgv.indexOf('--port')+1?String(port):arg),command:starterCommand.replace('--port 8222',`--port ${port}`),port,engine:'llama.cpp'}});
       if(dashboard.run.managed)return route.fulfill({status:409,json:{detail:'A run is already managed.'}});
-      const run={...active,state:'loading',run_id:'starter-run-1',name:'Starter CPU model',starter:true};
+      if(occupiedStarterPorts.has(port))return route.fulfill({status:409,json:{detail:`Local port ${port} is occupied; refusing launch.`}});
+      const run={...active,state:'loading',run_id:'starter-run-1',name:'Starter CPU model',port,starter:true,starter_invocation:'a'.repeat(32)};
       dashboard.run=run;
       return route.fulfill({json:run});
     }
@@ -123,7 +127,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
-  return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean;starter_invocation?:string})=>{dashboard.run=run;}};
+  return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,occupiedStarterPorts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean;starter_invocation?:string})=>{dashboard.run=run;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
 const open=(page:Page)=>page.getByRole('button',{name:'Get started',exact:true}).click({timeout:4000});
@@ -348,7 +352,7 @@ test('CPU starter cannot replace a custom engine',async({page})=>{
   expect(f.setupPosts).toEqual([]);
 });
 
-test('CPU starter reviews the exact command before submitting an unchanged Start request',async({page})=>{
+test('CPU starter reviews the exact command and pins the reviewed default port in Start',async({page})=>{
   const f=await setupFixture(page);
   f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true,engine_verified:true,model_id:starterLaunch.model_id,launch:starterLaunch};
   await page.goto('/');
@@ -367,8 +371,74 @@ test('CPU starter reviews the exact command before submitting an unchanged Start
   expect(f.starterLaunchPosts).toEqual([{path:'/api/preview',body:starterLaunch,marker:'1'}]);
   await start.press('Space');
   await expect(page.getByRole('region',{name:'Active runtime'}).getByRole('heading',{name:'Starter CPU model'})).toBeVisible();
-  expect(f.starterLaunchPosts).toEqual(['/api/preview','/api/launch'].map(path=>({path,body:starterLaunch,marker:'1'})));
+  expect(f.starterLaunchPosts).toEqual([{path:'/api/preview',body:starterLaunch,marker:'1'},
+    {path:'/api/launch',body:{...starterLaunch,starter_port:8222},marker:'1'}]);
   expect(f.dashboard.posts).toEqual([]);
+});
+
+test('CPU starter can review, start, test and stop on a different local port',async({page})=>{
+  const f=await setupFixture(page);
+  f.setup.starter={...starterManifest,engine_downloaded:true,model_downloaded:true,engine_verified:true,model_id:starterLaunch.model_id,launch:starterLaunch};
+  const conflict={...idle,state:'conflict',port:8222,detail:'Port is in use by an unverified listener.'};
+  f.setRun(conflict);
+  await page.setViewportSize({width:390,height:844});
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto('/');
+  await open(page);
+  await local(page);
+  const card=starterCard(page);
+  const review=card.getByRole('button',{name:'Review starter command'});
+  const start=card.getByRole('button',{name:'Start CPU starter'});
+  const command=card.locator('pre:visible');
+  await expect(review).toBeEnabled();
+  await review.press('Enter');
+  await expect(command).toHaveText(starterCommand);
+  await expect(start).toBeDisabled();
+  await expect(card.getByText(/port 8222 is in use/i)).toBeVisible();
+
+  await card.getByRole('checkbox',{name:'Use a different local port'}).press('Space');
+  const port=card.getByRole('textbox',{name:'Local starter port'});
+  await expect(command).toHaveCount(0);
+  await port.fill('65536');
+  await expect(review).toBeDisabled();
+  await expect(card.getByText(/1024.*65535/)).toBeVisible();
+  await port.fill('18322');
+  await review.press('Enter');
+  await expect(command).toHaveText(starterCommand.replace('--port 8222','--port 18322'));
+  await expect(start).toBeEnabled();
+  await port.fill('18323');
+  await expect(command).toHaveCount(0);
+  await expect(start).toBeDisabled();
+  await review.press('Enter');
+  await expect(command).toHaveText(starterCommand.replace('--port 8222','--port 18323'));
+
+  f.occupiedStarterPorts.add(18323);
+  await start.press('Enter');
+  await expect(card.getByRole('alert')).toContainText('Local port 18323 is occupied');
+  expect(f.dashboard.run).toBe(conflict);
+  expect(f.dashboard.posts).toEqual([]);
+
+  await port.fill('18324');
+  await review.press('Enter');
+  await expect(command).toHaveText(starterCommand.replace('--port 8222','--port 18324'));
+  await start.press('Enter');
+  await expect(page.getByRole('region',{name:'Active runtime'}).getByRole('heading',{name:'Starter CPU model'})).toBeVisible();
+  const submitted=f.starterLaunchPosts.map(({path,body})=>[path,(body as {starter_port?:number}).starter_port]);
+  expect(submitted).toEqual([['/api/preview',undefined],['/api/preview',18322],['/api/preview',18323],['/api/launch',18323],['/api/preview',18324],['/api/launch',18324]]);
+  expect(f.dashboard.run.port).toBe(18324);
+
+  f.setRun({...f.dashboard.run,state:'ready'});
+  await page.clock.runFor(2600);
+  const tryModel=card.getByRole('button',{name:'Test starter'});
+  await expect(tryModel).toBeEnabled();
+  await tryModel.press('Enter');
+  await expect(card.getByText('Hello from the local model.',{exact:true})).toBeVisible();
+  expect(f.setupPosts).toMatchObject([{path:'/api/setup/starter/test',body:{expected_run_id:'starter-run-1'},marker:'1'}]);
+  await card.getByRole('button',{name:'Stop starter'}).press('Space');
+  await page.getByRole('dialog',{name:'Stop managed model?'}).getByRole('button',{name:'Confirm stop'}).press('Enter');
+  await expect(page.getByRole('heading',{name:'No model running'})).toBeVisible();
+  expect(f.dashboard.posts).toEqual([{url:'/stop',data:{expected_run_id:'starter-run-1'},marker:'1',content:'application/json'}]);
 });
 
 test('CPU starter Start refuses a run that became managed after review without switching it',async({page})=>{

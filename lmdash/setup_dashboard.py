@@ -570,6 +570,9 @@ class SetupDashboard:
         if (not isinstance(model_id, str) or not model_id
                 or configuration.get('options') != {} or configuration.get('preset_id') is not None):
             raise RuntimeError('The managed run did not use the fixed CPU starter recipe.')
+        if (saved_port := configuration.get('starter_port')) is not None and (
+                type(saved_port) is not int or saved_port != record['port']):
+            raise RuntimeError('The running starter port does not match its saved configuration.')
         # Runs supplies only the ownership-checked persisted starter record.
         model = self._starter_catalog_model(model_id, allow_removed=True)
         alias = assets.model_path.stem

@@ -1,5 +1,5 @@
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
-import {api,errorText,launchSupervisorIssue,starterRecoveryHint,StarterAssetError,supervisorIssue,type Preview,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type StarterRecoveryLocation,type Status} from './api';
+import {api,errorText,launchSupervisorIssue,starterRecoveryHint,StarterAssetError,supervisorIssue,type Preview,type ReviewedStarterLaunch,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type StarterRecoveryLocation,type Status} from './api';
 import {Alert} from './components';
 import ExactCommand from './ExactCommand';
 import {runtimeIssue} from './launch';
@@ -66,6 +66,8 @@ export function starterStartIssue(runtime:Status|null,port?:number){
   if(managerIssue)return managerIssue;
   if(!runtime||runtime.run.state==='unknown')return 'Wait for the dashboard to check the runtime.';
   if(runtime.run.managed)return 'Stop the current managed model before starting the CPU starter.';
+  if(port!==undefined&&runtime.run.port===port&&['external','conflict'].includes(runtime.run.state))
+    return `Local port ${port} is in use. Choose a different local port or free this port before starting.`;
   return port===undefined?'':runtimeIssue(runtime.run,port,'llama.cpp',runtime.observation?.port);
 }
 export function isOwnedStarterRun(run:Run|null|undefined):run is Run&{run_id:string;starter:true}{
@@ -90,8 +92,8 @@ function RecoverySteps({location}:{location:StarterRecoveryLocation}){
   </section>;
 }
 
-type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:StarterLaunch,port:number)=>Promise<void>;onTest:(id:string,invocation:string)=>Promise<string>;onStop:(id:string)=>void};
-type Review={request:StarterLaunch;command:string;port:number};
+type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:ReviewedStarterLaunch)=>Promise<void>;onTest:(id:string,invocation:string)=>Promise<string>;onStop:(id:string)=>void};
+type Review={source:StarterLaunch;request:ReviewedStarterLaunch;command:string};
 type Action='download'|'cancel'|'engine'|'model'|'recovery'|'review'|'start'|'test';
 export default function CpuStarter({starter,locked,visible,refreshSetup,recheckVersion,onPrepare,runtime,onStart,onTest,onStop}:Props){
   const {engine,model}=starter;
@@ -100,6 +102,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const [location,setLocation]=useState<StarterRecoveryLocation|null>(null),[recoveryIssue,setRecoveryIssue]=useState('');
   const [dismissedJob,setDismissedJob]=useState<string>();
   const [review,setReview]=useState<Review|null>(null);
+  const [portText,setPortText]=useState<string|null>(null);
   const [completion,setCompletion]=useState<{id:string;response?:string;issue?:string}|null>(null);
   const observedSession=useRef<{id:string;invocation?:string}|null>(null);
   const guard=useRef(false),epoch=useRef(0);
@@ -200,24 +203,35 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
     });
   }
   const request=starter.launch;
-  const reviewed=review?.request===request?review:null;
+  const customPort=portText===null?undefined:/^[0-9]{1,5}$/.test(portText)?Number(portText):NaN;
+  const portInvalid=customPort!==undefined&&!(customPort>=1024&&customPort<=65535);
+  const reviewed=review?.source===request?review:null;
   const reviewBlock=starterStartIssue(runtime);
-  const startBlock=starterStartIssue(runtime,reviewed?.port);
+  const startBlock=starterStartIssue(runtime,reviewed?.request.starter_port);
+  function editPort(value:string|null){
+    setPortText(value);setReview(null);
+    if(!(failure instanceof StarterAssetError))setFailure(null);
+  }
   async function reviewCommand(){
-    if(!request||workBlocked||reviewBlock)return;
+    if(!request||workBlocked||reviewBlock||portInvalid)return;
     await perform('review',async()=>{
       setReview(null);
-      const result=await api<Preview&{port:number}>('/preview',request);
+      const payload=customPort===undefined?request:{...request,starter_port:customPort};
+      const result=await api<Preview&{port:number}>('/preview',payload);
       if(!result?.command?.trim()||!result.argv?.length||!Number.isInteger(result.port)||result.port<1024||result.port>65535)
         throw new Error('The CPU starter preview is incomplete. Check setup and try again.');
-      setReview({request,command:result.command,port:result.port});
+      if(customPort!==undefined&&result.port!==customPort)
+        throw new Error('The CPU starter preview returned a different port. Review the command again.');
+      // Pin the resolved port even if Preview used the default; Start never
+      // silently substitutes a new default after the command was reviewed.
+      setReview({source:request,request:{...payload,starter_port:result.port},command:result.command});
     });
   }
   async function start(){
     if(workBlocked||!reviewed||startBlock)return;
     await perform('start',async()=>{
       setReview(null);
-      await onStart(reviewed.request,reviewed.port);
+      await onStart(reviewed.request);
     });
   }
   const ready=run?.state==='ready';
@@ -261,7 +275,13 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
     <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||modelBlocked} onClick={()=>void prepare('model')}>Add starter model</button></div>
     {request&&!run&&<>
       <p>Review the exact CPU-only launch command. LMDash starts nothing until you choose <strong>Start CPU starter</strong>.</p>
-      <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||!!reviewBlock} onClick={()=>void reviewCommand()}>Review starter command</button></div>
+      <label><input type="checkbox" checked={portText!==null} disabled={locked||!!busy} onChange={e=>editPort(e.target.checked?'':null)}/> Use a different local port</label>
+      {portText!==null&&<>
+        <label className="field setup-port">Local starter port<input type="text" inputMode="numeric" value={portText} readOnly={locked||!!busy}
+          aria-invalid={!!portText&&portInvalid} aria-describedby="starter-port-help" onChange={e=>editPort(e.target.value)}/></label>
+        <p id="starter-port-help">Enter an unused whole-number port from 1024 to 65535. This does not change your default port or saved presets.</p>
+      </>}
+      <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||!!reviewBlock||portInvalid} onClick={()=>void reviewCommand()}>Review starter command</button></div>
       {reviewed&&<ExactCommand title="Exact CPU starter command" command={reviewed.command}/>}
       {startBlock&&!error&&<p>{startBlock}</p>}
       <div className="setup-actions"><button className="primary" aria-disabled={workBlocked||!!busy||!reviewed||!!startBlock} onClick={()=>void start()}>Start CPU starter</button></div>
