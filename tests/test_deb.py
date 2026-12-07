@@ -233,7 +233,9 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
         f'{hashlib.sha256(deb.read_bytes()).hexdigest()}  {deb.name}\n')
 
     release = set('README.md SETUP.md LICENSE THIRD_PARTY_NOTICES.md examples/config.example.toml pyproject.toml uv.lock'.split())
-    release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {'lmdash/_legacy_higgs.py'}
+    release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {
+        'lmdash/_legacy_higgs.py', 'lmdash/windows_profile.py', 'lmdash/windows_runtime.py',
+    }
     release |= {'bootstrap.py', 'web/dist/index.html', 'web/dist/mark.svg',
                 'web/dist/assets/index-abcDEF01.js', 'web/dist/assets/index-abcDEF02.css'}
     assert {name for name in files if not name.startswith('usr/lib/lmdash/vendor/')} == {

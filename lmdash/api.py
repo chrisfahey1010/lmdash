@@ -4,7 +4,7 @@ import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -12,8 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .adapters import LLAMA_CPP, model_entries
 from .maya import MAYA
-from .settings import PublicService, ReservationBusy
-from .starter_assets import RejectedCachedAsset, StarterAssetId
+from .runtime_capabilities import Feature, FeatureName, RuntimeCapabilities, StarterAssetId
+from .settings import PublicService, ReservationBusy, validate_port
 from .strata import STRATA
 from .telemetry import ram_info
 
@@ -90,10 +90,34 @@ class ServiceAction(Input):
     expected_action_token: str | None = Field(None, min_length=1, max_length=128)
 
 
+class FeatureUnavailable(RuntimeError):
+    def __init__(self, issue: Feature):
+        super().__init__(issue['detail'])
+        self.reason = issue['reason']
+
+
 def create_app(*, backend, port: int, static_dir: Path | None = None,
                setup: 'SetupDashboard | None' = None, deb: bool = False,
                web_assets: Mapping[str, tuple[bytes, str]] | None = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
+    capabilities: RuntimeCapabilities | None = getattr(backend, 'capabilities', None)
+
+    def supports(feature: FeatureName) -> bool:
+        return capabilities is None or capabilities[feature]['available']
+
+    def gated(feature: FeatureName):
+        if capabilities is None or capabilities[feature]['available']:
+            return []
+        issue = capabilities[feature]
+
+        def unavailable():
+            raise FeatureUnavailable(issue)
+
+        return [Depends(unavailable)]
+
+    def with_capabilities(status: dict) -> dict:
+        return status if capabilities is None else {**status, 'capabilities': capabilities}
+
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
     if port == 80:
         hosts.update(("127.0.0.1", "localhost"))
@@ -158,9 +182,16 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     async def conflict(_, exc):
         return JSONResponse({"detail": str(exc)}, 409)
 
-    @app.exception_handler(RejectedCachedAsset)
-    async def rejected_starter_asset(_, exc):
-        return JSONResponse({'detail': str(exc), 'recovery': exc.hint}, 409)
+    @app.exception_handler(FeatureUnavailable)
+    async def unavailable_feature(_, exc):
+        return JSONResponse({'detail': str(exc), 'reason': exc.reason}, 409)
+
+    if capabilities is None:
+        from .starter_assets import RejectedCachedAsset
+
+        @app.exception_handler(RejectedCachedAsset)
+        async def rejected_starter_asset(_, exc):
+            return JSONResponse({'detail': str(exc), 'recovery': exc.hint}, 409)
 
     @app.exception_handler(OSError)
     async def machine_error(_, exc):
@@ -217,60 +248,60 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.get('/api/setup/status')
     def setup_status():
-        return setup_controller().status()
+        return with_capabilities(setup_controller().status())
 
     @app.post('/api/setup/recheck')
     def setup_recheck(_data: Input):
-        return setup_controller().recheck()
+        return with_capabilities(setup_controller().recheck())
 
-    @app.post('/api/setup/engine')
+    @app.post('/api/setup/engine', dependencies=gated('model_launch'))
     def setup_engine(data: SetupEngine):
         return setup_controller().register_engine(data.candidate_id)
 
-    @app.post('/api/setup/starter/download', status_code=202)
+    @app.post('/api/setup/starter/download', status_code=202, dependencies=gated('starter'))
     def starter_download(data: StarterDownload):
         return setup_controller().starter_access().start(data.asset_ids)
 
-    @app.get('/api/setup/starter/job')
+    @app.get('/api/setup/starter/job', dependencies=gated('starter'))
     def starter_job():
         return setup_controller().starter_access().job()
 
-    @app.post('/api/setup/starter/cancel')
+    @app.post('/api/setup/starter/cancel', dependencies=gated('starter'))
     def starter_cancel(data: StarterCancel):
         return setup_controller().starter_access().cancel(data.job_id)
 
-    @app.post('/api/setup/starter/engine')
+    @app.post('/api/setup/starter/engine', dependencies=gated('starter'))
     def starter_engine(_data: Input):
         return setup_controller().use_starter_engine()
 
-    @app.post('/api/setup/starter/model')
+    @app.post('/api/setup/starter/model', dependencies=gated('starter'))
     def starter_model(_data: Input):
         return setup_controller().add_starter_model()
 
-    @app.post('/api/setup/starter/recovery')
+    @app.post('/api/setup/starter/recovery', dependencies=gated('starter'))
     def starter_recovery(data: StarterRecovery):
         location = setup_controller().starter_access().recovery_location(data.asset_id)
         backend.runs.require_stopped_for_asset_recovery()
         return location
 
-    @app.post('/api/setup/starter/test')
+    @app.post('/api/setup/starter/test', dependencies=gated('starter'))
     def starter_test(data: StarterTest):
         authorize = setup_controller().authorize_starter_test
         return {'response': backend.runs.test_starter(data.expected_run_id, data.expected_invocation_id, authorize)}
 
-    @app.post('/api/setup/test-connection')
+    @app.post('/api/setup/test-connection', dependencies=gated('observe'))
     def setup_test_connection(data: SetupPort):
         return setup_controller().test_connection(data.port)
 
-    @app.post('/api/setup/connect')
+    @app.post('/api/setup/connect', dependencies=gated('observe'))
     def setup_connect(data: SetupPort):
         return setup_controller().connect(data.port)
 
-    @app.post('/api/setup/integrations/{service_id}/test')
+    @app.post('/api/setup/integrations/{service_id}/test', dependencies=gated('integrations'))
     def setup_test_integration(service_id: PublicService, data: SetupPort):
         return setup_controller().integration(service_id, data.port, save=False)
 
-    @app.post('/api/setup/integrations/{service_id}/connect')
+    @app.post('/api/setup/integrations/{service_id}/connect', dependencies=gated('integrations'))
     def setup_connect_integration(service_id: PublicService, data: SetupPort):
         return setup_controller().integration(service_id, data.port, save=True)
 
@@ -285,7 +316,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             "engines": engines,
         }
 
-    @app.post("/api/library/scan")
+    @app.post("/api/library/scan", dependencies=gated('scan'))
     def scan():
         result = backend.library.scan()
         if setup is not None:
@@ -323,7 +354,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             setup.indexed_models_changed()
         return {"model": model}
 
-    @app.post("/api/library/{entry_id}/strata-check")
+    @app.post("/api/library/{entry_id}/strata-check", dependencies=gated('model_launch'))
     def check_strata(entry_id: str):
         models, engines = backend.engines.library()
         entry = next((row for row in model_entries(models, engines) if row['id'] == entry_id), None)
@@ -335,18 +366,28 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise ValueError('The selected model has no single local GGUF for this Strata check.')
         return backend.engines.engines[STRATA].check_gguf(path)
 
-    @app.get("/api/presets/{model_id}")
+    @app.get("/api/presets/{model_id}", dependencies=gated('presets'))
     def presets(model_id: str):
         source(model_id)
         return {"presets": backend.library.presets(model_id)}
 
     def save_options(model_id, options):
+        if not supports('model_launch'):
+            _, model = gguf_source(model_id)
+            if not model['available']:
+                raise ValueError('Recheck the model file before saving a preset.')
+            if options.keys() - {'alias', 'context', 'port', 'gpu_layers'} or options.get('gpu_layers') != '0':
+                raise ValueError('Windows preview presets support alias, context, port and CPU only.')
+            if validate_port(options.get('port', backend.library.default_port), 'Inference') == port:
+                raise ValueError('Inference port cannot be the dashboard port.')
+            # The catalog validates types/defaults without verifying or invoking an engine.
+            return options
         spec = command(ModelInput(model_id=model_id, options=options))
         if spec.engine in (STRATA, MAYA):
             return {key: value for key, value in options.items() if key != 'revision'}
         return options
 
-    @app.post("/api/presets/{model_id}")
+    @app.post("/api/presets/{model_id}", dependencies=gated('presets'))
     def save(model_id: str, data: SavePreset):
         options = save_options(model_id, data.options)
         if not data.name.strip():
@@ -357,7 +398,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             )
         }
 
-    @app.post("/api/presets/{model_id}/{preset_id}")
+    @app.post("/api/presets/{model_id}/{preset_id}", dependencies=gated('presets'))
     def update_preset(model_id: str, preset_id: str, data: PresetOptions):
         options = save_options(model_id, data.options)
         preset = backend.library.update_preset(model_id, preset_id, options)
@@ -365,7 +406,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise HTTPException(404, "The selected preset is no longer available.")
         return {"preset": preset}
 
-    @app.post("/api/preview")
+    @app.post("/api/preview", dependencies=gated('model_launch'))
     def preview(data: ModelInput):
         spec = command(data)
         exact = shlex.join(spec.argv)
@@ -377,7 +418,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             result["working_directory"] = str(spec.cwd)
         return result
 
-    @app.post("/api/launch")
+    @app.post("/api/launch", dependencies=gated('model_launch'))
     def launch(data: Launch):
         require_supervision(launch=True)
         if data.starter and data.expected_run_id is not None:
@@ -396,7 +437,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),
         )
 
-    @app.post("/api/restore")
+    @app.post("/api/restore", dependencies=gated('model_launch'))
     def restore(data: Confirmation):
         require_supervision(launch=True)
         def build(saved, previous_port):
@@ -411,19 +452,19 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             build,
         )
 
-    @app.post("/api/stop")
+    @app.post("/api/stop", dependencies=gated('model_launch'))
     def stop(data: Confirmation):
         require_supervision()
         return backend.runs.stop(data.expected_run_id)
 
-    @app.get("/api/logs")
+    @app.get("/api/logs", dependencies=gated('model_launch'))
     def logs():
         return {"lines": backend.runs.logs()}
 
     @app.get("/api/status")
     def status():
         try:
-            rows = backend.services()
+            rows = backend.services() if supports('integrations') else []
         except ReservationBusy:
             rows, services_status = None, 'busy'
         except OSError:
@@ -436,14 +477,14 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             "run": run,
             "services": rows,
             "services_status": services_status,
-            "gpu": backend.gpu(),
-            "ram": ram_info(),
+            "gpu": backend.gpu() if supports('telemetry') else None,
+            "ram": ram_info() if supports('telemetry') else None,
         }
         if supervisor := getattr(backend.runs, 'supervisor', None):
             result["supervisor"] = supervisor.describe()
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
-        if setup is not None:
+        if setup is not None and supports('observe'):
             observation = result['observation'] = setup.observation()
             # Keep the raw run and its launch guards unchanged. Only reconcile an
             # unowned collision on the exact port of the saved, matched listener.
@@ -451,9 +492,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                     and run.get('managed') is False and run.get('run_id') is None
                     and run.get('port') == observation['port'] and setup.observation_matches_listener(observation)):
                 result['observed_runtime'] = True
-        return result
+        return with_capabilities(result)
 
-    @app.post("/api/services/{service_id}/{action}")
+    @app.post("/api/services/{service_id}/{action}", dependencies=gated('integrations'))
     def service_action(service_id: str, action: str, data: ServiceAction):
         require_supervision()
         if backend.control is None:

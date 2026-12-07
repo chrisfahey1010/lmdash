@@ -2,7 +2,6 @@
 
 import ctypes
 import errno
-import fcntl
 import json
 import os
 import re
@@ -252,6 +251,8 @@ def read_config_file(path: Path | str, *, directory: int | None = None,
 
 @contextmanager
 def locked_config(paths: ProfilePaths, *, create: bool = False):
+    import fcntl
+
     with profile_directory(paths.config_path.parent, create=create) as directory:
         # Config and state may share a directory inode. Keep the config lock
         # separate from the read-only reservation lock on the state directory.
@@ -270,6 +271,8 @@ def locked_config(paths: ProfilePaths, *, create: bool = False):
 
 @contextmanager
 def locked_reservations(state: Path):
+    import fcntl
+
     # Lock order: state directory, then the config or a per-run/service lock.
     # No code holding a child lock may reacquire the state directory lock.
     with profile_directory(state) as directory:

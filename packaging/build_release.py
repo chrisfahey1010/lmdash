@@ -25,7 +25,7 @@ APP_FILES = (
     'packaging/install_user.py', 'packaging/lmdash.svg',
     'lmdash/__init__.py', 'lmdash/__main__.py', 'lmdash/_listener_metadata.py', 'lmdash/adapters.py',
     'lmdash/api.py', 'lmdash/endpoints.py', 'lmdash/engine.py', 'lmdash/library.py', 'lmdash/locks.py',
-    'lmdash/maya.py', 'lmdash/runs.py', 'lmdash/services.py', 'lmdash/settings.py', 'lmdash/setup.py',
+    'lmdash/maya.py', 'lmdash/runs.py', 'lmdash/runtime_capabilities.py', 'lmdash/services.py', 'lmdash/settings.py', 'lmdash/setup.py',
     'lmdash/setup_dashboard.py', 'lmdash/starter_assets.py', 'lmdash/strata.py', 'lmdash/supervisor.py', 'lmdash/telemetry.py',
 )
 

@@ -1,5 +1,5 @@
 """Local GGUF catalog. Only inspect metadata and the tensor directory, never weights."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache, partial
 import hashlib
 from itertools import chain
@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+from threading import Lock
 import uuid
 
 from .engine import REASONING_LEVELS, file_signature, files_current, validate_options
@@ -16,11 +17,11 @@ from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
 
 
-def _model_file_issue(model):
+def _model_file_issue(model, signature=file_signature):
     changed = False
     for path in model['shards']:
         try:
-            if file_signature(path) != model['file_signatures'].get(path):
+            if signature(path) != model['file_signatures'].get(path):
                 changed = True
         except (FileNotFoundError, NotADirectoryError):
             return 'missing', 'A model file is missing. Restore it at its saved path, then recheck it.'
@@ -175,7 +176,7 @@ def _model_id(first):
 
 @lru_cache(maxsize=512)
 def _inspect(path, device, inode, changed, size):
-    with open(path, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as stream:
+    with open(path, 'rb', opener=lambda p, f: os.open(p, f | getattr(os, 'O_NONBLOCK', 0))) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError('not a regular file')
         if stream.read(4) != b'GGUF':
@@ -242,15 +243,20 @@ def _seed(stem, model, *, basic, default_port):
 
 
 class Library:
-    def __init__(self, db_path: Path, root: Path | None, *, basic: bool = False, default_port: int = 8080):
+    def __init__(self, db_path: Path, root: Path | None, *, basic: bool = False, default_port: int = 8080,
+                 check_catalog=None, open_local_file=None):
         self.db_path = Path(db_path)
         self.root = Path(root).expanduser().resolve() if root is not None else None
         self.basic, self.default_port = basic, default_port
-        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        except FileExistsError:
-            pass  # Leave original catalog permissions and contents intact.
+        self._check_catalog = check_catalog
+        self._catalog_guard = Lock() if check_catalog is not None else nullcontext()
+        self._open_local_file = open_local_file
+        if self._check_catalog is None:
+            self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            except FileExistsError:
+                pass  # Leave original catalog permissions and contents intact.
         with self._db() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript('''
@@ -274,14 +280,25 @@ class Library:
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.db_path, timeout=12)
-        try:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA foreign_keys=ON')
-            with db:
-                yield db
-        finally:
-            db.close()
+        # On Windows preflight the fixed database and sidecar paths. Serialize
+        # their validation with this process's SQLite opens and closes.
+        with self._catalog_guard:
+            if self._check_catalog is not None:
+                self._check_catalog()
+            db = sqlite3.connect(self.db_path, timeout=12)
+            try:
+                db.row_factory = sqlite3.Row
+                db.execute('PRAGMA foreign_keys=ON')
+                with db:
+                    yield db
+            finally:
+                db.close()
+
+    def _file_operation(self, path, read):
+        if self._open_local_file is None:
+            return read(path)
+        with self._open_local_file(path) as checked:
+            return read(checked)
 
     def add(self, path: str) -> dict:
         model = self._index(path)
@@ -295,18 +312,25 @@ class Library:
         try:
             # Preserve the filename in GGUF snapshots symlinked to hash-only blobs:
             # llama-server and the projector matcher both need the logical directory.
-            p = Path(path).expanduser()
-            file = p.parent.resolve() / p.name
-            if file.suffix.casefold() != '.gguf' or not file.is_file():
-                raise ValueError('Choose an existing regular .gguf file.')
-            _, selected = _info(file)
+            if self._open_local_file is None:
+                p = Path(path).expanduser()
+                file = p.parent.resolve() / p.name
+                if file.suffix.casefold() != '.gguf' or not file.is_file():
+                    raise ValueError('Choose an existing regular .gguf file.')
+                _, selected = _info(file)
+            else:
+                # Validate the literal first: Path collapses dots and separators.
+                if Path(path).suffix.casefold() != '.gguf':
+                    raise ValueError('Choose an existing regular .gguf file.')
+                with self._open_local_file(path) as file:
+                    _, selected = _info(file)
             if _projector(file, selected):
                 raise ValueError('A projector is an attachment, not a launchable model.')
             name, parts = _parts(file)
             info, signatures, size, problems = {}, {}, 0, []
             for index, part in enumerate(parts):
                 try:
-                    sig, header = _info(part)
+                    sig, header = self._file_operation(part, _info)
                     signatures[str(part)] = sig
                     size += sig[-1]
                     if 'error' in header:
@@ -319,7 +343,7 @@ class Library:
                     info.update(header)
                 except (OSError, ValueError) as exc:
                     problems.append(f'{part.name}: {exc}')
-            candidates = _projectors(file.parent, name)
+            candidates = _projectors(file.parent, name) if self._open_local_file is None else {}
         except (OSError, RuntimeError) as exc:
             raise ValueError(f'Unable to inspect GGUF: {exc}') from exc
         file = parts[0]
@@ -415,9 +439,8 @@ class Library:
                 WHERE models.id=?''', (model_id,)).fetchone()
         return self._check_files(json.loads(row[0])) if row is not None else None
 
-    @staticmethod
-    def _check_files(model):
-        if (issue := _model_file_issue(model)) is not None:
+    def _check_files(self, model):
+        if (issue := _model_file_issue(model, lambda p: self._file_operation(p, file_signature))) is not None:
             kind, reason = issue
             model.update(available=False, mtp='unknown', mtp_evidence=reason,
                          error=reason, file_issue=kind, reasoning_effort=None)
@@ -425,11 +448,11 @@ class Library:
             model['reasoning_effort'] = None
             if model['available']:
                 try:
-                    model['reasoning_effort'] = _info(model['path'])[1].get('reasoning_effort')
+                    model['reasoning_effort'] = self._file_operation(model['path'], _info)[1].get('reasoning_effort')
                 except (ValueError, OSError):
                     pass
         model['projectors'] = [p for p in model['projectors']
-                               if files_current({p: model['projector_signatures'][p]})]
+                               if self._open_local_file is None and files_current({p: model['projector_signatures'][p]})]
         return model
 
     def _preset_store(self, model_id):

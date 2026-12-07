@@ -49,7 +49,9 @@ def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabiliti
 
 
 def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+    # Windows st_ctime is (historically) creation time, not modification evidence.
+    changed = info.st_mtime_ns if os.name == 'nt' else info.st_ctime_ns
+    return info.st_dev, info.st_ino, changed, info.st_size
 
 
 class EngineConfirmation(NamedTuple):

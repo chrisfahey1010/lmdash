@@ -10,7 +10,7 @@ import './onboarding.css';
 export type SetupDestination='add'|'scan'|'preview';
 type Props={
   startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
-  visible:boolean; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
+  visible:boolean; waitingPlatform:boolean; previewIssue?:string; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
   runtime:Status|null; onStartStarter:(request:ReviewedStarterLaunch)=>Promise<void>; onTestStarter:(id:string,invocation:string)=>Promise<string>; onStopStarter:(id:string)=>void;
   refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
@@ -133,7 +133,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
       </li>
       <li>
         <h4>{launchIssue?'Start the server in a terminal':'Preview & launch'}</h4>
-        {launchIssue&&<p>{data.supervisor.available?launchIssue:'Managed Start/Stop is unavailable in this session.'} You can still start a server yourself and connect without giving LMDash control.</p>}
+        {launchIssue&&<p>{data.supervisor?.available?launchIssue:'Managed Start/Stop is unavailable in this session.'} You can still start a server yourself and connect without giving LMDash control.</p>}
         {!(engineReady||existingEngine&&!launchIssue)||!modelReady?<p>Add a model file and check engine compatibility before starting a model.</p>:!launchIssue?
           <>
             <p>Review the launch preset and exact command in the workspace. A model only starts when you choose <strong>Launch model</strong>. Check the runtime for loading, ready, or errors.</p>
@@ -151,13 +151,34 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
   </section>;
 }
 
+function PreviewSetup({previewIssue,locked,error,onCheck,onJump,onSkip}:Props){
+  const [checking,setChecking]=useState(false),[notice,setNotice]=useState(''),[issue,setIssue]=useState('');
+  async function check(){
+    if(checking)return;
+    setChecking(true);setIssue('');setNotice('');
+    try{await onCheck();setNotice('Setup and model library checked.');}
+    catch(e){setIssue(errorText(e));}finally{setChecking(false);}
+  }
+  return <>
+    <p>{previewIssue} You can add a local GGUF file in place and save a basic preset.</p>
+    <div className="setup-actions">
+      <button className="primary" disabled={locked||checking} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
+      <button aria-disabled={checking} onClick={()=>void check()}>Check again</button>
+      <button onClick={onSkip}>Skip for now</button>
+    </div>
+    {(issue||error)&&<Alert>{issue||error}</Alert>}
+    <p className="setup-result" role="status">{checking?'Checking setup…':notice}</p>
+  </>;
+}
+
 export default function Onboarding(props:Props){
-  const {startLocal,data,refreshObservation,onSkip}=props;
+  const {startLocal,data,waitingPlatform,previewIssue,refreshObservation,onSkip}=props;
   const title=useRef<HTMLHeadingElement>(null);
   const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
-  useLayoutEffect(()=>{if(!startLocal)title.current?.focus();},[startLocal]);
+  useLayoutEffect(()=>{if(!startLocal||previewIssue)title.current?.focus();},[startLocal,previewIssue]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
+    {waitingPlatform?<p role="status">Checking setup…</p>:previewIssue?<PreviewSetup {...props}/>:<>
     {data?.config_read_only?<Alert>Setup can’t safely edit this configuration. The workspace still uses the settings it read at startup. To enable Setup changes, use a regular, user-owned <code>config.toml</code> and restart LMDash.</Alert>:<p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>}
     <div className="setup-actions">
       {!data?.config_read_only&&<>
@@ -168,5 +189,6 @@ export default function Onboarding(props:Props){
     </div>
     {!data?.config_read_only&&route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
     {!data?.config_read_only&&route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
+    </>}
   </section>;
 }

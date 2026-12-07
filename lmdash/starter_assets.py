@@ -20,13 +20,12 @@ import stat
 import tarfile
 from threading import Event, Lock, Thread
 from time import monotonic
-from typing import BinaryIO, Callable, Literal, cast
+from typing import BinaryIO, Callable, cast
 from urllib.parse import urljoin, urlsplit
 from zlib import error as CompressionError
 
+from .runtime_capabilities import StarterAssetId
 from .settings import _file_identity, _rename_noreplace, profile_directory
-
-StarterAssetId = Literal['llama-cpu', 'qwen-cpu']
 
 
 @dataclass(frozen=True)
