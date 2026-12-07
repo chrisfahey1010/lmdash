@@ -250,7 +250,12 @@ time.sleep(120)
                         release_root.touch()
                         assert root.dead(12000) and not descendant.dead() and not child.alive()
                     child.stop()
-                    assert root.dead() and descendant.dead()
+                    assert root.dead()
+                    # Stop confirms the Job has no active processes. A retained
+                    # descendant handle can signal after the accounting update,
+                    # especially when the root had already exited. Require the
+                    # independent exit evidence within a fixed deadline.
+                    assert descendant.dead(5000), 'The owned descendant process did not exit after Stop.'
                 assert sentinel.poll() is None
         finally:
             if launcher is not None:
