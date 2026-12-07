@@ -13,6 +13,8 @@ from urllib.error import URLError
 import pytest
 
 from lmdash.engine import STARTER_VERSION
+from lmdash.windows_process import _overlapping_listeners, _tcp_table
+from test_windows_process import _ExitTracker
 from test_windows_runtime import Dashboard, ROOT, _environment, _foreign_listener, _private_port
 
 pytestmark = pytest.mark.skipif(
@@ -76,10 +78,22 @@ def poll(read, is_done, seconds):
         sleep(.25)
 
 
-def no_listener(port):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(.5)
-        return s.connect_ex(('127.0.0.1', port)) == 10061  # WSAECONNREFUSED
+def listeners_on(port):
+    return tuple(row for family in (socket.AF_INET, socket.AF_INET6)
+                 for row in _overlapping_listeners(_tcp_table(family), family, port))
+
+
+def track_listener(port):
+    rows = listeners_on(port)
+    assert len(rows) == 1 and rows[0].local == ('127.0.0.1', port), rows
+    return _ExitTracker(rows[0].pid)
+
+
+def assert_settled(port, process):
+    assert process.dead(10000), 'The model listener process did not exit.'
+    # The listener's absence is a metadata check, not a connect timeout or
+    # an assertion about TIME_WAIT and immediate exclusive port reuse.
+    poll(lambda: listeners_on(port), lambda rows: not rows, 10)
 
 
 def ready(dash, request):
@@ -135,19 +149,21 @@ def test_native_pinned_cpu_download_response_stop_shutdown_and_crash(tmp_path):
         text = json.loads(body)['response']
         assert isinstance(text, str) and text.strip()
         dash.json('/api/stop', {'expected_run_id': 'a' * 32}, status=409)
-        stopped = dash.json('/api/stop', {'expected_run_id': run['run_id']}, timeout=10)
-        assert stopped['state'] == 'idle' and not stopped['managed']
-        poll(lambda: no_listener(port), bool, 10)
+        with track_listener(port) as model_process:
+            stopped = dash.json('/api/stop', {'expected_run_id': run['run_id']}, timeout=10)
+            assert stopped['state'] == 'idle' and not stopped['managed']
+            assert_settled(port, model_process)
         assert accepted == []
         print(f'Windows starter {verified["engine"]["version"]}: real completion, exact Stop, and port release.')
 
         quit_port = _private_port()
         ready(dash, {**request, 'starter_port': quit_port})
-        assert process.stdin is not None
-        process.stdin.write(b'q')
-        process.stdin.flush()
-        assert process.wait(timeout=15) == 0
-        poll(lambda: no_listener(quit_port), bool, 10)
+        with track_listener(quit_port) as model_process:
+            assert process.stdin is not None
+            process.stdin.write(b'q')
+            process.stdin.flush()
+            assert process.wait(timeout=15) == 0
+            assert_settled(quit_port, model_process)
         assert 'Application shutdown complete' in (profile / 'logs' / 'dashboard.log').read_text(encoding='utf-8')
 
     with _foreign_listener() as (foreign_port, accepted), source_dashboard(profile, _private_port()) as (dash, process):
@@ -156,9 +172,10 @@ def test_native_pinned_cpu_download_response_stop_shutdown_and_crash(tmp_path):
         launch = dash.json('/api/setup/starter/engine', {}, timeout=40)['starter']['launch']
         crash_port = _private_port()
         run = ready(dash, {**launch, 'starter_port': crash_port})
-        process.kill()
-        process.wait(timeout=15)
-        poll(lambda: no_listener(crash_port), bool, 10)
+        with track_listener(crash_port) as model_process:
+            process.kill()
+            process.wait(timeout=15)
+            assert_settled(crash_port, model_process)
         assert accepted == []
         print('Windows source shutdown and forced exit released the owned inference ports.')
 
