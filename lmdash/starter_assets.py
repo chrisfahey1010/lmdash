@@ -487,9 +487,11 @@ class StarterAssets:
             self._cancel = Event()
             self._job = {'id': secrets.token_hex(16), 'state': 'downloading', 'received': 0,
                          'total': sum(asset.size for asset in selected), 'error': None}
-            Thread(target=self._run, args=(selected, self._cancel),
-                   daemon=True, name='lmdash-starter-download').start()
+            self._start_worker(selected, self._cancel)
             return self._job.copy()
+
+    def _start_worker(self, selected, cancelled):
+        Thread(target=self._run, args=(selected, cancelled), daemon=True, name='lmdash-starter-download').start()
 
     def guard_shutdown(self, close_run_gate: Callable[[], None]) -> None:
         with self._lock:

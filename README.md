@@ -8,6 +8,12 @@ See [Ubuntu download and installation instructions](https://lmdash.org/) for cur
 
 Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
 
+### Windows 11 installer pilot
+
+Windows is not a public download. If a maintainer gave you an exact pilot installer and checksum, see the [Windows pilot instructions](SETUP.md#windows-11-installer-pilot). The pilot targets native x64 on Intel or AMD. It installs for the current user and bundles the dashboard runtime; it does not bundle the CPU engine or model. It does not require Git, Node.js, Python, or `uv` to run. The upstream CPU engine may require Microsoft runtime DLLs not present on a clean machine; report that separately from an installer failure.
+
+The Windows pilot runs only the pinned CPU starter. You can add other GGUFs and save basic presets, but can't launch them. The Linux instructions below describe features that are not part of the Windows pilot. See [Windows packaging and rehearsal](docs/windows-installer-pilot.md) if you are building or qualifying a candidate.
+
 ### Ubuntu desktop package lifecycle
 
 On Ubuntu 24.04 (64-bit Intel/AMD), open the downloaded `.deb` from Files in App Center and authorize installation. Then find **LMDash** in the app menu. Installing and removing require administrator approval; opening and using LMDash do not. The package does not start a dashboard or model, install starter assets, or edit your profile at installation.

@@ -10,7 +10,7 @@ from pathlib import Path
 import secrets
 import struct
 import sys
-from threading import Event
+from threading import Event, Thread
 from time import monotonic
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
@@ -320,6 +320,31 @@ class WindowsStarterAssets(shared.StarterAssets):
     """
 
     _unsupported = 'This CPU starter requires native Windows x64 on Intel or AMD.'
+
+    def __init__(self, data, *, chunks=None):
+        super().__init__(data, chunks=chunks)
+        self._worker: Thread | None = None
+
+    def _start_worker(self, selected, cancelled):
+        # Base start() holds the download mutex. An old worker, if any, has
+        # already published a terminal state and has no work left to do.
+        if self._worker is not None:
+            self._worker.join()
+        worker = Thread(target=self._run, args=(selected, cancelled), name='lmdash-starter-download', daemon=False)
+        worker.start()
+        self._worker = worker
+
+    def begin_shutdown(self):
+        with self._lock:
+            self._shutting_down = True
+            if self._job and self._job['state'] == 'downloading':
+                self._cancel.set()
+                self._job['state'] = 'cancelling'
+
+    def close(self):
+        self.begin_shutdown()
+        if self._worker is not None:
+            self._worker.join()  # Don't release the profile while NTFS cleanup is still running.
 
     @staticmethod
     def supported() -> bool:

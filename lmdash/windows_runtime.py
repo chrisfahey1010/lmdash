@@ -1,4 +1,4 @@
-"""Windows source dashboard and its single pinned, Job-owned CPU starter."""
+"""Windows dashboard and its single pinned, Job-owned CPU starter."""
 
 import argparse
 from contextlib import ExitStack, asynccontextmanager, contextmanager
@@ -9,8 +9,8 @@ from pathlib import Path
 import secrets
 import socket
 import sys
-from threading import Lock
-from time import monotonic, sleep
+from threading import Event, Lock
+from time import monotonic
 import tomllib
 from types import SimpleNamespace
 from typing import Protocol
@@ -21,7 +21,7 @@ from .engine import LlamaCapabilities, parse_capabilities, supports_windows_cpu_
 from .library import Library
 from .runtime_capabilities import Feature, RuntimeCapabilities
 from .settings import CONFIG_VERSION, ReservationBusy, Settings, validate_port
-from .windows_process import LaunchCleanupError
+from .windows_process import EngineDependencyError, LaunchCleanupError
 
 
 def _unavailable(detail: str) -> Feature:
@@ -41,11 +41,13 @@ CAPABILITIES: RuntimeCapabilities = {
 
 
 class WindowsSetup:
-    def __init__(self, library: Library, assets, default_port: int, *, probe):
+    def __init__(self, library: Library, assets, default_port: int, *, probe, log_event=None, installed=False):
         self.library = library
         self.assets = assets
         self.default_port = default_port
         self.probe = probe
+        self._log_event = log_event
+        self._install_kind = 'bundle' if installed else 'source'
         self._checked: tuple[tuple, LlamaCapabilities] | None = None
         self._verification = Lock()
 
@@ -71,7 +73,7 @@ class WindowsSetup:
         verified = engine is not None and checked is not None and checked[0] == engine
         model_id = next((item['id'] for item in models if downloaded and self._starter_model(item)), None)
         return {
-            'version': 1, 'install_kind': 'source', 'legacy': False,
+            'version': 1, 'install_kind': self._install_kind, 'legacy': False,
             'engine': {'state': 'available' if verified else 'not_configured',
                        'reason': 'engine_capabilities_verified' if verified else 'engine_not_configured', 'candidates': [],
                        **({'version': checked[1].version} if verified and checked is not None else {})},
@@ -111,8 +113,15 @@ class WindowsSetup:
                 except LaunchCleanupError as exc:
                     exc.process.close()  # kill-on-close; the probe never gains run authority
                     raise RuntimeError('Could not settle the Windows engine check. Restart the dashboard before retrying.') from exc
+                except EngineDependencyError as exc:
+                    if self._log_event is not None:
+                        self._log_event('engine_dependency_failed')
+                    raise RuntimeError(str(exc)) from None
                 except (OSError, RuntimeError) as exc:
-                    logging.getLogger('uvicorn.error').warning('Windows engine compatibility check failed: %s', exc)
+                    if self._log_event is not None:
+                        self._log_event('engine_check_failed')
+                    else:
+                        logging.getLogger('uvicorn.error').warning('Windows engine compatibility check failed.')
                     raise RuntimeError('The starter engine could not run its Windows compatibility check. See the dashboard log.') from exc
                 checked = parse_capabilities(version, help_text)
                 if not supports_windows_cpu_starter(checked):
@@ -205,15 +214,22 @@ class WindowsRuns:
         self._gate = Lock()
         self._test = Lock()
         self._run: _OwnedRun | None = None
-        self._closing = False
+        self._closing = Event()
+
+    def begin_shutdown(self) -> None:
+        # Do not wait for a Start hashing assets under the reservation lock.
+        self._closing.set()
+
+    def _require_open(self) -> None:
+        if self._closing.is_set():
+            raise RuntimeError('LMDash is shutting down.')
 
     @contextmanager
     def _reserve(self):
         if not self._gate.acquire(blocking=False):
             raise ReservationBusy('Another starter operation is in progress. Refresh and try again.')
         try:
-            if self._closing:
-                raise RuntimeError('LMDash is shutting down.')
+            self._require_open()
             yield
         finally:
             self._gate.release()
@@ -235,6 +251,7 @@ class WindowsRuns:
                 if not self._port_available(port):
                     raise RuntimeError(f'Local port {port} is no longer free. Choose a different starter port.')
                 run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
+                self._require_open()
                 try:
                     process = self._launch(tuple(argv), cwd)
                 except LaunchCleanupError as exc:
@@ -257,7 +274,8 @@ class WindowsRuns:
                 if run is None:
                     return _inactive()
                 if not run.process.alive():
-                    return run.view('failed', 'The starter process exited. Stop to clear its Job before retrying.')
+                    detail = getattr(run.process, 'dependency_failure', lambda: None)()
+                    return run.view('failed', detail or 'The starter process exited. Stop to clear its Job before retrying.')
                 owns_port = run.process.owns_listener(run.port)
                 if not run.ready and owns_port and monotonic() < run.deadline:
                     try:
@@ -321,8 +339,8 @@ class WindowsRuns:
                 raise RuntimeError('Stop the Windows CPU starter before recovering its files.')
 
     def close(self) -> None:
+        self.begin_shutdown()
         with self._gate:
-            self._closing = True
             if (run := self._run) is not None:
                 try:
                     run.process.stop()
@@ -365,14 +383,35 @@ def _settings(profile, port: int) -> Settings:
                     strata_binary=None, maya_root=None)
 
 
+def assemble_windows(profile, port: int, *, installed: bool = False):
+    from .windows_process import engine_launch_supported, launch, port_available, probe
+    from .windows_profile import open_local_gguf
+    from .windows_starter_assets import WindowsStarterAssets
+
+    settings = _settings(profile, port)
+    library = Library(settings.data / 'library.sqlite3', None, basic=True, default_port=settings.inference_port,
+                      check_catalog=profile.check_catalog, open_local_file=open_local_gguf)
+    assets = WindowsStarterAssets(settings.data)
+    capabilities = CAPABILITIES
+    unsupported_frozen = getattr(sys, 'frozen', False) and (not installed or not engine_launch_supported())
+    if sys.platform == 'win32' and (unsupported_frozen or not assets.supported()):
+        capabilities = {**CAPABILITIES, 'starter': _unavailable(
+            'The CPU starter requires a supported, native Windows x64 dashboard.')}
+    runs = WindowsRuns(assets, launch=launch, port_available=port_available)
+    return settings, SimpleNamespace(
+        capabilities=capabilities, root=None, library=library,
+        setup=WindowsSetup(library, assets, settings.inference_port, probe=probe,
+                           log_event=profile.log_launcher_event if installed else None, installed=installed),
+        runs=runs, engines=EngineCatalog(LlamaCpp(library, None, basic=True, default_port=settings.inference_port)),
+    )
+
+
 def _serve(build_app, root: str | Path | None, port: int) -> None:
     from starlette.concurrency import run_in_threadpool
     import uvicorn
     from uvicorn.config import LOGGING_CONFIG
 
-    from .windows_process import launch, port_available, probe
-    from .windows_profile import open_local_gguf, open_profile
-    from .windows_starter_assets import WindowsStarterAssets
+    from .windows_profile import open_profile
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         if (exclusive := getattr(socket, 'SO_EXCLUSIVEADDRUSE', None)) is not None:
@@ -382,21 +421,8 @@ def _serve(build_app, root: str | Path | None, port: int) -> None:
         except OSError as exc:
             raise OSError(f'Cannot bind 127.0.0.1:{port}. Quit the other dashboard or choose a different --port.') from exc
         with open_profile(root) as profile:
-            settings = _settings(profile, port)
-            library = Library(settings.data / 'library.sqlite3', None, basic=True, default_port=settings.inference_port,
-                              check_catalog=profile.check_catalog, open_local_file=open_local_gguf)
-            assets = WindowsStarterAssets(settings.data)
-            capabilities = CAPABILITIES
-            if sys.platform == 'win32' and (getattr(sys, 'frozen', False) or not assets.supported()):
-                capabilities = {**CAPABILITIES, 'starter': _unavailable(
-                    'The CPU starter requires a native Windows x64 source dashboard.')}
-            runs = WindowsRuns(assets, launch=launch, port_available=port_available)
-            backend = SimpleNamespace(
-                capabilities=capabilities, root=None, library=library, setup=WindowsSetup(library, assets,
-                    settings.inference_port, probe=probe),
-                runs=runs, engines=EngineCatalog(LlamaCpp(library, None, basic=True,
-                                                                  default_port=settings.inference_port)),
-            )
+            settings, backend = assemble_windows(profile, port)
+            runs, assets = backend.runs, backend.setup.assets
             app, _ = build_app(settings, backend=backend)
             original_lifespan = app.router.lifespan_context
 
@@ -430,17 +456,8 @@ def _serve(build_app, root: str | Path | None, port: int) -> None:
 
 
 def _finish_run(runs, assets) -> None:
+    assets.begin_shutdown()
     try:
         runs.close()
     finally:
-        _settle_download(assets)
-
-
-def _settle_download(assets) -> None:
-    job = assets.job()
-    if job is None or job['state'] not in ('downloading', 'cancelling'):
-        return
-    assets.cancel(job['id'])
-    deadline = monotonic() + 6
-    while assets.job()['state'] in ('downloading', 'cancelling') and monotonic() < deadline:
-        sleep(0.05)
+        assets.close()

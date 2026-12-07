@@ -30,6 +30,16 @@ _DELETE, _READ_CONTROL, _SYNCHRONIZE = 0x10000, 0x20000, 0x100000
 _GENERIC_WRITE = 0x40000000
 _SHARE_READ, _SHARE_WRITE, _SHARE_DELETE = 1, 2, 4
 _OPEN, _CREATE, _OPEN_IF = 1, 2, 3  # NT dispositions, not Win32 CreateFile dispositions.
+_LAUNCHER_LOG_EVENTS = {
+    'dashboard_ready': b'Application startup complete',
+    'dashboard_stopped': b'Application shutdown complete',
+    'dashboard_failed': b'Installed dashboard failed. Reopen LMDash; if it still fails, reinstall.',
+    'browser_failed': b'Could not open the default browser. Open http://127.0.0.1:7878/ manually.',
+    'tray_failed': b'Could not open the Windows tray. Restart Explorer and reopen LMDash.',
+    'engine_check_failed': b'The Windows CPU starter compatibility check failed.',
+    'engine_dependency_failed': b'Engine dependency missing. Install or repair the Microsoft Visual C++ 2015-2022 x64 Redistributable.',
+}
+_MAX_LAUNCHER_LOG_BYTES = 256 * 1024
 
 
 def validate_profile_path(path: str | os.PathLike[str]) -> None:
@@ -99,6 +109,8 @@ def _apis():
         (kernel, 'GetFileType', dword, handle),
         (kernel, 'ReadFile', boolean, handle, ptr, dword, C.POINTER(dword), ptr),
         (kernel, 'WriteFile', boolean, handle, ptr, dword, C.POINTER(dword), ptr),
+        (kernel, 'SetFilePointerEx', boolean, handle, C.c_int64, ptr, dword),
+        (kernel, 'SetEndOfFile', boolean, handle),
         (kernel, 'FlushFileBuffers', boolean, handle),
         (kernel, 'SetFileInformationByHandle', boolean, handle, C.c_int, ptr, dword),
         (security, 'OpenProcessToken', boolean, handle, dword, C.POINTER(handle)),
@@ -397,6 +409,36 @@ class _Profile:
     def check_logs(self) -> None:
         """Validate the existing current/rotated dashboard logs, if present."""
         self._check_children('logs', ('dashboard.log', 'dashboard.log.1'))
+
+    def log_launcher_event(self, event: str) -> None:
+        if event not in _LAUNCHER_LOG_EVENTS:
+            raise ValueError('Unknown launcher log event')
+        line = _LAUNCHER_LOG_EVENTS[event] + b'\n'
+        # The profile mutex serializes launcher/UI/ASGI callers. Open relative
+        # to the held logs directory and validate the exact handle before any
+        # write. Never follow a reparse point, accept a hard link, or dump an
+        # exception, request, path, prompt or child stdout to this file.
+        try:
+            kernel, _, _ = _apis()
+            with self._mutex, _private_descriptor(self._sid) as acl:
+                self._require_active()
+                with _open('dashboard.log', parent=self._children['logs'], access=_GENERIC_WRITE | _READ_CONTROL,
+                           share=_SHARE_READ, disposition=_OPEN_IF, descriptor=acl) as handle:
+                    info = _file_info(handle, self._native + r'\logs\dashboard.log')
+                    _check_acl(handle, self._sid, inherited=True)
+                    if info.size_high or info.size_low + len(line) > _MAX_LAUNCHER_LOG_BYTES:
+                        _check(kernel.SetFilePointerEx(handle, 0, None, 0))  # FILE_BEGIN
+                        _check(kernel.SetEndOfFile(handle))
+                    else:
+                        _check(kernel.SetFilePointerEx(handle, 0, None, 2))  # FILE_END
+                    size = W.DWORD()
+                    _check(kernel.WriteFile(handle, line, len(line), C.byref(size), None))
+                    if size.value == len(line):
+                        _check(kernel.FlushFileBuffers(handle))
+        except OSError:
+            # Do not fall back to a different destination or break Quit if a
+            # viewer or an unsafe object prevents writing this diagnostic.
+            pass
 
     def _check_children(self, child, names):
         with self._mutex:

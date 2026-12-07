@@ -50,6 +50,10 @@ _OPEN_EXISTING = 3
 _INVALID_HANDLE = HANDLE(-1).value
 _PIPE_CLOSED = (109, 233)  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
 _PROBE_OUTPUT_BYTES = 256 * 1024
+_STATUS_DLL_NOT_FOUND = 0xC0000135
+_VC_RUNTIME_HELP = ('The Windows engine could not find a required DLL. Install or repair the '
+                    'Microsoft Visual C++ 2015–2022 x64 Redistributable, then verify the engine again.')
+_frozen_dll_cookie = None  # Retain the explicit, process-only Python DLL directory.
 
 
 class _StartupInfo(C.Structure):
@@ -172,7 +176,10 @@ class _Win32:
             ("TerminateProcess", BOOL, HANDLE, DWORD),
             ("TerminateJobObject", BOOL, HANDLE, DWORD),
             ("CloseHandle", BOOL, HANDLE),
+            ("SetDllDirectoryW", BOOL, C.c_wchar_p),
             ("GetDllDirectoryW", DWORD, DWORD, C.POINTER(C.c_wchar)),
+            ("GetErrorMode", DWORD),
+            ("SetErrorMode", DWORD, DWORD),
             ("GetSystemWindowsDirectoryW", DWORD, C.POINTER(C.c_wchar), DWORD),
             ("GetSystemDirectoryW", DWORD, C.POINTER(C.c_wchar), DWORD),
             ("CreatePipe", BOOL, C.POINTER(HANDLE), C.POINTER(HANDLE), C.POINTER(_SecurityAttributes), DWORD),
@@ -185,11 +192,9 @@ class _Win32:
             setattr(self, name, _bind(kernel, name, result, *args))
 
     def child_environment(self):
-        # PyInstaller modifies the process-wide SetDllDirectory setting; Windows
-        # propagates the nonempty search override into child startup. Never reset
-        # and restore it around a launch on dashboard threads. For Part 3 use an
-        # isolated native launcher that resets SetDllDirectoryW(NULL) before
-        # launching any engine, and verify the child's loaded DLL paths.
+        # Windows propagates a nonempty SetDllDirectory override to child
+        # startup. The installed launcher clears it once; still deny if any
+        # code later restored/reintroduced it. Do not change it on this path.
         C.set_last_error(0)
         dll_dir = C.create_unicode_buffer(1)
         if self.GetDllDirectoryW(len(dll_dir), dll_dir) or C.get_last_error():
@@ -411,6 +416,11 @@ class LaunchCleanupError(OSError):
         self.process = process
 
 
+class EngineDependencyError(OSError):
+    def __init__(self):
+        super().__init__(_VC_RUNTIME_HELP)
+
+
 class WindowsProcess:
     def __init__(self, api, job, process, pid):
         self.pid = pid
@@ -439,6 +449,16 @@ class WindowsProcess:
                 return self._live_identity()
             except OSError:
                 return False
+
+    def dependency_failure(self) -> str | None:
+        with self._lock:
+            try:
+                if (self._process and not self._stopping and self._api.wait(self._process)
+                        and self._api.exit_code(self._process) == _STATUS_DLL_NOT_FOUND):
+                    return _VC_RUNTIME_HELP
+            except OSError:
+                pass
+        return None
 
     def owns_listener(self, port: int) -> bool:
         if not _valid_port(port):
@@ -528,13 +548,39 @@ class WindowsProcess:
             self._close_handles()
 
 
-def _require_source_dashboard():
-    if getattr(sys, "frozen", False):
-        raise OSError("Windows engine launch from a frozen dashboard is not yet supported")
+def engine_launch_supported():
+    return not getattr(sys, 'frozen', False) or _frozen_dll_cookie is not None
+
+
+def prepare_frozen_launcher():
+    """Installed entrypoint only, before any dashboard or tray workers start."""
+    global _frozen_dll_cookie
+    bundle = Path(getattr(sys, '_MEIPASS', ''))
+    if not getattr(sys, 'frozen', False) or not bundle.is_absolute():
+        raise OSError('Expected the installed frozen Windows launcher')
+    if _frozen_dll_cookie is not None:
+        raise OSError('The frozen Windows launcher is already initialized')
+    if threading.current_thread() is not threading.main_thread() or threading.active_count() != 1:
+        raise OSError('The frozen Windows launcher must initialize before starting threads')
+    api = _api()
+    # PyInstaller recommends one NULL reset when none of the external programs
+    # need its override. CPython extension loading uses LOAD_LIBRARY_SEARCH_*
+    # flags; AddDllDirectory supports Python's _MEIPASS dependencies in this
+    # process without passing the directory to an engine child.
+    _check(api.SetDllDirectoryW(None), 'SetDllDirectoryW')
+    # Turn loader failure popups into a native process exit code (inherited
+    # error mode, not the calling thread's mode). Do not suppress shell UI.
+    _frozen_dll_cookie = getattr(os, 'add_dll_directory')(str(bundle))
+    api.SetErrorMode(api.GetErrorMode() | 0x0003)  # FAILCRITICALERRORS | NOGPFAULTERRORBOX
+
+
+def _require_engine_launch():
+    if not engine_launch_supported():
+        raise OSError('Windows engine launch from this frozen dashboard entry point is not supported')
 
 
 def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
-    _require_source_dashboard()
+    _require_engine_launch()
     application, command, directory = _command(argv, cwd)
     api = _api()
     environment = api.child_environment()
@@ -557,11 +603,14 @@ def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
             # Assign the suspended child at creation (Windows 10+ Job-list
             # attribute). A separate AssignProcessToJobObject after creation
             # leaves a suspended orphan if the dashboard dies in that gap.
-            _check(api.CreateProcessW(application, C.create_unicode_buffer(command), None, None,
+            if not api.CreateProcessW(application, C.create_unicode_buffer(command), None, None,
                                       bool(stdio), _CREATE_SUSPENDED | _CREATE_NO_WINDOW
                                       | _CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT,
-                                      environment, directory, C.byref(startup), C.byref(info)),
-                   "CreateProcessW with Job assignment")
+                                      environment, directory, C.byref(startup), C.byref(info)):
+                code = C.get_last_error()
+                if code in (126, 1157):  # ERROR_MOD_NOT_FOUND, ERROR_DLL_NOT_FOUND
+                    raise EngineDependencyError()
+                raise _error('CreateProcessW with Job assignment', code)
         process = WindowsProcess(api, job, info.hProcess, info.pid)
         member = BOOL()
         _check(api.IsProcessInJob(info.hProcess, job, C.byref(member)), "IsProcessInJob")
@@ -597,6 +646,13 @@ def launch(argv: tuple[str, ...], cwd: Path) -> WindowsProcess:
     return _start(argv, cwd)
 
 
+def _check_probe_exit(exit_code):
+    if exit_code == _STATUS_DLL_NOT_FOUND:
+        raise EngineDependencyError()
+    if exit_code:
+        raise OSError(f'Windows probe failed with exit code {exit_code}')
+
+
 def probe(argv: tuple[str, ...], cwd: Path, timeout: float = 6) -> str:
     """Run an explicit probe; return merged UTF-8 stdout/stderr on exit code 0.
 
@@ -605,7 +661,7 @@ def probe(argv: tuple[str, ...], cwd: Path, timeout: float = 6) -> str:
     """
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Windows probe timeout must be positive and finite")
-    _require_source_dashboard()
+    _require_engine_launch()
     api = _api()
     deadline = time.monotonic() + timeout
     output = bytearray()
@@ -635,8 +691,7 @@ def probe(argv: tuple[str, ...], cwd: Path, timeout: float = 6) -> str:
                 process.stop()
             except OSError as error:
                 raise LaunchCleanupError(process) from error
-        if exit_code:
-            raise OSError(f"Windows probe failed with exit code {exit_code}")
+        _check_probe_exit(exit_code)
         while read_chunk(pipe):
             pass  # no writers in the Job remain; drain buffered bytes only
     return output.decode("utf-8", errors="replace")
