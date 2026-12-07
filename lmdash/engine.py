@@ -306,6 +306,21 @@ def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str
     return _basic_argv(str(binary.resolve()), model, o, {'version': STARTER_VERSION, 'flags': flags})
 
 
+def supports_windows_cpu_starter(checked: LlamaCapabilities) -> bool:
+    return (checked.version == STARTER_VERSION and supports_basic_cpu_launch(checked)
+            and not {'--no-webui', '--no-ui'}.isdisjoint(checked.flags))
+
+
+def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
+    """The Windows ZIP must advertise its own CPU, loopback and offline flags."""
+    if not supports_windows_cpu_starter(checked):
+        raise ValueError('The Windows starter engine did not advertise the required offline CPU-only options.')
+    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
+                         basic=True, default_port=port)
+    _validate_model_files(model, o)
+    return _basic_argv(str(binary), model, o, checked.describe())
+
+
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
                default_port: int = 8080, checked: EngineConfirmation | None = None) -> list[str]:
     o = validate_options(options, basic=basic, default_port=default_port)

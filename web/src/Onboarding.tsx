@@ -78,6 +78,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
   const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
   const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
   const [recheckVersion,setRecheckVersion]=useState(0);
+  const windows=data?.capabilities?.platform==='windows';
   useLayoutEffect(()=>{title.current?.focus();},[]);
   const engineReady=data?.engine.state==='available'&&data.engine.reason==='engine_capabilities_verified';
   const existingEngine=data?.legacy&&data.engine.reason==='legacy_engine_configured';
@@ -101,8 +102,9 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
   return <section className="setup-route" aria-labelledby="setup-local-title">
     <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
-    {data?.starter&&<CpuStarter starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
-    {data&&<ol className="setup-steps">
+    {data?.starter&&<CpuStarter windows={windows} starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
+    {windows&&<div className="setup-actions"><p>Imported GGUFs can be added to the library and used to save presets, but only the pinned CPU starter can run in this preview.</p><button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button></div>}
+    {data&&!windows&&<ol className="setup-steps">
       <li>
         <h4>{engineReady?'Engine ready':existingEngine?'Existing engine configuration':unchecked?'Engine registered — not checked':'Get llama.cpp'}</h4>
         {engineReady?<p>The selected llama.cpp binary passed the compatibility check.</p>:<>
@@ -175,10 +177,14 @@ export default function Onboarding(props:Props){
   const {startLocal,data,waitingPlatform,previewIssue,refreshObservation,onSkip}=props;
   const title=useRef<HTMLHeadingElement>(null);
   const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
+  const windowsCpu=data?.capabilities?.platform==='windows'&&data.capabilities.starter.available;
   useLayoutEffect(()=>{if(!startLocal||previewIssue)title.current?.focus();},[startLocal,previewIssue]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
-    {waitingPlatform?<p role="status">Checking setup…</p>:previewIssue?<PreviewSetup {...props}/>:<>
+    {waitingPlatform?<p role="status">Checking setup…</p>:windowsCpu?<>
+      <LocalModel {...props} onConnectRoute={()=>{}}/>
+      <div className="setup-actions"><button onClick={onSkip}>Skip for now</button></div>
+    </>:previewIssue?<PreviewSetup {...props}/>:<>
     {data?.config_read_only?<Alert>Setup can’t safely edit this configuration. The workspace still uses the settings it read at startup. To enable Setup changes, use a regular, user-owned <code>config.toml</code> and restart LMDash.</Alert>:<p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>}
     <div className="setup-actions">
       {!data?.config_read_only&&<>

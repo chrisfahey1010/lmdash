@@ -74,11 +74,9 @@ def guarded_cli():
     # connections inside the real dashboard process, even for an explicit request.
     import builtins
     import runpy
-    from types import ModuleType
-
-    linux = {'fcntl', 'lmdash.setup', 'lmdash.setup_dashboard', 'lmdash.starter_assets',
+    linux = {'fcntl', 'lmdash.setup', 'lmdash.setup_dashboard',
              'lmdash.supervisor', 'lmdash.runs', 'lmdash.services', 'lmdash._listener_metadata',
-             'lmdash.endpoints', 'lmdash.package_desktop'}
+             'lmdash.package_desktop'}
     original_import = builtins.__import__
 
     def checked_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -127,7 +125,7 @@ def guarded_cli():
     if NATIVE:
         runpy.run_module('lmdash', run_name='__main__')
     else:
-        profile = sys.modules['lmdash.windows_profile'] = ModuleType('lmdash.windows_profile')
+        from lmdash import windows_profile as profile
         profile.open_profile = _portable_profile
         profile.open_local_gguf = _portable_local_file
         from lmdash.__main__ import dashboard_app
@@ -175,21 +173,21 @@ class Dashboard:
         self.origin = f'http://127.0.0.1:{port}'
         self.opener = build_opener(ProxyHandler({}))
 
-    def request(self, path, body=None, *, headers=None):
+    def request(self, path, body=None, *, headers=None, timeout=2):
         header = ({'Content-Type': 'application/json', 'X-LMDash-Request': '1'}
                   if body is not None else {})
         header.update(headers or {})
         request = Request(self.origin + path,
                           data=None if body is None else json.dumps(body).encode(), headers=header)
         try:
-            response = self.opener.open(request, timeout=2)
+            response = self.opener.open(request, timeout=timeout)
         except HTTPError as exc:
             response = exc
         with response:
             return response.status, response.headers, response.read()
 
-    def json(self, path, body=None, *, status=200, headers=None):
-        code, info, raw = self.request(path, body, headers=headers)
+    def json(self, path, body=None, *, status=200, headers=None, timeout=2):
+        code, info, raw = self.request(path, body, headers=headers, timeout=timeout)
         assert code == status, (path, code, raw)
         assert info.get_content_type() == 'application/json', (path, raw)
         return json.loads(raw)
@@ -254,12 +252,15 @@ def test_boot_serves_built_ui_and_windows_status_without_probing(tmp_path):
         setup = dashboard.json('/api/setup/status')
         assert state['capabilities'] == setup['capabilities']
         assert setup['capabilities']['platform'] == 'windows'
-        for key in ('model_launch', 'starter', 'observe', 'integrations', 'scan', 'telemetry'):
+        for key in ('model_launch', 'observe', 'integrations', 'scan', 'telemetry'):
             feature = setup['capabilities'][key]
             assert feature['available'] is False and feature['reason'] == 'windows_boot_only' and feature['detail']
-        assert setup['capabilities']['presets'] == {'available': True, 'reason': None, 'detail': None}
+        for key in ('starter', 'presets'):
+            assert setup['capabilities'][key] == {'available': True, 'reason': None, 'detail': None}
         assert not state['services'] and state['run']['state'] == 'idle'
-        assert not setup['legacy'] and setup['engine']['state'] == 'unsupported'
+        assert not setup['legacy'] and setup['engine']['state'] == 'not_configured'
+        assert not setup['starter']['engine_downloaded'] and not setup['starter']['model_downloaded']
+        assert dashboard.json('/api/setup/starter/job') is None
         assert dashboard.json('/api/library')['models'] == []
         assert dashboard.json('/api/setup/test-connection', {'port': foreign}, status=409)['reason'] == 'windows_boot_only'
         code, headers, index = dashboard.request('/')
@@ -330,13 +331,10 @@ def test_unsupported_api_never_dispatches_or_probes(tmp_path):
         blocked = {
             'model_launch': [('/preview', {'model_id': identity, 'options': {}}),
                              ('/launch', {'model_id': identity, 'options': {}, 'expected_run_id': identity}),
-                             ('/restore', {'expected_run_id': identity}), ('/stop', {'expected_run_id': identity}),
+                             ('/restore', {'expected_run_id': identity}),
                              ('/library/not-present/strata-check', {}), ('/logs', None),
                              ('/setup/engine', {'candidate_id': 'configured'})],
-            'starter': [('/setup/starter/job', None), ('/setup/starter/download', {'asset_ids': ['llama-cpu']}),
-                        ('/setup/starter/cancel', {'job_id': identity}), ('/setup/starter/engine', {}),
-                        ('/setup/starter/model', {}), ('/setup/starter/recovery', {'asset_id': 'llama-cpu'}),
-                        ('/setup/starter/test', {'expected_run_id': identity, 'expected_invocation_id': identity})],
+
             'observe': [('/setup/test-connection', {'port': foreign}), ('/setup/connect', {'port': foreign})],
             'integrations': [('/setup/integrations/comfyui/test', {'port': foreign}),
                              ('/setup/integrations/comfyui/connect', {'port': foreign}), ('/services/comfyui/start', {})],
@@ -348,6 +346,8 @@ def test_unsupported_api_never_dispatches_or_probes(tmp_path):
             issue = {key: caps[feature][key] for key in ('detail', 'reason')}
             for path, body in routes:
                 assert dash.json('/api' + path, body, status=409) == issue
+        dash.json('/api/stop', {'expected_run_id': identity}, status=409)
+        dash.json('/api/setup/starter/test', {'expected_run_id': identity, 'expected_invocation_id': identity}, status=409)
         assert not dash.json('/api/library')['models']
         assert not list((profile / 'state').iterdir())
         assert (profile / 'config.toml').read_bytes() == original

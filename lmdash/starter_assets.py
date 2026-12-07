@@ -1,8 +1,7 @@
-"""Pinned upstream downloads and private storage for the Linux CPU starter."""
+"""Shared bounded starter jobs and private storage for the Linux CPU starter."""
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-import fcntl
 import gzip
 from hashlib import sha256
 from http.client import HTTPException, HTTPResponse
@@ -17,6 +16,7 @@ import shutil
 import socket
 import ssl
 import stat
+import sys
 import tarfile
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -71,7 +71,8 @@ MANUAL_BINARY = f'engines/{ENGINE_DIR}/{ENGINE_BIN}'
 
 _CHUNK = 256 * 1024
 _STAGING = '.lmdash-incomplete-download'
-_FILE_FLAGS = os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK
+if os.name == 'posix':
+    _FILE_FLAGS = os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK
 
 # From the checksum-verified b12359 archive. Install the text server, its
 # $ORIGIN dependencies, CPU backends, and license; not the other tools or RPC.
@@ -177,8 +178,11 @@ def _resolve(host: str, budget: _Budget) -> list:
 
 def _connect_tls(host: str, budget: _Budget) -> ssl.SSLSocket:
     addresses = _resolve(host, budget)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_verify_locations('/etc/ssl/certs/ca-certificates.crt')
+    if sys.platform == 'win32':
+        context = ssl.create_default_context()  # Load Windows' local trust stores.
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations('/etc/ssl/certs/ca-certificates.crt')
     for family, kind, protocol, _, address in addresses[:16]:
         ip = ip_address(address[0])
         ip = getattr(ip, 'ipv4_mapped', None) or ip
@@ -392,6 +396,12 @@ class StarterAssets:
     def supported() -> bool:
         return platform.system() == 'Linux' and platform.machine() == 'x86_64'
 
+    @staticmethod
+    def _assets() -> tuple[Asset, Asset]:
+        return ENGINE, MODEL
+
+    _unsupported = 'This CPU starter requires Linux on a 64-bit Intel or AMD processor.'
+
     @property
     def engine_path(self) -> Path:
         return self.root / ENGINE_DIR / ENGINE_BIN
@@ -463,11 +473,11 @@ class StarterAssets:
             return self._job.copy() if self._job is not None else None
 
     def start(self, ids: list[str]) -> dict:
-        assets = {asset.id: asset for asset in (ENGINE, MODEL)}
+        assets = {asset.id: asset for asset in self._assets()}
         if not ids or len(ids) > len(assets) or any(key not in assets for key in ids) or len(set(ids)) != len(ids):
             raise ValueError('Choose distinct built-in CPU starter asset IDs.')
         if not self.supported():
-            raise RuntimeError('This CPU starter requires Linux on a 64-bit Intel or AMD processor.')
+            raise RuntimeError(self._unsupported)
         selected = tuple(assets[key] for key in ids)
         with self._lock:
             if self._shutting_down:
@@ -509,14 +519,7 @@ class StarterAssets:
         try:
             if cancelled.is_set():
                 raise _Cancelled
-            with profile_directory(self.root, create=True, private=True) as root:
-                try:
-                    fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as exc:
-                    raise _Rejected('Another LMDash process is downloading to this profile.') from exc
-                # This name is reserved under the private, locked starter directory.
-                # A process exit can leave it behind; never follow aliases when cleaning up.
-                self._clean_staging(root)
+            with self._job_root() as root:
                 for asset in selected:
                     # A slow first asset does not eat into the next one's budget.
                     # Use the same deadline through verification and engine extraction.
@@ -544,6 +547,20 @@ class StarterAssets:
                 self._job.update(state=state, error=error)
                 if recovery is not None:
                     self._job['recovery'] = recovery
+
+    @contextmanager
+    def _job_root(self):
+        import fcntl
+
+        with profile_directory(self.root, create=True, private=True) as root:
+            try:
+                fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise _Rejected('Another LMDash process is downloading to this profile.') from exc
+            # This name is reserved under the private, locked starter directory.
+            # A process exit can leave it behind; never follow aliases when cleaning up.
+            self._clean_staging(root)
+            yield root
 
     @staticmethod
     def _clean_staging(root: int) -> None:
@@ -592,23 +609,26 @@ class StarterAssets:
             self._clean_staging(root)
 
     def _download(self, stage: int, asset: Asset, budget: _Budget) -> None:
-        hashed, remaining = sha256(), asset.size
         fd = os.open('payload', os.O_WRONLY | os.O_CREAT | os.O_EXCL | _FILE_FLAGS, 0o600, dir_fd=stage)
         with os.fdopen(fd, 'wb') as file:
-            for chunk in (self._chunks or _https_chunks)(asset, budget):
-                budget.check()
-                remaining -= len(chunk)
-                if remaining < 0:
-                    raise _Rejected('The upstream download exceeded the pinned size.')
-                file.write(chunk)
-                hashed.update(chunk)
-                self._progress(len(chunk))
-            if remaining:
-                raise _Rejected('The upstream download ended early. Try again.')
-            if hashed.hexdigest() != asset.sha256:
-                raise _Rejected('The upstream download failed its SHA-256 check. No unverified files were installed.')
+            self._download_into(file.write, asset, budget)
             file.flush()
             os.fsync(file.fileno())
+
+    def _download_into(self, write: Callable[[bytes], int], asset: Asset, budget: _Budget) -> None:
+        hashed, remaining = sha256(), asset.size
+        for chunk in (self._chunks or _https_chunks)(asset, budget):
+            budget.check()
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise _Rejected('The upstream download exceeded the pinned size.')
+            write(chunk)
+            hashed.update(chunk)
+            self._progress(len(chunk))
+        if remaining:
+            raise _Rejected('The upstream download ended early. Try again.')
+        if hashed.hexdigest() != asset.sha256:
+            raise _Rejected('The upstream download failed its SHA-256 check. No unverified files were installed.')
 
 
 def _rename_into(stage: int, source: str, root: int, target: str) -> None:

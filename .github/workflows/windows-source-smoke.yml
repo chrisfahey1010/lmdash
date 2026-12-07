@@ -3,7 +3,7 @@ name: Windows source smoke
 on:
   # The source-only gate must be runnable from the review branch before merge.
   push:
-    branches: ['feat/windows-dashboard-boot']
+    branches: ['feat/windows-dashboard-boot', 'feat/windows-cpu-starter']
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   windows-source-x64:
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -35,4 +35,10 @@ jobs:
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
           uv run --locked python -c "import platform, sys; assert sys.platform == 'win32' and platform.machine() == 'AMD64'; print(platform.platform(), sys.version)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked python -m pytest -q -ra tests/test_windows_runtime.py tests/test_windows_profile.py
+          uv run --locked python -m pytest -q -ra tests/test_windows_runtime.py tests/test_windows_profile.py tests/test_windows_process.py tests/test_windows_starter_assets.py tests/test_windows_cpu_starter.py
+      - name: Download and run the pinned CPU model through the real dashboard
+        env:
+          LMDASH_WINDOWS_REAL_STARTER: '1'
+        run: |
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          uv run --locked python -m pytest -q -ra -s tests/test_windows_real_starter.py

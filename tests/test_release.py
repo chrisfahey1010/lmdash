@@ -87,7 +87,8 @@ def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate, tmp_path)
         metadata = json.loads(payload.pop('release.json'))
         assert metadata['tag'] == TAG and metadata['source_revision'] == revision
         assert 'lmdash/_legacy_higgs.py' not in names
-        assert not {'lmdash/windows_runtime.py', 'lmdash/windows_profile.py'} & names
+        assert not {'lmdash/windows_runtime.py', 'lmdash/windows_profile.py',
+                    'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py'} & names
         assert metadata['files'] == {
             name: hashlib.sha256(content).hexdigest() for name, content in payload.items()
         }

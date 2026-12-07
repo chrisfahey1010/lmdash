@@ -74,6 +74,7 @@ export default function Dashboard(){
   const integrationReason=capabilities?.integrations.detail;
   const showMonitorJournal=platformKnown&&!previewIssue;
   const showRuntime=platformKnown&&(!previewIssue||capabilities?.observe.available!==false||capabilities?.telemetry.available!==false);
+  const windowsCpu=windows&&capabilities?.starter.available;
   const invite=!skipped&&(windows||setupData&&!setupData.legacy&&!setupData.observation?.verified
     &&(setupData.engine.state!=='available'||setupData.model.state!=='available'));
   function openSetup(){
@@ -257,16 +258,18 @@ export default function Dashboard(){
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
   const previous=connected&&!controlIssue?recoverable(run):undefined;
   function confirm(){
-    if(!action||(action.kind==='service'?integrationIssue||integrationReason:previewIssue))return;
+    if(!action)return;
     const a=action;
+    const starterStop=a.kind==='stop'&&a.run.starter===true;
+    if(a.kind==='service'?integrationIssue||integrationReason:previewIssue&&!(starterStop&&windowsCpu))return;
     void act(async()=>{
       if(a.kind==='switch'){
         const target=a.target.request.engine!=='llama.cpp'?await prepareLaunch(a.target.request):a.target;
         await launch(target,a.run);return;
       }
-      const starterStop=a.kind==='stop'&&a.run.starter===true;
       const s=await (a.kind==='service'||starterStop?status.refreshCurrent():status.refresh());
-      const unavailable=a.kind==='service'?s.capabilities?.integrations.detail:modelLaunchIssue(s.capabilities);
+      const unavailable=a.kind==='service'?s.capabilities?.integrations.detail:
+        starterStop?s.capabilities?.starter.detail:modelLaunchIssue(s.capabilities);
       if(unavailable)throw new Error(unavailable);
       let notice:string;
       if(a.kind==='restore'){
@@ -297,8 +300,8 @@ export default function Dashboard(){
     {activeSetup&&<div hidden={!showSetup}><Onboarding startLocal={setupView==='local'} data={setupData} error={setup.error?`Could not check setup: ${setup.error}`:setup.data&&!setupData?'This version of the dashboard cannot read the setup status.':''} canScan={scanAvailable&&!!lib.data?.root} needsModelFolder={scanAvailable&&lib.data?.root===null&&!lib.error} canPreview={canSetupPreview} locked={locked} waitingPlatform={!platformKnown} previewIssue={previewIssue}
       visible={showSetup} refreshSetup={setup.refresh} onPrepareStarter={prepareStarter} runtime={status.error?null:status.data} onStartStarter={startStarter} onTestStarter={testStarter} onStopStarter={stopStarter} onCheck={checkSetup} onUseEngine={useSetupEngine} onJump={jumpFromSetup} refreshObservation={refreshObservation} onSkip={skipSetup}/></div>}
     {integrationView&&!integrationReason?<OptionalIntegrations key={integrationView.activation} target={integrationView.target} services={status.data?.services??[]} statusIssue={integrationIssue||(!status.data?'Waiting for service status…':'')} refreshStatus={refreshIntegrations} onClose={closeIntegrations}/>
-      :!activeSetup&&(resumeSetup?!tour:invite)&&<div className={`setup-panel setup-invite${resumeSetup?' setup-resume':''}`}><p>{resumeSetup?'Return to the local model guide.':windows?'Add a local GGUF and save a preset in the Windows preview.':'Set up a local model or connect a server you already run.'}</p><button className="primary" onClick={openSetup}>{resumeSetup?'Resume setup':'Get started'}</button>{!resumeSetup&&!tourSeen&&!tour&&<button onClick={replayTour}>Take a tour</button>}</div>}
-    {showRuntime&&<Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run&&!previewIssue)setAction({kind:'stop',run});}}/>}
+      :!activeSetup&&(resumeSetup?!tour:invite)&&<div className={`setup-panel setup-invite${resumeSetup?' setup-resume':''}`}><p>{resumeSetup?'Return to the local model guide.':windowsCpu?'Download and try a small local model on your CPU.':windows?'Add a local GGUF and save a preset in the Windows preview.':'Set up a local model or connect a server you already run.'}</p><button className="primary" onClick={openSetup}>{resumeSetup?'Resume setup':'Get started'}</button>{!resumeSetup&&!tourSeen&&!tour&&<button onClick={replayTour}>Take a tour</button>}</div>}
+    {(showRuntime||windowsCpu&&!showSetup&&isOwnedStarterRun(run))&&<Runtime status={status.data} stale={!!status.error} busy={locked} onStop={()=>{if(run&&(!previewIssue||windowsCpu&&isOwnedStarterRun(run)))setAction({kind:'stop',run});}}/>}
     {(message||notice||status.error||previous)&&<div className="notifications">{status.error&&<Alert>Runtime status: {status.error}</Alert>}{message&&<Alert>{message}<button className="inline-close" aria-label="Dismiss error" onClick={()=>setMessage('')}><X/></button></Alert>}{notice&&<div role="status" className="notice"><Check/>{notice}<button className="inline-close" aria-label="Dismiss notification" onClick={()=>setNotice('')}><X/></button></div>}{run&&previous&&<div className="notice recovery"><span>Previous configuration: <strong>{previous.name}</strong></span><button disabled={locked} onClick={()=>setAction({kind:'restore',run,previous})}><RotateCcw/> Restore previous configuration</button></div>}</div>}
     <p className="tour-progress" role="status" aria-label="Tour progress" aria-atomic="true">{tour?tourProgress(tour.index,windows):''}</p>
     <nav className="pane-nav" aria-label="Workspace panels">{tabs.map(({id,name,Icon})=><button key={id} aria-pressed={tab===id} onClick={()=>{setTour(null);setTab(id);}}><Icon/>{name}</button>)}</nav>
@@ -309,7 +312,7 @@ export default function Dashboard(){
         {waitingForEditor?<><Box/><h2>{lib.data&&!entry?'No model selected':'Waiting for the library'}</h2></>:
           <div className="panel-top editor-head"><div><p className="kicker"><SlidersHorizontal/> Configuration</p><h2>{windows?'Preset workspace':'Launch workspace'}</h2></div><span className="engine-tag">{engineLabel[engineId]}</span></div>}
         <TourStop pane="configure"/>
-        {!waitingForEditor&&isLlamaModel(model)&&engine&&(guidedStarter?<p className="tour-stop">Review the CPU starter in Setup, or choose Preview &amp; launch there to open this workspace with editable settings.</p>:<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error||previewIssue?null:run} observedPort={observedPort} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} previewIssue={previewIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>)}
+        {!waitingForEditor&&isLlamaModel(model)&&engine&&(guidedStarter&&!windows?<p className="tour-stop">Review the CPU starter in Setup, or choose Preview &amp; launch there to open this workspace with editable settings.</p>:<Editor key={model.id} model={model} modelName={entry.name} engine={engine} run={status.error||previewIssue?null:run} observedPort={observedPort} libraryError={lib.error} refreshModel={async()=>{await api(`/library/${encodeURIComponent(model.id)}/refresh`,{});await lib.refresh();}} onLaunch={beginLaunch} locked={locked} controlIssue={controlIssue} previewIssue={previewIssue} engineChoice={engineChoice} rememberedDraft={llamaDrafts.current.get(model.id)} onDraft={draft=>llamaDrafts.current.set(model.id,draft)}/>)}
         {!waitingForEditor&&model?.engine==='strata'&&<StrataEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={strataDrafts.current.get(model.id)} onDraft={draft=>strataDrafts.current.set(model.id,draft)}/>}
         {!waitingForEditor&&model?.engine==='maya'&&<MayaEditor key={model.id} model={model} modelName={entry.name} engine={engine} libraryError={lib.error} run={status.error?null:run} observedPort={observedPort} locked={locked} controlIssue={controlIssue} onLaunch={beginLaunch} engineChoice={engineChoice} rememberedDraft={mayaDrafts.current.get(model.id)} onDraft={draft=>mayaDrafts.current.set(model.id,draft)}/>}
         {!waitingForEditor&&!model&&<SetupLaunch key={`${entry.id}:${engineId}`} entry={entry} engine={engineId} status={engine} choice={engineChoice} run={run} locked={locked} refresh={lib.refresh}/>}

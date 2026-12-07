@@ -1,7 +1,7 @@
 import {useEffect,useLayoutEffect,useRef,useState,type ReactNode} from 'react';
 import {api,errorText,launchSupervisorIssue,starterRecoveryHint,StarterAssetError,supervisorIssue,type Preview,type ReviewedStarterLaunch,type Run,type Starter,type StarterAsset,type StarterJob,type StarterLaunch,type StarterRecoveryLocation,type Status} from './api';
 import {Alert} from './components';
-import ExactCommand from './ExactCommand';
+import ExactCommand,{ExactArguments,type LiteralArguments} from './ExactCommand';
 import {runtimeIssue} from './launch';
 
 const quote=(s:string)=>`'${s.replaceAll("'", "'\\''")}'`;
@@ -74,7 +74,7 @@ export function isOwnedStarterRun(run:Run|null|undefined):run is Run&{run_id:str
   return run?.starter===true&&run.managed&&!!run.run_id&&run.state!=='unknown'&&run.state!=='external';
 }
 
-function RecoverySteps({location}:{location:StarterRecoveryLocation}){
+function RecoverySteps({location,windows}:{location:StarterRecoveryLocation;windows:boolean}){
   const title=useRef<HTMLHeadingElement>(null);
   const [copyStatus,setCopyStatus]=useState('');
   useLayoutEffect(()=>{title.current?.focus();},[]);
@@ -84,18 +84,18 @@ function RecoverySteps({location}:{location:StarterRecoveryLocation}){
   }
   return <section className="setup-instructions" aria-labelledby="starter-recovery-title">
     <h5 id="starter-recovery-title" ref={title} tabIndex={-1}>Recover the CPU starter</h5>
-    <p>In Files, press <kbd>Ctrl+L</kbd> and paste this starter folder: <code style={{overflowWrap:'anywhere'}}>{location.folder}</code></p>
+    <p>In {windows?'File Explorer':'Files'}, press <kbd>Ctrl+L</kbd> and paste this starter folder: <code style={{overflowWrap:'anywhere'}}>{location.folder}</code></p>
     <div className="setup-actions"><button onClick={()=>void copy()}>Copy starter folder</button></div>
     <p role="status">{copyStatus}</p>
-    <p>After stopping any server that uses it, rename or move the {location.asset_id==='llama-cpu'?'engine directory':'model file'} <code>{location.name}</code> out of the way in Files. Leave the other starter asset in place. LMDash will not move or delete either asset.</p>
+    <p>After stopping any server that uses it, rename or move the {location.asset_id==='llama-cpu'?'engine directory':'model file'} <code>{location.name}</code> out of the way. Leave the other starter asset in place. LMDash will not move or delete either asset.</p>
     <p>Then choose <strong>Check again</strong> below and <strong>Download CPU starter</strong>.</p>
   </section>;
 }
 
-type Props={starter:Starter;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:ReviewedStarterLaunch)=>Promise<void>;onTest:(id:string,invocation:string)=>Promise<string>;onStop:(id:string)=>void};
-type Review={source:StarterLaunch;request:ReviewedStarterLaunch;command:string};
+type Props={starter:Starter;windows?:boolean;locked:boolean;visible:boolean;refreshSetup:()=>Promise<unknown>;recheckVersion:number;onPrepare:(asset:'engine'|'model')=>Promise<void>;runtime:Status|null;onStart:(request:ReviewedStarterLaunch)=>Promise<void>;onTest:(id:string,invocation:string)=>Promise<string>;onStop:(id:string)=>void};
+type Review={source:StarterLaunch;request:ReviewedStarterLaunch;display:string|LiteralArguments};
 type Action='download'|'cancel'|'engine'|'model'|'recovery'|'review'|'start'|'test';
-export default function CpuStarter({starter,locked,visible,refreshSetup,recheckVersion,onPrepare,runtime,onStart,onTest,onStop}:Props){
+export default function CpuStarter({starter,windows=false,locked,visible,refreshSetup,recheckVersion,onPrepare,runtime,onStart,onTest,onStop}:Props){
   const {engine,model}=starter;
   const [job,setJob]=useState<StarterJob|null|undefined>(),[retry,setRetry]=useState(0);
   const [jobIssue,setJobIssue]=useState(''),[failure,setFailure]=useState<unknown>(null),[busy,setBusy]=useState<Action|null>(null);
@@ -116,7 +116,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   const knownRuntime=!!runtime&&runtime.run.state!=='unknown';
   // A settled failure can still be shown as managed. Only the recovery API
   // can distinguish it from an unresolved failed claim.
-  const canShowLocation=!!runtime&&knownRuntime&&(!runtime.run.managed||runtime.run.state==='failed');
+  const canShowLocation=!!runtime&&knownRuntime&&(!runtime.run.managed||!windows&&runtime.run.state==='failed');
   const error=failure===null?'':errorText(failure);
   const failedJob=job?.state==='failed'&&job.id!==dismissedJob?job:null;
   const recovery=failure instanceof StarterAssetError?failure.recovery:starterRecoveryHint(failedJob?.recovery);
@@ -227,14 +227,18 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
     await perform('review',async()=>{
       setReview(null);
       const payload=customPort===undefined?request:{...request,starter_port:customPort};
-      const result=await api<Preview&{port:number}>('/preview',payload);
-      if(!result?.command?.trim()||!result.argv?.length||!Number.isInteger(result.port)||result.port<1024||result.port>65535)
+      const result=await api<(Preview|({command_format:'argv'}&LiteralArguments))&{port:number}>('/preview',payload);
+      if(!result?.argv?.length||!result.argv.every(arg=>typeof arg==='string')||!Number.isInteger(result.port)||result.port<1024||result.port>65535)
         throw new Error('The CPU starter preview is incomplete. Check setup and try again.');
+      const display=windows
+        ?'command_format' in result&&result.command_format==='argv'&&result.working_directory?.trim()?result:null
+        :'command' in result&&result.command?.trim()?result.command:null;
+      if(!display)throw new Error('The CPU starter preview did not return the expected format.');
       if(customPort!==undefined&&result.port!==customPort)
         throw new Error('The CPU starter preview returned a different port. Review the command again.');
       // Pin the resolved port even if Preview used the default; Start never
       // silently substitutes a new default after the command was reviewed.
-      setReview({source:request,request:{...payload,starter_port:result.port},command:result.command});
+      setReview({source:request,request:{...payload,starter_port:result.port},display});
     });
   }
   async function start(){
@@ -259,7 +263,7 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
   }
   return <section className="tour-stop" aria-labelledby="cpu-starter-title">
     <h4 id="cpu-starter-title">CPU starter</h4>
-    <p>A small text model and a CPU-only engine tested on Ubuntu 24.04 (64-bit Intel or AMD). No GPU driver is needed.</p>
+    <p>{windows?'A small text model and a CPU-only engine for the Windows x64 preview. No GPU driver is needed.':'A small text model and a CPU-only engine tested on Ubuntu 24.04 (64-bit Intel or AMD). No GPU driver is needed.'}</p>
     <ul className="observed-models">
       <li><strong>Engine:</strong> <code>{engine.filename}</code> · {size(engine.size)} · {engine.license} · <Source href={engine.source_url}>Engine source</Source></li>
       <li><strong>Model:</strong> <code>{model.filename}</code> · {size(model.size)} · {model.license} · <Source href={model.source_url}>Model source</Source></li>
@@ -277,38 +281,38 @@ export default function CpuStarter({starter,locked,visible,refreshSetup,recheckV
     {(jobIssue||error||failedJob)&&<Alert>{error||jobIssue||failedJob?.error||'Download failed. Try again.'}</Alert>}
     {recovery&&!(location&&canShowLocation)&&<div className="setup-actions"><button aria-disabled={workBlocked||!!busy} onClick={()=>void showRecovery()}>Show recovery steps</button></div>}
     {recovery&&recoveryIssue&&<Alert>{recoveryIssue}</Alert>}
-    {recovery&&location&&canShowLocation&&<RecoverySteps location={location}/>}
+    {recovery&&location&&canShowLocation&&<RecoverySteps location={location} windows={windows}/>}
     <p aria-live="polite">{starter.blocked_engine?'Your configured llama.cpp engine won’t be replaced. You can add the starter model and use your existing engine from the workspace.':
       starter.engine_verified?'Starter engine verified.':starter.engine_downloaded?'Engine download ready to verify.':'Download the starter engine before verifying it.'}</p>
     <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||engineBlocked} onClick={()=>void prepare('engine')}>Verify / Use starter engine</button></div>
     <p aria-live="polite">{starter.model_id?'Starter model added to the library.':starter.model_downloaded?'Model file ready to add.':'Download the starter model before adding it.'}</p>
     <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||modelBlocked} onClick={()=>void prepare('model')}>Add starter model</button></div>
     {request&&!run&&<>
-      <p>Review the exact CPU-only launch command. LMDash starts nothing until you choose <strong>Start CPU starter</strong>.</p>
+      <p>Review the exact CPU-only launch {windows?'arguments':'command'}. LMDash starts nothing until you choose <strong>Start CPU starter</strong>.</p>
       <label><input type="checkbox" checked={portText!==null} disabled={locked||!!busy} onChange={e=>editPort(e.target.checked?'':null)}/> Use a different local port</label>
       {portText!==null&&<>
         <label className="field setup-port">Local starter port<input type="text" inputMode="numeric" value={portText} readOnly={locked||!!busy}
           aria-invalid={!!portText&&portInvalid} aria-describedby="starter-port-help" onChange={e=>editPort(e.target.value)}/></label>
         <p id="starter-port-help">Enter an unused whole-number port from 1024 to 65535. This does not change your default port or saved presets.</p>
       </>}
-      <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||!!reviewBlock||portInvalid} onClick={()=>void reviewCommand()}>Review starter command</button></div>
-      {reviewed&&<ExactCommand title="Exact CPU starter command" command={reviewed.command}/>}
+      <div className="setup-actions"><button aria-disabled={workBlocked||!!busy||!!reviewBlock||portInvalid} onClick={()=>void reviewCommand()}>Review starter {windows?'arguments':'command'}</button></div>
+      {reviewed&&(typeof reviewed.display==='string'?<ExactCommand title="Exact CPU starter command" command={reviewed.display}/>:<ExactArguments title="Exact CPU starter arguments" args={reviewed.display}/>)}
       {startBlock&&!error&&<p>{startBlock}</p>}
       <div className="setup-actions"><button className="primary" aria-disabled={workBlocked||!!busy||!reviewed||!!startBlock} onClick={()=>void start()}>Start CPU starter</button></div>
     </>}
     {run&&<>
       <p>{ready?(invocation?'The starter is ready. Test sends one short prompt to the local model.':'Waiting for verified starter invocation before testing.'):
-        run.state==='loading'?'Loading the CPU starter…':'Check the active runtime for the starter’s current status.'}</p>
+        run.state==='loading'?'Loading the CPU starter…':run.detail||'Check the active runtime for the starter’s current status.'}</p>
       <div className="setup-actions">
         <button className="primary" aria-disabled={controlBlocked||!!busy||!ready||!invocation} onClick={()=>void test()}>Test starter</button>
         <button className="destructive" aria-disabled={controlBlocked||!!busy} onClick={()=>{if(!controlBlocked&&!guard.current)onStop(run.run_id);}}>Stop starter</button>
       </div>
       {ready&&invocation&&completion?.id===run.run_id&&(completion.issue?<Alert>{completion.issue}</Alert>:<div className="setup-result" role="status"><strong>Model response</strong><p>{completion.response}</p></div>)}
     </>}
-    <details className="setup-instructions">
+    {!windows&&<details className="setup-instructions">
       <summary>Advanced: manual CPU starter setup</summary>
       <EngineRecipe engine={engine}/>
       <ModelRecipe model={model}/>
-    </details>
+    </details>}
   </section>;
 }

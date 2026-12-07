@@ -15,9 +15,10 @@ from pathlib import Path
 import re
 import socket
 from time import monotonic
-from typing import Any, BinaryIO, Callable, Never, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Never, TypeVar, cast
 
-from . import _listener_metadata
+if TYPE_CHECKING:
+    from . import _listener_metadata
 
 
 _MAX_MODELS = 128
@@ -62,6 +63,8 @@ def classify_listener(endpoint: LoopbackEndpoint, *, registered_binary: Path | N
     other processes sharing a descriptor, and the service can change before
     a subsequent connect. Treat basename matching as a single-user heuristic.
     """
+    from . import _listener_metadata
+
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
     try:
@@ -162,8 +165,20 @@ def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[s
     return value if value is not None else {}
 
 
-def read_starter_completion(endpoint: LoopbackEndpoint, alias: str, *, before_send: Callable[[], None]) -> str:
+def owned_starter_ready(endpoint: LoopbackEndpoint, *, connected: Callable[[socket.socket], None]) -> bool:
+    """Probe only a caller-identified listener, rechecking the actual peer before HTTP."""
+    result, ready = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, '/health',
+                                lambda body: _decode_json(body) == {'status': 'ok'},
+                                timeout=0.65, connected=connected)
+    return result is None and ready is True
+
+
+def read_starter_completion(endpoint: LoopbackEndpoint, alias: str, *,
+                            before_send: Callable[[], None] | None = None,
+                            connected: Callable[[socket.socket], None] | None = None) -> str:
     """One fixed chat request; only call after verifying the exact starter listener."""
+    if before_send is None and connected is None:
+        raise TypeError('Starter completion requires an ownership check.')
     payload = json.dumps({'model': alias, 'messages': [{'role': 'user', 'content': 'Say hello in one word.'}],
                           'max_tokens': 16, 'temperature': 0, 'stream': False}).encode('ascii')
 
@@ -177,7 +192,7 @@ def read_starter_completion(endpoint: LoopbackEndpoint, alias: str, *, before_se
         return content.strip()
 
     _, text = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, '/v1/chat/completions', parse,
-                          timeout=20, post=payload, before_send=before_send)
+                          timeout=20, post=payload, before_send=before_send, connected=connected)
     if not text:
         raise RuntimeError('The starter did not return a model response. Wait for Ready and try again.')
     return text
@@ -185,7 +200,8 @@ def read_starter_completion(endpoint: LoopbackEndpoint, alias: str, *, before_se
 
 def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
                 parse: Callable[[bytes], _T], *, timeout: float = _TIMEOUT_SECONDS,
-                post: bytes | None = None, before_send: Callable[[], None] | None = None) -> tuple[ProbeResult | None, _T | None]:
+                post: bytes | None = None, before_send: Callable[[], None] | None = None,
+                connected: Callable[[socket.socket], None] | None = None) -> tuple[ProbeResult | None, _T | None]:
     if type(endpoint) is not LoopbackEndpoint:
         raise TypeError("Expected a validated LoopbackEndpoint.")
     if not re.fullmatch(r'/[a-z0-9/_-]+', path):
@@ -207,6 +223,8 @@ def _probe_json(endpoint: LoopbackEndpoint, listener: ListenerKind, path: str,
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(_remaining(deadline))
             sock.connect(("127.0.0.1", endpoint.port))
+            if connected is not None:
+                connected(sock)
             if before_send is not None:
                 before_send()
             sock.settimeout(_remaining(deadline))

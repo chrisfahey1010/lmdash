@@ -2,7 +2,7 @@
 
 import shlex
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, cast
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -19,6 +19,7 @@ from .telemetry import ram_info
 
 if TYPE_CHECKING:
     from .setup_dashboard import SetupDashboard
+    from .windows_runtime import WindowsSetup
 
 
 class Input(BaseModel):
@@ -97,13 +98,20 @@ class FeatureUnavailable(RuntimeError):
 
 
 def create_app(*, backend, port: int, static_dir: Path | None = None,
-               setup: 'SetupDashboard | None' = None, deb: bool = False,
+               setup: 'SetupDashboard | WindowsSetup | None' = None, deb: bool = False,
                web_assets: Mapping[str, tuple[bytes, str]] | None = None) -> FastAPI:
     app = FastAPI(title="LMDash", docs_url=None, redoc_url=None, openapi_url=None)
     capabilities: RuntimeCapabilities | None = getattr(backend, 'capabilities', None)
 
     def supports(feature: FeatureName) -> bool:
         return capabilities is None or capabilities[feature]['available']
+
+    def require_feature(feature: FeatureName) -> None:
+        if capabilities is not None and not capabilities[feature]['available']:
+            raise FeatureUnavailable(capabilities[feature])
+
+    def require_launch_path(data: ModelInput) -> None:
+        require_feature('starter' if data.starter else 'model_launch')
 
     def gated(feature: FeatureName):
         if capabilities is None or capabilities[feature]['available']:
@@ -186,7 +194,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     async def unavailable_feature(_, exc):
         return JSONResponse({'detail': str(exc), 'reason': exc.reason}, 409)
 
-    if capabilities is None:
+    if supports('starter'):
         from .starter_assets import RejectedCachedAsset
 
         @app.exception_handler(RejectedCachedAsset)
@@ -229,7 +237,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             spec = setup_controller().starter_spec(item, port=starter_port, restore=restore)
         else:
             if setup is not None and adapter.id == LLAMA_CPP:
-                setup.require_current_starter_engine()
+                linux_setup().require_current_starter_engine()
             spec = adapter.spec(item, options)
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
@@ -246,6 +254,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise HTTPException(404, 'Local setup is unavailable.')
         return setup
 
+    def linux_setup() -> 'SetupDashboard':
+        # The Linux-only routes have already been gated before dispatch.
+        return cast('SetupDashboard', setup_controller())
+
     @app.get('/api/setup/status')
     def setup_status():
         return with_capabilities(setup_controller().status())
@@ -256,7 +268,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/engine', dependencies=gated('model_launch'))
     def setup_engine(data: SetupEngine):
-        return setup_controller().register_engine(data.candidate_id)
+        return linux_setup().register_engine(data.candidate_id)
 
     @app.post('/api/setup/starter/download', status_code=202, dependencies=gated('starter'))
     def starter_download(data: StarterDownload):
@@ -272,11 +284,11 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/starter/engine', dependencies=gated('starter'))
     def starter_engine(_data: Input):
-        return setup_controller().use_starter_engine()
+        return with_capabilities(setup_controller().use_starter_engine())
 
     @app.post('/api/setup/starter/model', dependencies=gated('starter'))
     def starter_model(_data: Input):
-        return setup_controller().add_starter_model()
+        return with_capabilities(setup_controller().add_starter_model())
 
     @app.post('/api/setup/starter/recovery', dependencies=gated('starter'))
     def starter_recovery(data: StarterRecovery):
@@ -291,19 +303,19 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/test-connection', dependencies=gated('observe'))
     def setup_test_connection(data: SetupPort):
-        return setup_controller().test_connection(data.port)
+        return linux_setup().test_connection(data.port)
 
     @app.post('/api/setup/connect', dependencies=gated('observe'))
     def setup_connect(data: SetupPort):
-        return setup_controller().connect(data.port)
+        return linux_setup().connect(data.port)
 
     @app.post('/api/setup/integrations/{service_id}/test', dependencies=gated('integrations'))
     def setup_test_integration(service_id: PublicService, data: SetupPort):
-        return setup_controller().integration(service_id, data.port, save=False)
+        return linux_setup().integration(service_id, data.port, save=False)
 
     @app.post('/api/setup/integrations/{service_id}/connect', dependencies=gated('integrations'))
     def setup_connect_integration(service_id: PublicService, data: SetupPort):
-        return setup_controller().integration(service_id, data.port, save=True)
+        return linux_setup().integration(service_id, data.port, save=True)
 
     @app.get("/api/library")
     def library():
@@ -406,9 +418,13 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             raise HTTPException(404, "The selected preset is no longer available.")
         return {"preset": preset}
 
-    @app.post("/api/preview", dependencies=gated('model_launch'))
+    @app.post("/api/preview")
     def preview(data: ModelInput):
+        require_launch_path(data)
         spec = command(data)
+        if capabilities is not None and capabilities['platform'] == 'windows':
+            return {"argv": spec.argv, "command_format": "argv", "engine": spec.engine, "port": spec.port,
+                    "model_name": spec.model_name, "settings": spec.settings, "working_directory": str(spec.cwd)}
         exact = shlex.join(spec.argv)
         if spec.cwd is not None:
             exact = f"cd {shlex.quote(str(spec.cwd))} && {exact}"
@@ -418,8 +434,9 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             result["working_directory"] = str(spec.cwd)
         return result
 
-    @app.post("/api/launch", dependencies=gated('model_launch'))
+    @app.post("/api/launch")
     def launch(data: Launch):
+        require_launch_path(data)
         require_supervision(launch=True)
         if data.starter and data.expected_run_id is not None:
             raise ValueError('Stop the current run before starting the CPU starter.')
@@ -452,8 +469,10 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             build,
         )
 
-    @app.post("/api/stop", dependencies=gated('model_launch'))
+    @app.post("/api/stop")
     def stop(data: Confirmation):
+        if not supports('starter'):
+            require_feature('model_launch')
         require_supervision()
         return backend.runs.stop(data.expected_run_id)
 
@@ -485,12 +504,13 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
         if setup is not None and supports('observe'):
-            observation = result['observation'] = setup.observation()
+            controller = linux_setup()
+            observation = result['observation'] = controller.observation()
             # Keep the raw run and its launch guards unchanged. Only reconcile an
             # unowned collision on the exact port of the saved, matched listener.
             if (observation and observation['state'] == 'reachable' and run.get('state') == 'conflict'
                     and run.get('managed') is False and run.get('run_id') is None
-                    and run.get('port') == observation['port'] and setup.observation_matches_listener(observation)):
+                    and run.get('port') == observation['port'] and controller.observation_matches_listener(observation)):
                 result['observed_runtime'] = True
         return with_capabilities(result)
 
@@ -500,7 +520,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         if backend.control is None:
             raise HTTPException(404, "No service controls configured.")
         if setup is not None:
-            return setup.service_control(service_id, action, data.expected_action_token)
+            return linux_setup().service_control(service_id, action, data.expected_action_token)
         if data.expected_action_token is not None:
             raise RuntimeError('The integration changed. Refresh status before confirming again.')
         return backend.control(service_id, action)

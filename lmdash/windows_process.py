@@ -1,0 +1,642 @@
+"""Process authority for the verified Windows CPU engine (Windows 11).
+
+Only launch an already verified, private engine directory. This layer does not
+verify binaries or authorize runs; it does not adopt processes from history.
+TCP attribution is a bounded Windows table snapshot, not authentication or an
+atomic socket handoff. Check the connected client socket *before* sending bytes.
+"""
+
+from contextlib import contextmanager, ExitStack
+import ctypes as C
+from dataclasses import dataclass
+from functools import lru_cache
+import ipaddress
+import math
+from pathlib import Path, PureWindowsPath
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+
+# Windows LLP64 / fixed-width types (including when imported for Linux tests).
+DWORD = C.c_uint32
+BOOL = C.c_int32
+HANDLE = C.c_void_p
+WORD = C.c_uint16
+SIZE_T = C.c_size_t
+_PTR = C.c_void_p
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 258
+_STOP_SECONDS = 5.0
+_CREATE_SUSPENDED = 0x4
+_CREATE_UNICODE_ENVIRONMENT = 0x400
+_EXTENDED_STARTUPINFO_PRESENT = 0x80000
+_CREATE_NO_WINDOW = 0x08000000
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
+_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800
+_STARTF_USESTDHANDLES = 0x100
+_HANDLE_FLAG_INHERIT = 1
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ_WRITE = 3
+_OPEN_EXISTING = 3
+_INVALID_HANDLE = HANDLE(-1).value
+_PIPE_CLOSED = (109, 233)  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+_PROBE_OUTPUT_BYTES = 256 * 1024
+
+
+class _StartupInfo(C.Structure):
+    _fields_ = [
+        ("cb", DWORD), ("lpReserved", C.c_wchar_p), ("lpDesktop", C.c_wchar_p),
+        ("lpTitle", C.c_wchar_p), ("dwX", DWORD), ("dwY", DWORD), ("dwXSize", DWORD),
+        ("dwYSize", DWORD), ("dwXCountChars", DWORD), ("dwYCountChars", DWORD),
+        ("dwFillAttribute", DWORD), ("dwFlags", DWORD), ("wShowWindow", WORD),
+        ("cbReserved2", WORD), ("lpReserved2", _PTR), ("hStdInput", HANDLE),
+        ("hStdOutput", HANDLE), ("hStdError", HANDLE),
+    ]
+
+
+class _StartupInfoEx(C.Structure):
+    _fields_ = [("startup", _StartupInfo), ("attributes", _PTR)]
+
+
+class _ProcessInfo(C.Structure):
+    _fields_ = [("hProcess", HANDLE), ("hThread", HANDLE), ("pid", DWORD), ("tid", DWORD)]
+
+
+class _BasicLimits(C.Structure):
+    _fields_ = [
+        ("per_process_time", C.c_int64), ("per_job_time", C.c_int64), ("flags", DWORD),
+        ("min_working_set", SIZE_T), ("max_working_set", SIZE_T), ("active_limit", DWORD),
+        ("affinity", SIZE_T), ("priority", DWORD), ("scheduling_class", DWORD),
+    ]
+
+
+class _ExtendedLimits(C.Structure):
+    _fields_ = [
+        ("basic", _BasicLimits), ("io_counters", C.c_uint64 * 6),
+        ("process_memory", SIZE_T), ("job_memory", SIZE_T),
+        ("peak_process_memory", SIZE_T), ("peak_job_memory", SIZE_T),
+    ]
+
+
+class _BasicAccounting(C.Structure):
+    _fields_ = [
+        ("total_user", C.c_int64), ("total_kernel", C.c_int64),
+        ("period_user", C.c_int64), ("period_kernel", C.c_int64),
+        ("faults", DWORD), ("total", DWORD), ("active", DWORD), ("terminated", DWORD),
+    ]
+
+
+class _FileTime(C.Structure):
+    _fields_ = [("low", DWORD), ("high", DWORD)]
+
+
+class _SecurityAttributes(C.Structure):
+    _fields_ = [("length", DWORD), ("descriptor", _PTR), ("inherit", BOOL)]
+
+
+def _command(argv: tuple[str, ...], cwd: Path) -> tuple[str, str, str]:
+    if not isinstance(argv, tuple) or not argv or any(not isinstance(a, str) or "\0" in a for a in argv):
+        raise ValueError("Expected a nonempty tuple of literal Windows arguments")
+    image = PureWindowsPath(argv[0])
+    directory = PureWindowsPath(cwd)
+    # No relative/drive-relative, UNC, device namespaces, alternate streams,
+    # dot-dot, or Win32 trimming aliases. Caller validates the real directory.
+    for path in (image, directory):
+        if (not path.is_absolute() or len(path.drive) != 2 or not path.drive[0].isascii()
+                or not path.drive[0].isalpha() or any(
+                    not part or part.endswith((".", " ")) or any(c in '<>:"|?*' or ord(c) < 32 for c in part)
+                    for part in path.parts[1:]
+                )):
+            raise ValueError("Expected a fully qualified local Windows path")
+    # PureWindowsPath equality is case insensitive, but NTFS directories
+    # can opt into case sensitivity. Match the verified directory literally.
+    if image.suffix.lower() != ".exe" or image.parent.parts != directory.parts:
+        raise ValueError("Windows executable must be an .exe in the verified working directory")
+    command = subprocess.list2cmdline(argv)
+    if len(command.encode("utf-16-le")) // 2 >= 32767:
+        raise ValueError("Windows command line exceeds the UTF-16 limit")
+    return argv[0], command, str(cwd)
+
+
+def _environment(windows_dir: str, system_dir: str) -> str:
+    # Explicit Unicode block, sorted case-insensitively; no ambient PATH,
+    # search override, PYTHON*, engine settings, or parent credentials.
+    return f"PATH={system_dir}\0SystemRoot={windows_dir}\0WINDIR={windows_dir}\0\0"
+
+
+def _error(operation: str, code: int | None = None) -> OSError:
+    if code is None:
+        code = C.get_last_error()
+    return OSError(code, f"{operation} failed (Win32 {code})", None, code)
+
+
+def _check(result, operation):
+    if not result:
+        raise _error(operation)
+    return result
+
+
+def _bind(dll, name, result, *arguments):
+    fn = getattr(dll, name)
+    fn.restype = result
+    fn.argtypes = arguments
+    return fn
+
+
+class _Win32:
+    def __init__(self):
+        kernel = C.WinDLL("kernel32", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        for name, result, *args in (
+            ("CreateJobObjectW", HANDLE, _PTR, C.c_wchar_p),
+            ("SetInformationJobObject", BOOL, HANDLE, DWORD, _PTR, DWORD),
+            ("QueryInformationJobObject", BOOL, HANDLE, DWORD, _PTR, DWORD, C.POINTER(DWORD)),
+            ("IsProcessInJob", BOOL, HANDLE, HANDLE, C.POINTER(BOOL)),
+            ("InitializeProcThreadAttributeList", BOOL, _PTR, DWORD, DWORD, C.POINTER(SIZE_T)),
+            ("UpdateProcThreadAttribute", BOOL, _PTR, DWORD, SIZE_T, _PTR, SIZE_T, _PTR, _PTR),
+            ("DeleteProcThreadAttributeList", None, _PTR),
+            ("CreateProcessW", BOOL, C.c_wchar_p, C.POINTER(C.c_wchar), _PTR, _PTR, BOOL, DWORD,
+             _PTR, C.c_wchar_p, C.POINTER(_StartupInfoEx), C.POINTER(_ProcessInfo)),
+            ("GetProcessId", DWORD, HANDLE),
+            ("GetProcessTimes", BOOL, HANDLE, *(C.POINTER(_FileTime),) * 4),
+            ("ResumeThread", DWORD, HANDLE),
+            ("WaitForSingleObject", DWORD, HANDLE, DWORD),
+            ("TerminateProcess", BOOL, HANDLE, DWORD),
+            ("TerminateJobObject", BOOL, HANDLE, DWORD),
+            ("CloseHandle", BOOL, HANDLE),
+            ("GetDllDirectoryW", DWORD, DWORD, C.POINTER(C.c_wchar)),
+            ("GetSystemWindowsDirectoryW", DWORD, C.POINTER(C.c_wchar), DWORD),
+            ("GetSystemDirectoryW", DWORD, C.POINTER(C.c_wchar), DWORD),
+            ("CreatePipe", BOOL, C.POINTER(HANDLE), C.POINTER(HANDLE), C.POINTER(_SecurityAttributes), DWORD),
+            ("SetHandleInformation", BOOL, HANDLE, DWORD, DWORD),
+            ("CreateFileW", HANDLE, C.c_wchar_p, DWORD, DWORD, C.POINTER(_SecurityAttributes), DWORD, DWORD, HANDLE),
+            ("PeekNamedPipe", BOOL, HANDLE, _PTR, DWORD, _PTR, C.POINTER(DWORD), _PTR),
+            ("ReadFile", BOOL, HANDLE, _PTR, DWORD, C.POINTER(DWORD), _PTR),
+            ("GetExitCodeProcess", BOOL, HANDLE, C.POINTER(DWORD)),
+        ):
+            setattr(self, name, _bind(kernel, name, result, *args))
+
+    def child_environment(self):
+        # PyInstaller modifies the process-wide SetDllDirectory setting; Windows
+        # propagates the nonempty search override into child startup. Never reset
+        # and restore it around a launch on dashboard threads. For Part 3 use an
+        # isolated native launcher that resets SetDllDirectoryW(NULL) before
+        # launching any engine, and verify the child's loaded DLL paths.
+        C.set_last_error(0)
+        dll_dir = C.create_unicode_buffer(1)
+        if self.GetDllDirectoryW(len(dll_dir), dll_dir) or C.get_last_error():
+            raise OSError("Unverified Windows DLL search override; engine launch disabled")
+        directories = []
+        for fn in (self.GetSystemWindowsDirectoryW, self.GetSystemDirectoryW):
+            buffer = C.create_unicode_buffer(32768)
+            size = fn(buffer, len(buffer))
+            if not size or size >= len(buffer):
+                raise _error(fn.__name__)
+            directories.append(buffer.value)
+        return C.create_unicode_buffer(_environment(*directories))
+
+    @contextmanager
+    def startup_attributes(self, job, handles):
+        attributes = [(_PROC_THREAD_ATTRIBUTE_JOB_LIST, (HANDLE * 1)(job))]
+        if handles:
+            attributes.append((_PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (HANDLE * len(handles))(*handles)))
+        size = SIZE_T()
+        self.InitializeProcThreadAttributeList(None, len(attributes), 0, C.byref(size))
+        if not size.value:
+            raise _error("InitializeProcThreadAttributeList")
+        storage = C.create_string_buffer(size.value)
+        _check(self.InitializeProcThreadAttributeList(storage, len(attributes), 0, C.byref(size)),
+               "InitializeProcThreadAttributeList")
+        try:
+            for attribute, values in attributes:
+                _check(self.UpdateProcThreadAttribute(storage, 0, attribute, values, C.sizeof(values), None, None),
+                       "UpdateProcThreadAttribute")
+            yield C.cast(storage, _PTR)
+        finally:
+            self.DeleteProcThreadAttributeList(storage)
+
+    def creation_time(self, process):
+        creation, exit_time, kernel, user = (_FileTime() for _ in range(4))
+        _check(self.GetProcessTimes(process, C.byref(creation), C.byref(exit_time),
+                                    C.byref(kernel), C.byref(user)), "GetProcessTimes")
+        return (creation.high << 32) | creation.low
+
+    def active_processes(self, job):
+        info = _BasicAccounting()
+        _check(self.QueryInformationJobObject(job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                                             C.byref(info), C.sizeof(info), None),
+               "QueryInformationJobObject")
+        return info.active
+
+    def exit_code(self, process):
+        code = DWORD()
+        _check(self.GetExitCodeProcess(process, C.byref(code)), "GetExitCodeProcess")
+        return code.value
+
+    @contextmanager
+    def capture_pipe(self):
+        read, write = HANDLE(), HANDLE()
+        security = _SecurityAttributes(C.sizeof(_SecurityAttributes), None, True)
+        _check(self.CreatePipe(C.byref(read), C.byref(write), None, 0), "CreatePipe")
+        try:
+            # HANDLE_LIST limits what our child inherits. As with Popen's
+            # handle_list, other threads must not use blanket inheritance.
+            # Neither the Job nor process/reader handles are inheritable.
+            with ExitStack() as startup_handles:
+                startup_handles.callback(self.CloseHandle, write)
+                _check(self.SetHandleInformation(write, _HANDLE_FLAG_INHERIT, _HANDLE_FLAG_INHERIT),
+                       "SetHandleInformation")
+                nul = self.CreateFileW("NUL", _GENERIC_READ, _FILE_SHARE_READ_WRITE,
+                                       C.byref(security), _OPEN_EXISTING, 0, None)
+                if not nul or nul == _INVALID_HANDLE:
+                    raise _error("CreateFileW(NUL)")
+                startup_handles.callback(self.CloseHandle, nul)
+                yield read.value, (nul, write.value), startup_handles.close
+        finally:
+            self.CloseHandle(read)
+
+    def read_available(self, pipe, limit):
+        available = DWORD()
+        if not self.PeekNamedPipe(pipe, None, 0, None, C.byref(available), None):
+            code = C.get_last_error()
+            if code in _PIPE_CLOSED:
+                return b""
+            raise _error("PeekNamedPipe", code)
+        if not available.value:
+            return b""
+        size = min(available.value, limit, 16384)
+        buffer, read = C.create_string_buffer(size), DWORD()
+        if not self.ReadFile(pipe, buffer, size, C.byref(read), None):
+            code = C.get_last_error()
+            if code in _PIPE_CLOSED:
+                return b""
+            raise _error("ReadFile", code)
+        return buffer[:read.value]
+
+    def wait(self, process, ms=0):
+        result = self.WaitForSingleObject(process, ms)
+        if result == _WAIT_OBJECT_0:
+            return True
+        if result == _WAIT_TIMEOUT:
+            return False
+        raise _error("WaitForSingleObject")
+
+
+@lru_cache(maxsize=1)
+def _api():
+    if os.name != "nt":
+        raise OSError("Windows process management requires native Windows")
+    return _Win32()
+
+
+def _valid_port(port):
+    return type(port) is int and 1 <= port <= 65535
+
+
+_LOOPBACK = "127.0.0.1"
+_LISTEN = 2
+_ESTABLISHED = 5
+_INSUFFICIENT_BUFFER = 122
+_TCP_TABLE_OWNER_PID_ALL = 5
+_MAX_TABLE_BYTES = 4 * 1024 * 1024
+_IPV4_ROW = struct.Struct("<I4s2s2x4s2s2xI")
+_IPV6_ROW = struct.Struct("<16s4x2s2x16s4x2s2xII")
+_WIN_AF = {socket.AF_INET: 2, socket.AF_INET6: 23}
+
+
+@dataclass(frozen=True, slots=True)
+class _TcpRow:
+    state: int
+    local: tuple[str, int]
+    remote: tuple[str, int]
+    pid: int
+
+
+def _read_rows(table: bytes, family: int):
+    ipv4 = family == socket.AF_INET
+    layout = _IPV4_ROW if ipv4 else _IPV6_ROW
+    if len(table) < 4:
+        raise OSError("Missing Windows TCP table header")
+    count, = struct.unpack_from("<I", table)
+    end = 4 + count * layout.size
+    if end > len(table):
+        raise OSError("Truncated Windows TCP table")
+    for row in layout.iter_unpack(memoryview(table)[4:end]):
+        if ipv4:
+            state, local, lport, remote, rport, pid = row
+        else:
+            local, lport, remote, rport, state, pid = row
+        yield _TcpRow(state, (socket.inet_ntop(family, local), int.from_bytes(lport, "big")),
+                      (socket.inet_ntop(family, remote), int.from_bytes(rport, "big")), pid)
+
+
+@lru_cache(maxsize=1)
+def _get_tcp_table():
+    if os.name != "nt":
+        raise OSError("Windows TCP attribution requires native Windows")
+    dll = C.WinDLL("iphlpapi", use_last_error=True, winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+    return _bind(dll, "GetExtendedTcpTable", DWORD, _PTR, C.POINTER(DWORD), BOOL, DWORD, DWORD, DWORD)
+
+
+def _tcp_table(family):
+    get_table = _get_tcp_table()
+    args = (False, _WIN_AF[family], _TCP_TABLE_OWNER_PID_ALL, 0)
+    size = DWORD()
+    code = get_table(None, C.byref(size), *args)
+    for _ in range(4):
+        if code != _INSUFFICIENT_BUFFER or not 4 <= size.value <= _MAX_TABLE_BYTES:
+            break
+        capacity = size.value
+        buffer = C.create_string_buffer(capacity)
+        code = get_table(buffer, C.byref(size), *args)
+        if code == 0 and 4 <= size.value <= capacity:
+            return _read_rows(buffer[:size.value], family)
+    raise _error("GetExtendedTcpTable", code)
+
+
+def _mapped(address):
+    return ipaddress.IPv6Address(address).ipv4_mapped
+
+
+def _overlapping_listeners(rows, family, port):
+    for row in rows:
+        address, candidate = row.local
+        if row.state != _LISTEN or candidate != port:
+            continue
+        if family == socket.AF_INET:
+            if address in (_LOOPBACK, "0.0.0.0"):
+                yield row
+        # Tables do not expose IPV6_V6ONLY. Treat :: as overlapping even if
+        # a particular socket is IPv6-only; include IPv4-mapped rows too.
+        elif address == "::" or str(_mapped(address)) in (_LOOPBACK, "0.0.0.0"):
+            yield row
+
+
+def _owns_listener(rows4, rows6, port, pid):
+    listeners = list(_overlapping_listeners(rows4, socket.AF_INET, port))
+    return (len(listeners) == 1 and listeners[0].local == (_LOOPBACK, port)
+            and listeners[0].pid == pid and not any(_overlapping_listeners(rows6, socket.AF_INET6, port)))
+
+
+def port_available(port: int) -> bool:
+    """Check a temporary exclusive bind and metadata without contacting anyone.
+
+    Availability is not a reservation after the temporary socket closes.
+    """
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    if exclusive is None or not _valid_port(port):
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP) as candidate:
+            candidate.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            candidate.bind((_LOOPBACK, port))
+            return all(not any(_overlapping_listeners(_tcp_table(family), family, port)) for family in _WIN_AF)
+    except OSError:
+        return False
+
+
+class LaunchCleanupError(OSError):
+    """Launch failed and cleanup could not be confirmed; retry using .process."""
+
+    def __init__(self, process):
+        super().__init__("Windows process cleanup could not be confirmed")
+        self.process = process
+
+
+class WindowsProcess:
+    def __init__(self, api, job, process, pid):
+        self.pid = pid
+        self._api = api
+        self._job = job
+        self._process = process
+        self._creation: int | None = None
+        self._in_job = False
+        self._stopping = False
+        self._settled = False
+        self._abandoned = False
+        self._lock = threading.RLock()
+
+    def _live_identity(self) -> bool:
+        return bool(
+            self._job and self._process and self._in_job and self._creation and not self._stopping
+            and not self._api.wait(self._process)
+            and self._api.GetProcessId(self._process) == self.pid
+            and self._api.creation_time(self._process) == self._creation
+            and not self._api.wait(self._process)
+        )
+
+    def alive(self) -> bool:
+        with self._lock:
+            try:
+                return self._live_identity()
+            except OSError:
+                return False
+
+    def owns_listener(self, port: int) -> bool:
+        if not _valid_port(port):
+            return False
+        with self._lock:
+            try:
+                return (self._live_identity()
+                        and _owns_listener(_tcp_table(socket.AF_INET), _tcp_table(socket.AF_INET6), port, self.pid)
+                        and self._live_identity())
+            except OSError:
+                return False
+
+    def owns_connection(self, peer: socket.socket) -> bool:
+        """Check the server half of this connected IPv4 loopback *client* socket."""
+        with self._lock:
+            try:
+                if (not self._live_identity() or peer.family != socket.AF_INET
+                        or peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                        or peer.proto not in (0, socket.IPPROTO_TCP)):
+                    return False
+                client = peer.getsockname()
+                server = peer.getpeername()
+                if (client[0] != _LOOPBACK or server[0] != _LOOPBACK
+                        or not _valid_port(client[1]) or not _valid_port(server[1]) or client == server):
+                    return False
+                rows4 = [r for r in _tcp_table(socket.AF_INET) if r.local[1] == server[1]]
+                rows6 = [r for r in _tcp_table(socket.AF_INET6) if r.local[1] == server[1]]
+                if not _owns_listener(rows4, rows6, server[1], self.pid):
+                    return False
+                matches = [r for r in rows4 if r.local == server and r.remote == client]
+                if len(matches) != 1 or matches[0].state != _ESTABLISHED or matches[0].pid != self.pid:
+                    return False
+                if any(r.remote[1] == client[1] and str(_mapped(r.local[0])) == server[0]
+                       and str(_mapped(r.remote[0])) == client[0] for r in rows6):
+                    return False
+                return peer.getsockname() == client and peer.getpeername() == server and self._live_identity()
+            except OSError:
+                return False
+
+    def _close_handles(self):
+        # Close Job first so explicit abandonment also requests kill-on-close.
+        for attr in ("_job", "_process"):
+            handle = getattr(self, attr)
+            if handle:
+                _check(self._api.CloseHandle(handle), "CloseHandle")
+                setattr(self, attr, None)
+
+    def close(self) -> None:
+        """Release the handles without confirming exit; shutdown fallback only."""
+        with self._lock:
+            self._stopping = True
+            self._abandoned = not self._settled
+            self._close_handles()
+
+    def _wait_empty(self, deadline: float) -> None:
+        while True:
+            active = self._api.active_processes(self._job)
+            if active == 0 and (not self._process or self._api.wait(self._process)):
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Windows Job did not settle before the deadline")
+            time.sleep(min(0.02, remaining))
+
+    def stop(self) -> None:
+        """Terminate the owned tree and confirm zero active processes or raise.
+
+        On failure the Job remains held for retry. This never uses a PID.
+        """
+        with self._lock:
+            if self._abandoned:
+                raise OSError("Windows process authority was released without confirming exit")
+            self._stopping = True
+            if not self._settled:
+                deadline = time.monotonic() + _STOP_SECONDS
+                if self._process and not self._in_job and not self._api.wait(self._process):
+                    # Startup verification failed; the original root is still
+                    # suspended. Use its own handle, never resolve its PID.
+                    if not self._api.TerminateProcess(self._process, 1):
+                        error = _error("TerminateProcess")
+                        if not self._api.wait(self._process):
+                            raise error
+                if self._api.active_processes(self._job):
+                    _check(self._api.TerminateJobObject(self._job, 1), "TerminateJobObject")
+                self._wait_empty(deadline)
+                self._settled = True
+            self._close_handles()
+
+
+def _require_source_dashboard():
+    if getattr(sys, "frozen", False):
+        raise OSError("Windows engine launch from a frozen dashboard is not yet supported")
+
+
+def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
+    _require_source_dashboard()
+    application, command, directory = _command(argv, cwd)
+    api = _api()
+    environment = api.child_environment()
+    job = _check(api.CreateJobObjectW(None, None), "CreateJobObjectW")
+    info = _ProcessInfo()
+    process = None
+    try:
+        limits = _ExtendedLimits()
+        limits.basic.flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _check(api.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                                           C.byref(limits), C.sizeof(limits)), "SetInformationJobObject")
+        startup = _StartupInfoEx()
+        startup.startup.cb = C.sizeof(startup)
+        if stdio:
+            startup.startup.dwFlags = _STARTF_USESTDHANDLES
+            startup.startup.hStdInput = stdio[0]
+            startup.startup.hStdOutput = startup.startup.hStdError = stdio[1]
+        with api.startup_attributes(job, stdio) as attributes:
+            startup.attributes = attributes
+            # Assign the suspended child at creation (Windows 10+ Job-list
+            # attribute). A separate AssignProcessToJobObject after creation
+            # leaves a suspended orphan if the dashboard dies in that gap.
+            _check(api.CreateProcessW(application, C.create_unicode_buffer(command), None, None,
+                                      bool(stdio), _CREATE_SUSPENDED | _CREATE_NO_WINDOW
+                                      | _CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT,
+                                      environment, directory, C.byref(startup), C.byref(info)),
+                   "CreateProcessW with Job assignment")
+        process = WindowsProcess(api, job, info.hProcess, info.pid)
+        member = BOOL()
+        _check(api.IsProcessInJob(info.hProcess, job, C.byref(member)), "IsProcessInJob")
+        if not member.value:
+            raise OSError("Windows process is not in its launch Job")
+        process._in_job = True
+        process._creation = api.creation_time(info.hProcess)
+        if api.GetProcessId(info.hProcess) != process.pid or not process._creation:
+            raise OSError("Windows process identity could not be established")
+        previous = api.ResumeThread(info.hThread)
+        if previous == 0xFFFFFFFF:
+            raise _error("ResumeThread")
+        if previous != 1:
+            raise OSError("Unexpected suspend count for Windows launch thread")
+        return process
+    except BaseException:
+        if process is None:
+            # If CreateProcessW succeeded but an exception interrupted Python
+            # before publication, the Job still contains the suspended root.
+            process = WindowsProcess(api, job, info.hProcess, info.pid)
+        try:
+            process.stop()
+        except OSError as cleanup_error:
+            raise LaunchCleanupError(process) from cleanup_error
+        raise
+    finally:
+        if info.hThread:
+            api.CloseHandle(info.hThread)
+
+
+def launch(argv: tuple[str, ...], cwd: Path) -> WindowsProcess:
+    """Start a verified executable with literal argv in its own Win32 Job."""
+    return _start(argv, cwd)
+
+
+def probe(argv: tuple[str, ...], cwd: Path, timeout: float = 6) -> str:
+    """Run an explicit probe; return merged UTF-8 stdout/stderr on exit code 0.
+
+    Output is capped at 256 KiB. Timeout, overflow, and nonzero exit all raise;
+    Job settlement can take up to an additional five seconds on exit/failure.
+    """
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Windows probe timeout must be positive and finite")
+    _require_source_dashboard()
+    api = _api()
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+
+    def read_chunk(pipe):
+        data = api.read_available(pipe, _PROBE_OUTPUT_BYTES - len(output) + 1)
+        output.extend(data)
+        if len(output) > _PROBE_OUTPUT_BYTES:
+            raise OSError("Windows probe exceeded its output limit")
+        return bool(data)
+
+    with api.capture_pipe() as (pipe, stdio, release_startup_handles):
+        process = _start(argv, cwd, stdio=stdio)
+        try:
+            release_startup_handles()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Windows probe timed out")
+                if api.wait(process._process):
+                    exit_code = api.exit_code(process._process)
+                    break
+                if not read_chunk(pipe):
+                    time.sleep(min(0.01, remaining))
+        finally:
+            try:
+                process.stop()
+            except OSError as error:
+                raise LaunchCleanupError(process) from error
+        if exit_code:
+            raise OSError(f"Windows probe failed with exit code {exit_code}")
+        while read_chunk(pipe):
+            pass  # no writers in the Job remain; drain buffered bytes only
+    return output.decode("utf-8", errors="replace")
