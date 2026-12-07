@@ -137,12 +137,6 @@ begin
     ReportBlocked(Reason);
 end;
 
-function InitializeUninstall: Boolean;
-begin
-  { Same interlock as Setup and the launcher; never force-close an app process. }
-  Result := ReservePackageGate;
-end;
-
 function SafePath(const Path: String): Boolean;
 var
   Current, Parent: String;
@@ -188,6 +182,22 @@ begin
     FindClose(Entry);
   end;
   Result := True;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  PrivateDir: String;
+begin
+  { Check only after reserving the same interlock as Setup and the launcher. }
+  Result := ReservePackageGate;
+  if not Result then
+    exit;
+  PrivateDir := ExpandConstant('{app}\_internal');
+  Result := SafePath(PrivateDir) and SafePath(ExpandConstant('{app}\LMDash.exe')) and
+    (not DirExists(PrivateDir) or CheckPrivateTree(PrivateDir));
+  if not Result then
+    ReportBlocked('LMDash program files contain a linked or unreadable folder. ' +
+      'Restore the original install folder before uninstalling. No files were removed.');
 end;
 
 function Overlaps(const A, B: String): Boolean;

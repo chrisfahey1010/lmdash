@@ -254,6 +254,22 @@ class Rehearsal:
         assert set(Path(p).suffix for p in files) == {'.js', '.css', '.svg', '.html'}
         return files
 
+    def reject_linked_uninstall(self):
+        target = self.cwd / 'Outside install'
+        target.mkdir()
+        canary = target / 'keep.txt'
+        canary.write_bytes(b'not installed by LMDash')
+        link = self.install / '_internal' / 'fixture-junction'
+        cmd = self.system / 'System32/cmd.exe'
+        subprocess.run([str(cmd), '/d', '/c', 'mklink', '/J', str(link), str(target)],
+                       cwd=self.cwd, env=self.env, check=True, timeout=15)
+        try:
+            self.remove(succeeds=False)
+            assert canary.read_bytes() == b'not installed by LMDash'
+            assert self.exe.is_file() and link.is_dir()
+        finally:
+            link.rmdir()  # Windows removes the junction, not its target.
+
     @contextmanager
     def launch(self):
         with subprocess.Popen([str(self.exe)], cwd=self.cwd, env=self.env) as child:
@@ -473,6 +489,7 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
                     assert_settled(new_port, tracked)
         lab.apply(setup)
         lab.check_payload(expected)
+        lab.reject_linked_uninstall()
         lab.remove()
         assert_retained(lab, retained)
         lab.apply(setup)

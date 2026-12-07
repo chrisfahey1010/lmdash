@@ -211,6 +211,13 @@ def test_freeze_recipe_builds_one_directory_without_optional_runtimes():
     assert "'windows-build.json'" in text
 
 
+def test_uninstall_checks_links_before_deleting_program_files():
+    text = (ROOT / 'packaging/windows/LMDash.iss').read_text(encoding='utf-8')
+    uninstall = text.split('function InitializeUninstall: Boolean;', 1)[1].split('\nend;', 1)[0]
+    assert uninstall.index('ReservePackageGate') < uninstall.index('SafePath(PrivateDir)')
+    assert 'CheckPrivateTree(PrivateDir)' in uninstall
+
+
 def test_wheel_review_inventory_matches_pypi_lock():
     tool = builder()
     pins = tool.locked_wheels((ROOT / 'uv.lock').read_bytes())
