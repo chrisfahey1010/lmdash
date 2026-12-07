@@ -372,6 +372,20 @@ def test_installed_log_contains_only_fixed_events_and_rejects_an_aliased_file(tm
         assert 'browser' not in alias.read_text(encoding='utf-8')
 
 
+def test_tray_initialization_failure_shows_actionable_error(launcher, monkeypatch):
+    from lmdash import windows_tray
+
+    def broken_tray(*_):
+        raise OSError('private exception detail')
+
+    messages = []
+    monkeypatch.setattr(windows_tray, 'WindowsTray', broken_tray)
+    monkeypatch.setattr(launcher, 'show_tray_startup_error', messages.append, raising=False)
+    assert launcher.main() == 1
+    assert len(messages) == 1 and 'Restart Windows Explorer' in messages[0]
+    assert 'private exception detail' not in messages[0]
+
+
 def test_assembled_installed_api_serves_ui_and_shuts_down(launcher, tmp_path):
     import tomllib
 

@@ -15,6 +15,7 @@ _EXCLUSIVE = 1
 _LOG = r'%LOCALAPPDATA%\LMDash\Profile\logs\dashboard.log'
 _BROWSER_ERROR = f'Could not open your browser. Open {URL} manually. Log: {_LOG}'
 _DASHBOARD_ERROR = f'The installed dashboard could not run. Check {_LOG}, or reinstall LMDash.'
+_TRAY_ERROR = 'The LMDash tray could not open. Restart Windows Explorer and reopen LMDash.'
 
 
 class LauncherError(RuntimeError):
@@ -84,7 +85,7 @@ def run_session(desktop, listener, serve, log):
         desktop.run(poll, stopping.set, open_page)
     except OSError:
         log('tray_failed')
-        raise LauncherError('The LMDash tray could not open. Restart Windows Explorer and reopen LMDash.') from None
+        raise LauncherError(_TRAY_ERROR) from None
     finally:
         stopping.set()
         thread.join()
@@ -165,12 +166,26 @@ def serve_installed(profile, ui, listener, ready, stopping, *, server=serve_sock
         _finish_run(runs, assets)
 
 
-def main():
-    from lmdash.windows_process import prepare_frozen_launcher
-    from lmdash.windows_profile import open_profile
-    from lmdash.windows_tray import WindowsTray
+def show_tray_startup_error(message):
+    # This error path must not depend on a successfully initialized tray.
+    import ctypes as C
+    from ctypes import wintypes as W
 
-    desktop = WindowsTray(TRAY_CLASS, URL)
+    box = C.WinDLL('user32.dll', winmode=0x00000800).MessageBoxW  # LOAD_LIBRARY_SEARCH_SYSTEM32
+    box.argtypes, box.restype = (W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT), C.c_int
+    box(None, message, 'LMDash', 0x30)  # MB_ICONWARNING | MB_OK
+
+
+def main():
+    try:
+        from lmdash.windows_process import prepare_frozen_launcher
+        from lmdash.windows_profile import open_profile
+        from lmdash.windows_tray import WindowsTray
+
+        desktop = WindowsTray(TRAY_CLASS, URL)
+    except Exception:
+        show_tray_startup_error(_TRAY_ERROR)
+        return 1
 
     def locate_ui():
         ui = bundle_ui()

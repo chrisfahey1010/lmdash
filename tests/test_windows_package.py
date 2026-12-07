@@ -510,7 +510,8 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
         new_ui = lab.check_payload(expected)
         assert_retained(lab, retained)
         if old:
-            lab.apply(old_setup, succeeds=False, reason='cannot replace the newer or different LMDash build')
+            downgrade_denial = 'cannot replace the newer or different LMDash build'
+            lab.apply(old_setup, succeeds=False, reason=downgrade_denial)
             lab.check_payload(expected)
             lab.check_registered()
             # Qualify the new executable too, not just the predecessor that
@@ -535,6 +536,12 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
         lab.reject_linked_uninstall()
         lab.remove()
         assert_retained(lab, retained)
+        if old:
+            # Uninstall must not erase the downgrade floor that protects the
+            # retained profile. Check the exact denial after PackageGate frees.
+            lab.apply(old_setup, succeeds=False, reason=downgrade_denial)
+            assert registration() is None and not lab.exe.exists()
+            assert_retained(lab, retained)
         lab.apply(setup)
         lab.check_registered()
         with lab.launch() as child:
@@ -546,7 +553,8 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             lab.quit(child)
         print('Exact setup: app-only install, package interlock, isolated runtime, real inference, Quit, reinstall and retained profile.')
         if old:
-            print(f"Two-source install upgrade and downgrade refusal: {old[1]['source_revision']} -> {expected[1]['source_revision']}")
+            print(f"Two-source upgrade, preset retention and downgrade refusal before/after uninstall: "
+                  f"{old[1]['source_revision']} -> {expected[1]['source_revision']}")
         else:
             print('Two-source upgrade not exercised: no prior installer was provided.')
     finally:
