@@ -104,16 +104,17 @@ def modules(pid):
         if C.get_last_error() != 24 or monotonic() >= end:  # ERROR_BAD_LENGTH if DLL list changes
             raise C.WinError(C.get_last_error())
         sleep(.02)
-    result = {}
+    result = set()
     try:
         entry = ModuleEntry()
         entry.size = C.sizeof(entry)
         if not first(handle, C.byref(entry)):
             raise C.WinError(C.get_last_error())
         while True:
-            name = entry.name.lower()
-            assert name not in result, name
-            result[name] = Path(entry.path)
+            # Windows can map a system DLL and a private DLL with the same
+            # basename in one process (the frozen dashboard does for UCRT).
+            # Keep every distinct path rather than overriding by basename.
+            result.add((entry.name.lower(), Path(entry.path)))
             if not nxt(handle, C.byref(entry)):
                 assert C.get_last_error() == 18  # ERROR_NO_MORE_FILES
                 return result
@@ -330,7 +331,7 @@ class Rehearsal:
                 assert headers.get_content_type() in {'text/javascript', 'application/javascript'}
         dlls = modules(child.pid)
         for prefix in ('pydantic_core', '_sqlite3'):
-            candidates = [path for name, path in dlls.items() if prefix in name and name.endswith('.pyd')]
+            candidates = [path for name, path in dlls if prefix in name and name.endswith('.pyd')]
             assert len(candidates) == 1 and candidates[0].is_relative_to(self.install / '_internal'), dlls
 
 
@@ -345,16 +346,18 @@ def audit_engine_modules(port, directory, system):
     rows = listeners_on(port)
     assert len(rows) == 1
     paths = modules(rows[0].pid)
-    local = {name for name, path in paths.items() if path.parent == directory}
+    local = {name for name, path in paths if path.parent == directory}
     assert {'llama-server.exe', 'ggml.dll', 'ggml-base.dll', 'llama.dll', 'libomp.dll'} <= local, paths
     assert any(name.startswith('ggml-cpu-') for name in local), paths
-    for name in local:
-        assert name in _INSTALLED_ZIP_NAMES and digest(paths[name]) == _ZIP_MEMBERS[name][1]
-    for name, path in paths.items():
-        if name not in local:
-            assert path.is_relative_to(system / 'System32') or path.is_relative_to(system / 'WinSxS'), (name, path)
     vc = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
-    assert vc <= paths.keys() and all(paths[name].parent == system / 'System32' for name in vc), paths
+    for name, path in paths:
+        if path.parent == directory:
+            assert name in _INSTALLED_ZIP_NAMES and digest(path) == _ZIP_MEMBERS[name][1]
+        else:
+            assert path.is_relative_to(system / 'System32') or path.is_relative_to(system / 'WinSxS'), (name, path)
+        if name in vc:
+            assert path.parent == system / 'System32', (name, path)
+    assert vc <= {name for name, _ in paths}, paths
     print(f'Frozen child loaded {sorted(local)} from the checked starter and the three VC DLLs from System32.')
 
 
