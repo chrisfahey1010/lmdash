@@ -86,40 +86,59 @@ def close_alerts(pid):
             post_close(hwnd)
 
 
-class ModuleEntry(C.Structure):
-    _fields_ = [('size', W.DWORD), ('module_id', W.DWORD), ('pid', W.DWORD),
-                ('global_use', W.DWORD), ('process_use', W.DWORD), ('base', C.c_void_p),
-                ('base_size', W.DWORD), ('module', W.HMODULE),
-                ('name', W.WCHAR * 256), ('path', W.WCHAR * 260)]
+def modules(pid, *roots):
+    # The loader snapshot reported a lossy path for the Unicode starter.
+    # Read the NT backing filename of each mapped image address instead.
+    query = api('kernel32', 'QueryDosDeviceW', W.DWORD, W.LPCWSTR, W.LPWSTR, W.DWORD)
+    buf = C.create_unicode_buffer(32768)
+    devices = {}
+    for drive in {root.drive.upper() for root in roots}:
+        assert re.fullmatch(r'[A-Z]:', drive), ascii(drive)
+        if not query(drive, buf, len(buf)):
+            raise C.WinError(C.get_last_error())
+        # The first entry is the active mapping; remaining ones are historical.
+        devices[drive] = buf.value + '\\'
 
-
-def modules(pid):
-    snapshot = api('kernel32', 'CreateToolhelp32Snapshot', W.HANDLE, W.DWORD, W.DWORD)
-    first = api('kernel32', 'Module32FirstW', W.BOOL, W.HANDLE, C.POINTER(ModuleEntry))
-    nxt = api('kernel32', 'Module32NextW', W.BOOL, W.HANDLE, C.POINTER(ModuleEntry))
+    open_process = api('kernel32', 'OpenProcess', W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+    enum_modules = api('kernel32', 'K32EnumProcessModulesEx', W.BOOL, W.HANDLE,
+                       C.POINTER(W.HMODULE), W.DWORD, C.POINTER(W.DWORD), W.DWORD)
+    mapped_name = api('kernel32', 'K32GetMappedFileNameW', W.DWORD, W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
     close = api('kernel32', 'CloseHandle', W.BOOL, W.HANDLE)
-    bad = C.c_void_p(-1).value
-    end = monotonic() + 3
-    while (handle := snapshot(0x00000008, pid)) == bad:
-        if C.get_last_error() != 24 or monotonic() >= end:  # ERROR_BAD_LENGTH if DLL list changes
-            raise C.WinError(C.get_last_error())
-        sleep(.02)
-    result = set()
+    handle = open_process(0x0410, False, pid)  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    if not handle:
+        raise C.WinError(C.get_last_error())
     try:
-        entry = ModuleEntry()
-        entry.size = C.sizeof(entry)
-        if not first(handle, C.byref(entry)):
-            raise C.WinError(C.get_last_error())
-        while True:
-            # Windows can map a system DLL and a private DLL with the same
-            # basename in one process (the frozen dashboard does for UCRT).
-            # Keep every distinct path rather than overriding by basename.
-            result.add((entry.name.lower(), Path(entry.path)))
-            if not nxt(handle, C.byref(entry)):
-                assert C.get_last_error() == 18  # ERROR_NO_MORE_FILES
-                return result
+        needed = W.DWORD()
+        for capacity in (256, 1024, 4096):
+            addresses = (W.HMODULE * capacity)()
+            if not enum_modules(handle, addresses, C.sizeof(addresses), C.byref(needed), 3):  # LIST_MODULES_ALL
+                raise C.WinError(C.get_last_error())
+            if 0 < needed.value <= C.sizeof(addresses):
+                break
+        else:
+            pytest.fail(f'Invalid mapped module inventory for PID {pid}: {needed.value} bytes')
+        count, remainder = divmod(needed.value, C.sizeof(W.HMODULE))
+        assert remainder == 0
+
+        # Preserve all mappings, including duplicate basenames. Resolve aliases
+        # before applying the allowlist, but keep the original name for diagnosis.
+        result = []
+        for address in addresses[:count]:
+            length = mapped_name(handle, address, buf, len(buf))
+            if not 0 < length < len(buf):
+                raise C.WinError(C.get_last_error())
+            native = buf.value
+            matches = [Path(drive + '\\' + native[len(prefix):]) for drive, prefix in devices.items()
+                       if native[:len(prefix)].casefold() == prefix.casefold()]
+            assert len(matches) == 1, (ascii(native), devices)
+            try:
+                path = matches[0].resolve(strict=True)
+            except OSError as exc:
+                raise AssertionError(f'Could not open mapped image {ascii(native)} as {ascii(str(matches[0]))}') from exc
+            result.append((path.name.lower(), path, native))
+        return result
     finally:
-        close(handle)
+        assert close(handle)
 
 
 @contextmanager
@@ -131,6 +150,16 @@ def gate():
         yield
     finally:
         assert api('kernel32', 'CloseHandle', W.BOOL, W.HANDLE)(handle)
+
+
+def package_gate_free():
+    open_mutex = api('kernel32', 'OpenMutexW', W.HANDLE, W.DWORD, W.BOOL, W.LPCWSTR)
+    handle = open_mutex(0x100000, False, GATE)  # SYNCHRONIZE, existence only
+    if not handle:
+        assert C.get_last_error() == 2  # ERROR_FILE_NOT_FOUND
+        return True
+    assert api('kernel32', 'CloseHandle', W.BOOL, W.HANDLE)(handle)
+    return False
 
 
 @contextmanager
@@ -199,7 +228,11 @@ class Rehearsal:
         # Use the genuine shortcut/Installed Apps registration in the disposable account.
         self.start_menu = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs'
 
-    def run_setup(self, executable, *, installing, succeeds=True):
+    def run_setup(self, executable, *, installing, succeeds=True, reason=None):
+        if succeeds or reason is not None:
+            # The Inno uninstaller stub can return while its temporary copy
+            # exits. Do not mistake that live mutex for a version-floor denial.
+            poll(package_gate_free, bool, 15)
         log = self.cwd / 'installer.log'
         args = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', f'/LOG={log}']
         if installing:
@@ -219,14 +252,16 @@ class Rehearsal:
                     child.kill()
                     child.wait(timeout=10)
         assert (result == 0) == succeeds, (result, log.read_text(errors='replace')[-3000:] if log.exists() else '')
+        if reason is not None:
+            assert reason in log.read_text(errors='replace')
 
-    def apply(self, installer, *, succeeds=True):
-        self.run_setup(installer, installing=True, succeeds=succeeds)
+    def apply(self, installer, *, succeeds=True, reason=None):
+        self.run_setup(installer, installing=True, succeeds=succeeds, reason=reason)
 
-    def remove(self, *, succeeds=True):
+    def remove(self, *, succeeds=True, reason=None):
         actual = registration()
         assert actual and actual[0] == self.install and actual[1].parent == self.install
-        self.run_setup(actual[1], installing=False, succeeds=succeeds)
+        self.run_setup(actual[1], installing=False, succeeds=succeeds, reason=reason)
         if succeeds:
             assert registration() is None
             assert not self.exe.exists()
@@ -265,7 +300,7 @@ class Rehearsal:
         subprocess.run([str(cmd), '/d', '/c', 'mklink', '/J', str(link), str(target)],
                        cwd=self.cwd, env=self.env, check=True, timeout=15)
         try:
-            self.remove(succeeds=False)
+            self.remove(succeeds=False, reason='LMDash program files contain a linked or unreadable folder.')
             assert canary.read_bytes() == b'not installed by LMDash'
             assert self.exe.is_file() and link.is_dir()
         finally:
@@ -329,10 +364,10 @@ class Rehearsal:
                 assert headers.get_content_type() == 'text/css'
             if route.endswith('.js'):
                 assert headers.get_content_type() in {'text/javascript', 'application/javascript'}
-        dlls = modules(child.pid)
+        dlls = modules(child.pid, self.install, self.system)
         for prefix in ('pydantic_core', '_sqlite3'):
-            candidates = [path for name, path in dlls if prefix in name and name.endswith('.pyd')]
-            assert len(candidates) == 1 and candidates[0].is_relative_to(self.install / '_internal'), dlls
+            candidates = [path for name, path, _ in dlls if prefix in name and name.endswith('.pyd')]
+            assert len(candidates) == 1 and candidates[0].is_relative_to(self.install / '_internal'), ascii(dlls)
 
 
 def settle_upgrade_context(rehearsal):
@@ -344,21 +379,26 @@ def settle_upgrade_context(rehearsal):
 
 def audit_engine_modules(port, directory, system):
     rows = listeners_on(port)
-    assert len(rows) == 1
-    paths = modules(rows[0].pid)
-    local = {name for name, path in paths if path.parent == directory}
-    assert {'llama-server.exe', 'ggml.dll', 'ggml-base.dll', 'llama.dll', 'libomp.dll'} <= local, paths
-    assert any(name.startswith('ggml-cpu-') for name in local), paths
+    assert len(rows) == 1 and rows[0].local == ('127.0.0.1', port), rows
+    directory = directory.resolve(strict=True)
+    system = system.resolve(strict=True)
+    paths = modules(rows[0].pid, directory, system)
+    assert listeners_on(port) == rows
+    local = {name for name, path, _ in paths if path.parent == directory}
+    expected = {'llama-server.exe', 'llama-server-impl.dll', 'ggml.dll', 'ggml-base.dll', 'llama.dll', 'libomp.dll'}
+    assert expected <= local, (ascii(str(directory)), ascii(paths))
+    assert any(name.startswith('ggml-cpu-') for name in local), ascii(paths)
     vc = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
-    for name, path in paths:
+    for name, path, native in paths:
+        diagnostic = ascii((str(path), native))
         if path.parent == directory:
-            assert name in _INSTALLED_ZIP_NAMES and digest(path) == _ZIP_MEMBERS[name][1]
+            assert name in _INSTALLED_ZIP_NAMES and digest(path) == _ZIP_MEMBERS[name][1], diagnostic
         else:
-            assert path.is_relative_to(system / 'System32') or path.is_relative_to(system / 'WinSxS'), (name, path)
+            assert path.is_relative_to(system / 'System32') or path.is_relative_to(system / 'WinSxS'), diagnostic
         if name in vc:
-            assert path.parent == system / 'System32', (name, path)
-    assert vc <= {name for name, _ in paths}, paths
-    print(f'Frozen child loaded {sorted(local)} from the checked starter and the three VC DLLs from System32.')
+            assert path.parent == system / 'System32', diagnostic
+    assert vc <= {name for name, _, _ in paths}, ascii(paths)
+    print(f'Frozen child loaded {sorted(local)} from {ascii(str(directory))} and all three VC DLLs from System32.')
 
 
 def assert_retained(rehearsal, snapshot):
@@ -470,7 +510,7 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
         new_ui = lab.check_payload(expected)
         assert_retained(lab, retained)
         if old:
-            lab.apply(old_setup, succeeds=False)
+            lab.apply(old_setup, succeeds=False, reason='cannot replace the newer or different LMDash build')
             lab.check_payload(expected)
             lab.check_registered()
             # Qualify the new executable too, not just the predecessor that
