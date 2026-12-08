@@ -5,6 +5,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from zipfile import ZipFile
 
 import pytest
 
@@ -100,6 +101,26 @@ def test_ci_inventory_is_not_the_default_publication_list():
     args = ('assets', '--tag', TAG, '--commit', COMMIT)
     assert checked(*args).splitlines() == PRIMARY
     assert checked(*args, '--ci').splitlines() == PRIMARY + FALLBACK
+
+
+@pytest.mark.parametrize('command', ['assets', 'release'])
+def test_paired_intent_fails_closed_without_evidence(command, tmp_path):
+    args = (command, '--tag', TAG, '--commit', COMMIT)
+    if command == 'release':
+        args += ('--repo', REPO, '--state', 'draft', '--json', tmp_path / 'release.json', '--assets', *PRIMARY)
+    result = cli(*args, '--paired-release')
+    assert result.returncode == 1 and not result.stdout
+    assert 'Paired release requires' in result.stderr
+
+
+def test_paired_options_cannot_silently_fall_back_to_independent_inventory(tmp_path):
+    args = ('assets', '--tag', TAG, '--commit', COMMIT)
+    result = cli(*args, '--paired-record', tmp_path / 'pair.json')
+    assert result.returncode == 1 and not result.stdout
+    assert 'require --paired-release' in result.stderr
+    result = cli(*args, '--paired-release', '--ci')
+    assert result.returncode == 1 and not result.stdout
+    assert 'cannot use --ci' in result.stderr
 
 
 def test_optional_tarball_requires_matching_guest_record_and_exact_files(tmp_path):
@@ -307,3 +328,264 @@ def test_mixed_release_requires_qualification_and_exact_inventory(tmp_path, wind
                        f'https://github.com/{REPO}/releases/download/untagged-deadbeef/{WINDOWS[-1]}'}]):
         response.write_text(json.dumps(release | {'assets': assets}))
         assert cli(*args, *evidence).returncode == 1
+
+
+def write_json(path, payload):
+    path.write_text(json.dumps(payload))
+    return path
+
+
+@pytest.fixture
+def paired_candidate(tmp_path, windows_candidate):
+    windows_qualification, win_manifest, windows_paths, win_record, win_run, win_options = windows_candidate
+    ui = {name: hashlib.sha256(name.encode()).hexdigest() for name in
+          ('web/dist/index.html', 'web/dist/mark.svg', 'web/dist/assets/index-abcDEF01.js',
+           'web/dist/assets/index-abcDEF02.css')}
+    write_json(windows_paths[WINDOWS[2]], win_manifest | {'files': ui})
+    write_json(win_record, windows_qualification())
+    retained = tmp_path / 'linux'
+    retained.mkdir()
+    linux_paths = {name: retained / name for name in PRIMARY + FALLBACK}
+    linux_paths[DEB].write_bytes(b'fixture .deb, not a real package')
+    linux_paths[PRIMARY[1]].write_text(f'{hashlib.sha256(linux_paths[DEB].read_bytes()).hexdigest()}  {DEB}\n')
+    write_json(linux_paths[PRIMARY[2]], dict(schema_version=1, tag=TAG, source_revision=COMMIT,
+                                             platform='ubuntu24.04-amd64',
+                                             files={'usr/lib/lmdash/' + name: digest for name, digest in ui.items()}))
+    for name in FALLBACK:
+        linux_paths[name].write_text(name)
+    linux_run = write_json(tmp_path / 'linux-run.json', dict(id=2477, run_attempt=1, head_branch=TAG,
+                           head_sha=COMMIT, event='push', status='completed', conclusion='success',
+                           path='.github/workflows/release.yml', head_repository={'full_name': REPO}))
+
+    def artifact(platform, label, run_file, paths, primary, artifact_id):
+        run = json.loads(run_file.read_text())
+        archive = tmp_path / f'{platform}-artifact.zip'
+        with ZipFile(archive, 'w') as zf:
+            for name, path in paths.items():
+                zf.write(path, name)
+        digest = 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()
+        metadata = write_json(tmp_path / f'{platform}-artifact.json', dict(
+            id=artifact_id, name=f'lmdash-{TAG}-{label}-run-{run["id"]}-attempt-{run["run_attempt"]}',
+            expired=False, digest=digest, size_in_bytes=archive.stat().st_size,
+            workflow_run=dict(id=run['id'], head_sha=COMMIT, head_branch=TAG)))
+        record = dict(run_id=run['id'], run_attempt=run['run_attempt'], artifact_id=artifact_id, installed_ui=ui.copy(),
+                      artifact_digest=digest, sha256={name: hashlib.sha256(paths[name].read_bytes()).hexdigest()
+                                                      for name in primary})
+        record['installed_manifest_sha256'] = record['sha256'][primary[2]]
+        record['modes'] = {}
+        for mode, models in (('starter', ['a']), ('workspace_cpu', ['b', 'c']), ('workspace_gpu', ['b', 'c'])):
+            gpu = mode == 'workspace_gpu'
+            model_proofs = [dict(sha256=key * 64, context=2048, completion=True,
+                                 result='passed', evidence=f'fixture {key} completion') for key in models]
+            proof = dict(kind=mode, source='physical-gpu-desktop' if gpu else 'clean-desktop', result='passed',
+                         gpu_layers='all' if gpu else '0',
+                         tag=TAG, source_revision=COMMIT, run_id=run['id'], run_attempt=run['run_attempt'],
+                         artifact_digest=digest,
+                         installer_sha256=record['sha256'][primary[0]], engine_build='llama.cpp fixture',
+                         engine_sha256={'starter': 'd', 'workspace_cpu': 'd', 'workspace_gpu': 'e'}[mode] * 64,
+                         evidence=f'fixture {platform}/{mode} run record', tester='Fixture tester',
+                         os_build='Fixture OS', models=model_proofs)
+            if gpu:
+                proof.update(backend='vulkan', device='Fixture physical device', driver='Fixture driver')
+                for model in model_proofs:
+                    model.update(offloaded_layers=8, total_layers=8, model_buffer_bytes=2048,
+                                 owned_process_activity=True, gpu_evidence='fixture PID-matched startup and activity')
+            record['modes'][mode] = proof
+        return metadata, archive, record
+
+    linux_meta, linux_zip, linux_record = artifact('linux', 'linux-amd64', linux_run, linux_paths, PRIMARY, 110)
+    win_meta, win_zip, win_record = artifact('windows', 'windows11-x64', win_run, windows_paths, WINDOWS, 111)
+    frontend = write_json(tmp_path / 'provenance.json', dict(schema_version=1, source_revision=COMMIT,
+                          node_version='22.23.4', inputs={'web/package-lock.json': 'a' * 64}, outputs=ui))
+    payload = dict(schema_version=1, kind='paired-workspace-release', tag=TAG, source_revision=COMMIT,
+                   frontend_provenance_sha256=hashlib.sha256(frontend.read_bytes()).hexdigest(),
+                   platforms={'ubuntu24.04-amd64': linux_record, 'windows11-x64': win_record})
+    pair = write_json(tmp_path / 'pair.json', payload)
+    options = ('--paired-release', '--paired-record', pair, '--frontend-provenance', frontend, '--qualified-dir', retained,
+               '--run-id', '2477', '--run-attempt', '1', '--linux-run-json', linux_run,
+               '--linux-artifact-json', linux_meta, '--linux-artifact-zip', linux_zip,
+               '--windows-artifact-json', win_meta, '--windows-artifact-zip', win_zip, *win_options)
+    return payload, pair, options, linux_paths | windows_paths
+
+
+def test_paired_inventory_requires_both_exact_tag_artifacts_not_the_optional_tarball(paired_candidate):
+    _, _, options, _ = paired_candidate
+    assert checked('assets', '--tag', TAG, '--commit', COMMIT, *options).splitlines() == PRIMARY + WINDOWS
+
+
+@pytest.mark.parametrize(('state', 'damaged'), [('draft', False), ('published', False), ('draft', True)])
+def test_paired_release_rechecks_linux_asset_metadata(tmp_path, paired_candidate, state, damaged):
+    _, _, options, paths = paired_candidate
+    entries = []
+    for name in PRIMARY + WINDOWS:
+        data = paths[name].read_bytes()
+        entries.append(dict(name=name, state='uploaded', size=len(data),
+                            digest='sha256:' + hashlib.sha256(data).hexdigest(),
+                            browser_download_url=f'https://github.com/{REPO}/releases/download/{TAG}/{name}'))
+    if damaged:
+        entries[0]['digest'] = 'sha256:' + 'a' * 64
+    response = write_json(tmp_path / 'pair-release.json', dict(id=42, tag_name=TAG, draft=state == 'draft',
+                                                             prerelease=True, assets=entries))
+    args = ('release', '--tag', TAG, '--commit', COMMIT, *options, '--repo', REPO, '--state', state,
+            '--expect-id', '42', '--json', response, '--assets', *PRIMARY, *WINDOWS)
+    if damaged:
+        result = cli(*args)
+        assert result.returncode == 1 and not result.stdout
+        assert 'asset metadata' in result.stderr
+    else:
+        assert checked(*args) == '42'
+        index = args.index('--expect-id')
+        result = cli(*args[:index], *args[index + 2:])
+        assert result.returncode == 1 and not result.stdout
+        assert 'requires the approved release ID' in result.stderr
+
+
+@pytest.mark.parametrize(('layer', 'field', 'value', 'message'), [
+    ('record', 'kind', 'ci-candidate', 'record kind'),
+    ('record', 'source_revision', 'b' * 40, 'record kind'),
+    ('record', 'tag', TAG + '.1', 'record kind'),
+    ('platforms', 'windows11-x64', None, 'both platforms'),
+    ('ubuntu', 'run_attempt', 2, 'tag run'),
+    ('windows', 'run_attempt', 1, 'tag run'),
+    ('windows', 'artifact_digest', 'sha256:' + 'b' * 64, 'artifact metadata'),
+    ('linux_run', 'event', 'workflow_dispatch', 'tag push attempt'),
+    ('linux_run', 'run_attempt', 2, 'tag push attempt'),
+    ('linux_run', 'conclusion', 'skipped', 'tag push attempt'),
+    ('linux_meta', 'expired', True, 'artifact metadata'),
+    ('linux_meta', 'name', f'lmdash-{TAG}-linux-amd64-run-2477-attempt-2', 'artifact metadata'),
+    ('linux_meta', 'workflow_run', {'id': 2480, 'head_sha': COMMIT, 'head_branch': TAG}, 'artifact metadata'),
+])
+def test_paired_rejects_wrong_record_or_attempt(paired_candidate, layer, field, value, message):
+    payload, pair, options, _ = paired_candidate
+    if layer in ('linux_run', 'linux_meta'):
+        flag = {'linux_run': '--linux-run-json', 'linux_meta': '--linux-artifact-json'}[layer]
+        path = options[options.index(flag) + 1]
+        write_json(path, json.loads(path.read_text()) | {field: value})
+    else:
+        platforms = payload['platforms']
+        obj = {'record': payload, 'platforms': platforms, 'ubuntu': platforms['ubuntu24.04-amd64'],
+               'windows': platforms['windows11-x64']}[layer]
+        if value is None:
+            del obj[field]
+        else:
+            obj[field] = value
+        write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert message in result.stderr
+
+
+def test_paired_rejects_retained_files_not_in_the_exact_artifact(paired_candidate):
+    payload, pair, options, paths = paired_candidate
+    paths[PRIMARY[2]].write_bytes(paths[PRIMARY[2]].read_bytes() + b'\n')
+    payload['platforms']['ubuntu24.04-amd64']['sha256'][PRIMARY[2]] = hashlib.sha256(paths[PRIMARY[2]].read_bytes()).hexdigest()
+    write_json(pair, payload)  # The reviewed record alone cannot substitute different bytes.
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'archive member' in result.stderr
+
+
+@pytest.mark.parametrize(('platform', 'modes'), [
+    ('windows11-x64', []), ('ubuntu24.04-amd64', ['starter']),
+    ('windows11-x64', ['starter', 'workspace_cpu']), ('ubuntu24.04-amd64', ['workspace_cpu', 'workspace_gpu']),
+])
+def test_paired_rejects_missing_mode_evidence(paired_candidate, platform, modes):
+    payload, pair, options, _ = paired_candidate
+    record = payload['platforms'][platform]
+    record['modes'] = {mode: record['modes'][mode] for mode in modes}
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'starter, workspace CPU and workspace GPU' in result.stderr
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('kind', 'workspace_cpu'), ('source', 'hosted-runner'), ('result', 'skipped'),
+    ('installer_sha256', 'f' * 64), ('engine_sha256', 'not a digest'), ('backend', 'cpu'),
+    ('device', ''), ('driver', ''), ('tag', TAG + '.1'), ('source_revision', 'b' * 40),
+    ('run_id', 2477), ('run_attempt', 1), ('artifact_digest', 'sha256:' + 'f' * 64), ('gpu_layers', '0'),
+])
+def test_paired_rejects_invalid_gpu_proof(paired_candidate, field, value):
+    payload, pair, options, _ = paired_candidate
+    payload['platforms']['windows11-x64']['modes']['workspace_gpu'][field] = value
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'windows11-x64 workspace_gpu' in result.stderr
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('result', 'skipped'), ('completion', False), ('offloaded_layers', 7), ('total_layers', 0),
+    ('model_buffer_bytes', 0), ('owned_process_activity', False), ('gpu_evidence', ''), ('sha256', 'b' * 64),
+])
+def test_paired_rejects_missing_real_completion_or_full_offload_for_either_gguf(paired_candidate, field, value):
+    payload, pair, options, _ = paired_candidate
+    payload['platforms']['ubuntu24.04-amd64']['modes']['workspace_gpu']['models'][1][field] = value
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'ubuntu24.04-amd64 workspace_gpu' in result.stderr
+
+
+def test_paired_requires_same_two_imports_on_both_platforms_and_modes(paired_candidate):
+    payload, pair, options, _ = paired_candidate
+    for mode in ('workspace_cpu', 'workspace_gpu'):
+        payload['platforms']['windows11-x64']['modes'][mode]['models'][0]['sha256'] = 'f' * 64
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'same two imported GGUFs' in result.stderr
+
+
+@pytest.mark.parametrize('layer', ['canonical digest', 'canonical source', 'installed bytes', 'installed manifest'])
+def test_paired_rejects_ui_evidence_drift(paired_candidate, layer):
+    payload, pair, options, _ = paired_candidate
+    if layer.startswith('canonical'):
+        frontend = options[options.index('--frontend-provenance') + 1]
+        write_json(frontend, json.loads(frontend.read_text()) | {'source_revision': 'b' * 40})
+        if layer == 'canonical source':
+            payload['frontend_provenance_sha256'] = hashlib.sha256(frontend.read_bytes()).hexdigest()
+    else:
+        windows = payload['platforms']['windows11-x64']
+        if layer == 'installed bytes':
+            windows['installed_ui']['web/dist/index.html'] = 'b' * 64
+        else:
+            windows['installed_manifest_sha256'] = 'b' * 64
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'UI' in result.stderr
+
+
+def test_paired_draft_readback_does_not_waive_the_optional_tarball_gate(tmp_path, paired_candidate):
+    _, _, options, paths = paired_candidate
+    names = PRIMARY + FALLBACK + WINDOWS
+    entries = [dict(name=name, state='uploaded', size=paths[name].stat().st_size,
+                    digest='sha256:' + hashlib.sha256(paths[name].read_bytes()).hexdigest(),
+                    browser_download_url=f'https://github.com/{REPO}/releases/download/{TAG}/{name}') for name in names]
+    response = write_json(tmp_path / 'pair-with-fallback.json', dict(id=42, tag_name=TAG, draft=True,
+                                                                  prerelease=True, assets=entries))
+    args = ('release', '--tag', TAG, '--commit', COMMIT, *options, '--repo', REPO, '--state', 'draft',
+            '--expect-id', '42', '--json', response, '--assets', *names)
+    assert cli(*args).returncode == 1
+
+    def guest_record():
+        return write_json(tmp_path / 'tarball-guest.json', dict(tag=TAG, source_revision=COMMIT, run_id=2477, run_attempt=1,
+                          guest='Ubuntu fixture', evidence='Fixture only',
+                          sha256={name: hashlib.sha256(paths[name].read_bytes()).hexdigest() for name in FALLBACK}))
+
+    assert checked(*args, '--tarball-record', guest_record()) == '42'
+    paths[FALLBACK[0]].write_bytes(b'another attempt')
+    result = cli(*args, '--tarball-record', guest_record())
+    assert result.returncode == 1 and not result.stdout
+    assert 'archive member' in result.stderr
+
+
+def test_paired_rejects_wrong_zip_even_with_unchanged_qualification(paired_candidate):
+    _, _, options, _ = paired_candidate
+    path = options[options.index('--linux-artifact-zip') + 1]
+    data = path.read_bytes()
+    path.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # Same size; only a digest check detects this before reading.
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'archive size or digest' in result.stderr

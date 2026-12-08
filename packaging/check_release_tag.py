@@ -7,12 +7,19 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from zipfile import BadZipFile, ZipFile
 
 REPO = r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
 TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+-([A-Za-z0-9]+)(?:\.[A-Za-z0-9]+)*')
 SHA = re.compile(r'[0-9a-f]{40}')  # Full GitHub commit/object ID, not an abbreviated revision.
+SHA256 = re.compile(r'[0-9a-f]{64}')
+LINUX_WORKFLOW = '.github/workflows/release.yml'
 WINDOWS_WORKFLOW = '.github/workflows/release-windows.yml'
 LMDASH_REPO = 'chrisfahey1010/lmdash'
+LINUX_PLATFORM = 'ubuntu24.04-amd64'
+WINDOWS_PLATFORM = 'windows11-x64'
+UI_PREFIX = 'web/dist/'
+UI_ASSET = re.compile(r'web/dist/assets/index-[A-Za-z0-9_-]{8}\.(js|css)')
 
 
 def valid_sha(value):
@@ -72,6 +79,23 @@ def inventories(tag):
     return (with_sidecars(f'lmdash-{tag}-ubuntu24.04-amd64.deb'), with_sidecars(f'lmdash-{tag}-linux-x86_64.tar.gz'))
 
 
+def hash_retained(directory, names, label):
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError(f'Expected a real {label} retained directory.')
+    files = {}
+    for name in names:
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f'Missing regular retained {label} file: {name}.')
+        with path.open('rb') as stream:
+            files[name] = (hashlib.file_digest(stream, 'sha256').hexdigest(), path.stat().st_size)
+    return files
+
+
+def fingerprints(files):
+    return {name: digest for name, (digest, _) in files.items()}
+
+
 def check_tarball_record(args, fallback):
     if args.qualified_dir is None or not (args.run_id and args.run_id > 0 and args.run_attempt and args.run_attempt > 0):
         raise ValueError('A tarball guest record needs the retained directory, exact run ID and attempt.')
@@ -82,12 +106,10 @@ def check_tarball_record(args, fallback):
             or type(record.get('run_attempt')) is not int or record['run_attempt'] != args.run_attempt
             or any(not isinstance(record.get(key), str) or not record[key].strip() for key in ('guest', 'evidence'))):
         raise ValueError('Tarball guest record does not identify the exact tag, commit, run and attempt with guest evidence.')
-    fingerprints = {}
-    for name in fallback:
-        with (args.qualified_dir / name).open('rb') as file:
-            fingerprints[name] = hashlib.file_digest(file, 'sha256').hexdigest()
-    if record.get('sha256') != fingerprints:
+    files = hash_retained(args.qualified_dir, fallback, 'tarball')
+    if record.get('sha256') != fingerprints(files):
         raise ValueError('Tarball guest record hashes do not match the retained files.')
+    return files
 
 
 def load_object(path):
@@ -112,6 +134,102 @@ def matches(record, fields):
 
 def has_text(value):
     return isinstance(value, str) and bool(value.strip())
+
+
+PAIRED_EVIDENCE = ('paired_record', 'frontend_provenance', 'linux_run_json', 'linux_artifact_json', 'linux_artifact_zip',
+                   'windows_artifact_json', 'windows_artifact_zip')
+
+
+def check_paired_intent(args):
+    if not args.paired_release:
+        if (any(getattr(args, name) is not None for name in PAIRED_EVIDENCE)
+                or (args.command == 'release' and any(value is not None for value in
+                    (args.tarball_record, args.qualified_dir, args.run_id, args.run_attempt)))):
+            raise ValueError('Paired evidence options require --paired-release.')
+        return
+    if getattr(args, 'ci', False):
+        raise ValueError('Paired release cannot use --ci.')
+    if (any(getattr(args, name) is None for name in PAIRED_EVIDENCE)
+            or args.qualified_dir is None or not positive_int(args.run_id) or not positive_int(args.run_attempt)):
+        raise ValueError('Paired release requires the qualification record, both artifact snapshots and ZIPs, '
+                         'and the retained Linux directory and exact Linux tag-run evidence.')
+    if args.command == 'release' and not positive_int(args.expect_id):
+        raise ValueError('Paired readback requires the approved release ID via --expect-id.')
+
+
+def positive_int(value):
+    return type(value) is int and value > 0
+
+
+def sha256(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def check_workspace_modes(args, platform, record, installer_digest):
+    modes = record.get('modes')
+    if not isinstance(modes, dict) or set(modes) != {'starter', 'workspace_cpu', 'workspace_gpu'}:
+        raise ValueError(f'{platform}: paired qualification requires separate starter, workspace CPU and workspace GPU proof.')
+    identity = dict(tag=args.tag, source_revision=args.commit, run_id=record['run_id'],
+                    run_attempt=record['run_attempt'], artifact_digest=record['artifact_digest'],
+                    installer_sha256=installer_digest)
+    models = {}
+    for mode, proof in modes.items():
+        gpu = mode == 'workspace_gpu'
+        source = 'physical-gpu-desktop' if gpu else 'clean-desktop'
+        if (not isinstance(proof, dict) or not matches(proof, identity | dict(kind=mode, source=source,
+                                                                              result='passed', gpu_layers='all' if gpu else '0'))
+                or not sha256(proof.get('engine_sha256'))
+                or not all(has_text(proof.get(k)) for k in ('tester', 'os_build', 'engine_build', 'evidence'))):
+            raise ValueError(f'{platform} {mode}: expected passing desktop proof for the exact installer, run and engine.')
+        gpu_backends = ('vulkan',) if platform == WINDOWS_PLATFORM else ('vulkan', 'cuda', 'hip', 'rocm', 'sycl')
+        if gpu and (proof.get('backend') not in gpu_backends
+                    or not all(has_text(proof.get(k)) for k in ('device', 'driver'))):
+            raise ValueError(f'{platform} {mode}: missing qualified hardware backend, device or driver.')
+        tested = proof.get('models')
+        expected_count = 1 if mode == 'starter' else 2
+        if not isinstance(tested, list) or len(tested) != expected_count:
+            raise ValueError(f'{platform} {mode}: expected {expected_count} model completion record(s).')
+        seen = set()
+        for model in tested:
+            if (not isinstance(model, dict) or not matches(model, dict(result='passed', completion=True))
+                    or not sha256(model.get('sha256')) or model['sha256'] in seen
+                    or not positive_int(model.get('context')) or not has_text(model.get('evidence'))):
+                raise ValueError(f'{platform} {mode}: missing distinct model digest or real passing completion evidence.')
+            seen.add(model['sha256'])
+            if gpu and (not positive_int(model.get('total_layers'))
+                        or not matches(model, dict(offloaded_layers=model['total_layers'], owned_process_activity=True))
+                        or not positive_int(model.get('model_buffer_bytes')) or not has_text(model.get('gpu_evidence'))):
+                raise ValueError(f'{platform} {mode}: require full offload, a GPU model buffer and owned process activity.')
+        models[mode] = seen
+    if models['workspace_cpu'] != models['workspace_gpu'] or models['starter'] & models['workspace_cpu']:
+        raise ValueError(f'{platform}: workspace modes must use the same two imported GGUFs distinct from the starter.')
+    return models['workspace_cpu']
+
+
+def check_frontend(args, digest):
+    if not sha256(digest) or hashlib.sha256(args.frontend_provenance.read_bytes()).hexdigest() != digest:
+        raise ValueError('Canonical UI provenance digest does not match the paired record.')
+    source = load_object(args.frontend_provenance)
+    outputs, inputs = source.get('outputs'), source.get('inputs')
+    if (not matches(source, dict(schema_version=1, source_revision=args.commit))
+            or not has_text(source.get('node_version')) or not isinstance(inputs, dict)
+            or 'web/package-lock.json' not in inputs or not all(sha256(value) for value in inputs.values())
+            or not isinstance(outputs, dict) or not all(sha256(value) for value in outputs.values())):
+        raise ValueError('Canonical UI provenance has the wrong source or missing input/output hashes.')
+    fixed = {UI_PREFIX + 'index.html', UI_PREFIX + 'mark.svg'}
+    assets = set(outputs) - fixed
+    if (not fixed <= outputs.keys() or len(assets) != 2 or not all(UI_ASSET.fullmatch(name) for name in assets)
+            or {name.rsplit('.', 1)[-1] for name in assets} != {'js', 'css'}):
+        raise ValueError('Missing or unexpected canonical UI file inventory.')
+    return outputs
+
+
+def check_platform_ui(platform, record, manifest, manifest_digest, prefix, expected):
+    files = manifest.get('files')
+    if (not isinstance(files, dict) or expected != {name.removeprefix(prefix): value for name, value in files.items()
+                                                   if name.startswith(prefix + UI_PREFIX)}
+            or record.get('installed_manifest_sha256') != manifest_digest or record.get('installed_ui') != expected):
+        raise ValueError(f'{platform}: canonical UI, package manifest or installed bytes do not match.')
 
 
 UNSIGNED_BETA_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*')
@@ -139,7 +257,7 @@ def check_windows_record(args, repo=LMDASH_REPO):
         raise ValueError('Windows run evidence is not the exact successful tag push attempt of the installer workflow.')
 
     record = load_object(args.windows_record)
-    common = dict(schema_version=1, tag=args.tag, source_revision=args.commit, platform='windows11-x64', arch='x64')
+    common = dict(schema_version=1, tag=args.tag, source_revision=args.commit, platform=WINDOWS_PLATFORM, arch='x64')
     if not matches(record, common | dict(run_id=int(run_id), run_attempt=int(attempt))):
         raise ValueError('Windows qualification record does not match the exact tag, commit, x64 platform, run and attempt.')
     signing = record.get('signing')
@@ -166,16 +284,8 @@ def check_windows_record(args, repo=LMDASH_REPO):
 
     setup, checksum, manifest = names = with_sidecars(f'lmdash-{args.tag}-windows11-x64-setup.exe')
     retained = args.windows_dir
-    if not retained.is_dir() or retained.is_symlink():
-        raise ValueError('Expected a real Windows retained directory.')
-    files = {}
-    for name in names:
-        path = retained / name
-        if not path.is_file() or path.is_symlink():
-            raise ValueError(f'Missing regular retained Windows file: {name}.')
-        with path.open('rb') as file:
-            files[name] = (hashlib.file_digest(file, 'sha256').hexdigest(), path.stat().st_size)
-    if record.get('sha256') != {name: digest for name, (digest, _) in files.items()}:
+    files = hash_retained(retained, names, 'Windows')
+    if record.get('sha256') != fingerprints(files):
         raise ValueError('Windows qualification record hashes do not match all three retained files.')
     if (retained / checksum).read_bytes() != f'{files[setup][0]}  {setup}\n'.encode('ascii'):
         raise ValueError('Windows installer checksum or filename differs from its sidecar.')
@@ -185,6 +295,91 @@ def check_windows_record(args, repo=LMDASH_REPO):
                                          release_tag=args.tag, build_label=args.tag, signing=signing)):
         raise ValueError('Windows installer manifest does not identify the exact tag candidate and signing status.')
     return files
+
+
+def check_paired_artifact(args, platform, record, files, inventory, *, optional=None):
+    if platform == LINUX_PLATFORM:
+        run_id, attempt = args.run_id, args.run_attempt
+        metadata_path, zip_path, label = args.linux_artifact_json, args.linux_artifact_zip, 'linux-amd64'
+    else:
+        run_id, attempt = int(args.windows_run_id), int(args.windows_run_attempt)
+        metadata_path, zip_path, label = args.windows_artifact_json, args.windows_artifact_zip, WINDOWS_PLATFORM
+    if not isinstance(record, dict) or not matches(record, dict(run_id=run_id, run_attempt=attempt)):
+        raise ValueError(f'{platform}: paired record does not match the exact tag run and attempt.')
+    metadata = load_object(metadata_path)
+    artifact_id = record.get('artifact_id')
+    digest = record.get('artifact_digest')
+    run = metadata.get('workflow_run')
+    if (not positive_int(artifact_id) or not isinstance(digest, str) or not digest.startswith('sha256:')
+            or not sha256(digest[7:]) or not isinstance(run, dict)
+            or not matches(run, dict(id=run_id, head_branch=args.tag, head_sha=args.commit))
+            or not matches(metadata, dict(id=artifact_id, expired=False, digest=digest,
+                                          name=f'lmdash-{args.tag}-{label}-run-{run_id}-attempt-{attempt}'))):
+        raise ValueError(f'{platform}: artifact metadata does not match the exact tag run, attempt and digest.')
+    if record.get('sha256') != fingerprints(files):
+        raise ValueError(f'{platform}: paired record hashes do not match the retained primary files.')
+    if not zip_path.is_file() or zip_path.is_symlink():
+        raise ValueError(f'{platform}: expected the regular retained artifact archive.')
+    with zip_path.open('rb') as archive:
+        if (not matches(metadata, {'size_in_bytes': zip_path.stat().st_size})
+                or digest != 'sha256:' + hashlib.file_digest(archive, 'sha256').hexdigest()):
+            raise ValueError(f'{platform}: artifact archive size or digest does not match the snapshot.')
+        try:
+            with ZipFile(archive) as zip_file:
+                if Counter(zip_file.namelist()) != Counter(inventory):
+                    raise ValueError(f'{platform}: artifact archive inventory differs from the workflow upload.')
+                for name, (expected_digest, size) in (files | (optional or {})).items():
+                    member = zip_file.getinfo(name)
+                    if member.file_size != size:
+                        raise ValueError(f'{platform}: artifact archive member size differs: {name}.')
+                    with zip_file.open(member) as stream:
+                        fingerprint = hashlib.sha256()
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                            fingerprint.update(chunk)
+                    if fingerprint.hexdigest() != expected_digest:
+                        raise ValueError(f'{platform}: artifact archive member hash differs: {name}.')
+        except (BadZipFile, RuntimeError, NotImplementedError) as exc:
+            raise ValueError(f'{platform}: unreadable retained artifact ZIP.') from exc
+
+
+def check_paired_record(args, primary, fallback, windows, repo=LMDASH_REPO):
+    if not (windows and repo == LMDASH_REPO):
+        raise ValueError('Paired release requires independently qualified Windows and Ubuntu installers for LMDash.')
+    record = load_object(args.paired_record)
+    if not matches(record, dict(schema_version=1, kind='paired-workspace-release', tag=args.tag,
+                                source_revision=args.commit)):
+        raise ValueError('Paired record kind, schema, tag or source revision does not match.')
+    platforms = record.get('platforms')
+    if not isinstance(platforms, dict) or set(platforms) != {LINUX_PLATFORM, WINDOWS_PLATFORM}:
+        raise ValueError('Paired record must contain exactly both platforms.')
+
+    run = load_object(args.linux_run_json)
+    head = run.get('head_repository')
+    if (not matches(run, dict(id=args.run_id, run_attempt=args.run_attempt, head_sha=args.commit, head_branch=args.tag,
+                              event='push', status='completed', conclusion='success', path=LINUX_WORKFLOW))
+            or not isinstance(head, dict) or head.get('full_name') != repo):
+        raise ValueError('Linux run evidence is not the exact successful tag push attempt of the .deb workflow.')
+    retained = args.qualified_dir
+    linux = hash_retained(retained, primary, 'Ubuntu')
+    tarball = check_tarball_record(args, fallback) if args.tarball_record else {}
+    deb, checksum, manifest = primary
+    if (retained / checksum).read_bytes() != f'{linux[deb][0]}  {deb}\n'.encode('ascii'):
+        raise ValueError('Ubuntu installer checksum or filename differs from its sidecar.')
+    package = load_object(retained / manifest)
+    if not matches(package, dict(schema_version=1, tag=args.tag, source_revision=args.commit, platform=LINUX_PLATFORM)):
+        raise ValueError('Ubuntu installer manifest does not identify the exact tag candidate.')
+    linux_record, win_record = platforms[LINUX_PLATFORM], platforms[WINDOWS_PLATFORM]
+    check_paired_artifact(args, LINUX_PLATFORM, linux_record, linux, primary + fallback, optional=tarball)
+    win_setup, _, win_manifest = windows
+    check_paired_artifact(args, WINDOWS_PLATFORM, win_record, windows, windows.keys())
+    canonical_ui = check_frontend(args, record.get('frontend_provenance_sha256'))
+    check_platform_ui(LINUX_PLATFORM, linux_record, package, linux[manifest][0], 'usr/lib/lmdash/', canonical_ui)
+    check_platform_ui(WINDOWS_PLATFORM, win_record, load_object(args.windows_dir / win_manifest),
+                      windows[win_manifest][0], '', canonical_ui)
+    if (check_workspace_modes(args, LINUX_PLATFORM, linux_record, linux[deb][0]) !=
+            check_workspace_modes(args, WINDOWS_PLATFORM, win_record, windows[win_setup][0])):
+        raise ValueError('Both platforms must qualify the same two imported GGUFs.')
+    return linux | windows | tarball
 
 
 def release_asset_root(args, release):
@@ -208,7 +403,13 @@ def check_release(args):
     windows = check_windows_record(args, args.repo)
     approved = primary + list(windows)
     expected = Counter(args.assets)
-    if expected not in (Counter(approved), Counter(approved + fallback)):
+    if args.paired_release:
+        qualified = check_paired_record(args, primary, fallback, windows, args.repo)
+        allowed = (Counter(qualified.keys()),)
+    else:
+        qualified = windows
+        allowed = (Counter(approved), Counter(approved + fallback))
+    if expected not in allowed:
         raise ValueError('Expected the three primary assets and only the selected, separately qualified optional assets.')
     release = load_object(args.json)
     if (release.get('tag_name') != args.tag
@@ -230,10 +431,10 @@ def check_release(args):
         if not isinstance(name, str) or name not in expected or entry.get('state') != 'uploaded' or (
                 entry.get('browser_download_url') != f'{asset_root}/{name}'):
             raise ValueError('Unexpected release asset name, state, or URL.')
-        if name in windows:
-            digest, size = windows[name]
+        if name in qualified:
+            digest, size = qualified[name]
             if not matches(entry, dict(digest=f'sha256:{digest}', size=size)):
-                raise ValueError(f'Windows release asset metadata does not match retained bytes: {name}.')
+                raise ValueError(f'Release asset metadata does not match retained bytes: {name}.')
         seen[name] += 1
     if seen != expected:
         raise ValueError('Release asset inventory does not exactly match the publication list.')
@@ -253,15 +454,19 @@ def main():
     mode = assets.add_mutually_exclusive_group()
     mode.add_argument('--ci', action='store_true')
     mode.add_argument('--tarball-record', type=Path)
-    assets.add_argument('--qualified-dir', type=Path)
-    assets.add_argument('--run-id', type=int)
-    assets.add_argument('--run-attempt', type=int)
+    release.add_argument('--tarball-record', type=Path)
     def positive_decimal(value):
         if not re.fullmatch(r'[1-9][0-9]{0,19}', value):
             raise argparse.ArgumentTypeError('expected a canonical positive decimal integer')
         return value
 
     for command in (assets, release):
+        command.add_argument('--paired-release', action='store_true', help='Require exact paired workspace qualification.')
+        for option in PAIRED_EVIDENCE:
+            command.add_argument('--' + option.replace('_', '-'), type=Path)
+        command.add_argument('--qualified-dir', type=Path)
+        command.add_argument('--run-id', type=int)
+        command.add_argument('--run-attempt', type=int)
         command.add_argument('--allow-unsigned-windows-beta', action='store_true',
                              help='Accept a separately qualified unsigned Windows installer only for an explicit beta tag.')
         command.add_argument('--windows-record', type=Path)
@@ -277,13 +482,17 @@ def main():
     args = parser.parse_args()
     try:
         validate(args.tag, args.commit)
+        if args.command != 'tag':
+            check_paired_intent(args)
         if args.command == 'tag':
             print(check_tag(args))
         elif args.command == 'assets':
             primary, fallback = inventories(args.tag)
-            if args.tarball_record:
+            if args.tarball_record and not args.paired_release:
                 check_tarball_record(args, fallback)
             windows = check_windows_record(args)
+            if args.paired_release:
+                check_paired_record(args, primary, fallback, windows)
             print(*primary, *(fallback if args.ci or args.tarball_record else ()), *windows, sep='\n')
         else:
             print(check_release(args))
