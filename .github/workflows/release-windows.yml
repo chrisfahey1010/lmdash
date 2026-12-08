@@ -165,7 +165,8 @@ jobs:
           }
           $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
           if (-not (Test-Path -LiteralPath $signtool -PathType Leaf)) { throw 'Pinned x64 Windows SDK SignTool not found.' }
-          if (-not ((dotnet --list-runtimes) -match '^Microsoft\.NETCore\.App 8\.')) { throw 'Signing needs the native .NET 8 runtime.' }
+          # 1.0.151 targets net10.0 in its x64 Dlib.runtimeconfig.json.
+          if (-not ((dotnet --list-runtimes) -match '^Microsoft\.NETCore\.App 10\.')) { throw 'Signing needs the native .NET 10 runtime.' }
           $dir = Join-Path $env:RUNNER_TEMP 'lmdash-signing'
           $client = "$dir.zip"
           Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg' -OutFile $client
