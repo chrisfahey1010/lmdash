@@ -21,6 +21,7 @@ def test_vulkan_cache_is_passive_and_independent_of_starter(tmp_path):
     data = tmp_path / 'data'
     starter = WindowsStarterAssets(data)
     vulkan = WindowsVulkanAssets(data)
+    assert WindowsVulkanAssets.asset is vulkan.asset is VULKAN_ENGINE
     assert VULKAN_ENGINE.public() == {
         'id': 'llama-vulkan', 'filename': 'llama-b12359-bin-win-vulkan-x64.zip',
         'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-vulkan-x64.zip',
@@ -76,7 +77,8 @@ def gpu_zip(monkeypatch):
             entry.extra = bytes.fromhex('55540500031ce2f66a75780b000104e903000004e9030000')
         entries.append((entry, data))
     body = _archive(entries)
-    monkeypatch.setattr(vulkan, 'VULKAN_ENGINE', replace(vulkan.VULKAN_ENGINE, size=len(body), sha256=sha256(body).hexdigest()))
+    monkeypatch.setattr(vulkan.WindowsVulkanAssets, 'asset',
+                        replace(vulkan.VULKAN_ENGINE, size=len(body), sha256=sha256(body).hexdigest()))
     return vulkan, files, entries, body
 
 

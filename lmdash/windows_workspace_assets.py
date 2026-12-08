@@ -47,6 +47,7 @@ class _RejectedVulkanCache(shared.RejectedCachedAsset):
 class WindowsVulkanAssets(_WindowsAssetStore):
     """Download and guard the pinned workspace engine without executing it."""
 
+    asset = VULKAN_ENGINE
     _unsupported = 'The Vulkan engine requires native Windows x64 on Intel or AMD.'
     _engine_dir = f'llama-{VULKAN_ENGINE.revision}-win-vulkan-x64'
 
@@ -54,9 +55,9 @@ class WindowsVulkanAssets(_WindowsAssetStore):
         super().__init__(data, chunks=chunks)
         self.root = data / 'workspace-assets'
 
-    @staticmethod
-    def _assets():  # pyright: ignore[reportIncompatibleMethodOverride] - the shared job iterates the tuple.
-        return (VULKAN_ENGINE,)
+    @classmethod
+    def _assets(cls):  # pyright: ignore[reportIncompatibleMethodOverride] - the shared job iterates the tuple.
+        return (cls.asset,)
 
     @staticmethod
     def _rejected_engine():
@@ -71,7 +72,7 @@ class WindowsVulkanAssets(_WindowsAssetStore):
         _extract_reviewed_zip(payload, create_file, budget, _ZIP_MEMBERS, _INSTALLED_ZIP_NAMES, _vulkan_zip_metadata)
 
     def start(self, ids: list[str]) -> dict:
-        if ids != [VULKAN_ENGINE.id]:
+        if ids != [self.asset.id]:
             raise ValueError('Choose the built-in Vulkan engine asset ID.')
         return super().start(ids)
 
@@ -81,7 +82,7 @@ class WindowsVulkanAssets(_WindowsAssetStore):
         self._install_engine(root, asset, replace(budget, deadline=min(budget.deadline, monotonic() + 600)))
 
     def recovery_location(self, asset_id):
-        if asset_id != VULKAN_ENGINE.id:
+        if asset_id != self.asset.id:
             raise ValueError('Choose the built-in Vulkan engine asset ID.')
         try:
             self.verify_engine()
