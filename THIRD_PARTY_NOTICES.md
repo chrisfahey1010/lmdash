@@ -129,7 +129,7 @@ The installed `_internal/notices/` also carries the CPython 3.12.10 Windows
 runtime license (including Microsoft's terms for the VC runtime already shipped
 with CPython) and the PyInstaller 6.18.0 wheel's `COPYING.txt` with the bootloader
 exception and runtime-hook license. Supplemental CPython notices follow. The
-`MSVCP` DLLs for the optional external starter are not redistributed. pip, uv,
+`MSVCP` DLLs for the optional external engines are not redistributed. pip, uv,
 Node, and the Inno Setup compiler itself are not included. The setup and
 uninstaller use Inno Setup 6.5.4; its notice and the PyInstaller bootloader zlib
 notice are reproduced below.
@@ -589,10 +589,28 @@ Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
   comes from the upstream release. LMDash identifies llama.cpp under its
   [MIT license at the pinned revision](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/LICENSE).
   The upstream binary archive is subject to its own bundled notices and dependencies.
+- The [llama.cpp Windows x64 Vulkan workspace engine](https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-vulkan-x64.zip)
+  is a separate download from the same upstream release. The ZIP contains the
+  same 52 files as the Windows CPU ZIP plus `ggml-vulkan.dll`. LMDash caches only
+  the server, its reviewed DLLs, the pinned llama.cpp MIT `LICENSE`, and the
+  archive's original `LICENSE-LLVM-OpenMP` for `libomp.dll` (LLVM 20.1.8,
+  Apache-2.0 with LLVM exceptions and supplemental notices). The upstream
+  server also incorporates [cpp-httplib](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/vendor/cpp-httplib/LICENSE)
+  and [BoringSSL](https://github.com/google/boringssl/blob/0.20261105.0/LICENSE).
+  The [upstream build](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/.github/workflows/release.yml)
+  uses SDK headers with their own notices: [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers/blob/vulkan-sdk-1.4.357.0/LICENSE.md)
+  and [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers/blob/vulkan-sdk-1.4.357.0/LICENSE).
+  The Vulkan backend dynamically loaded by ggml imports `vulkan-1.dll`, which
+  uses the system's installed Vulkan driver (ICD). The archive does not include
+  the loader, driver, SDK, or system Windows/UCRT libraries. The engine also
+  needs the system's [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  (`MSVCP140.dll`, `VCRUNTIME140.dll`, and `VCRUNTIME140_1.dll`). LMDash does not
+  fetch or install these system dependencies, or package them with this engine.
 - The [Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67)
   is downloaded from the pinned upstream Hugging Face revision (Apache-2.0).
 
-Neither is installed by APT or fetched when the dashboard opens. The starter
-manifest in `lmdash/starter_assets.py` pins the filenames, sizes and SHA-256
-hashes shown by LMDash. Other engines, integrations and models are separate
-software and are not distributed in these packages.
+These assets are not installed by APT or Windows Setup, or fetched when the
+dashboard opens. The manifests in `lmdash/starter_assets.py`,
+`lmdash/windows_starter_assets.py`, and `lmdash/windows_workspace_assets.py` pin
+the filenames, sizes and SHA-256 hashes. Other engines, integrations and models
+are separate software and are not distributed in these packages.
