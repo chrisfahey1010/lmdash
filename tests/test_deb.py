@@ -18,13 +18,14 @@ import tomllib
 
 import pytest
 
-from release_fixtures import candidate_source, commit, git, output_hashes, synthetic_stage
+from release_fixtures import PROJECT_VERSION, candidate_source, commit, git, output_hashes, synthetic_stage
 from test_onboarding import listener, local_json, local_read, running_dashboard, spare_port, write_profile
 from test_web_build import cli, fresh_web
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG = 'v0.1.0-rc.1'
+TAG = f'v{PROJECT_VERSION}-rc.1'
+DEB_VERSION = f'{PROJECT_VERSION}~rc.1'
 RUNTIME = set('annotated-doc annotated-types anyio click fastapi h11 idna opentelemetry-api '
               'pydantic pydantic-core starlette typing-extensions typing-inspection uvicorn'.split())
 
@@ -212,8 +213,8 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
                 'UV_CONFIG_FILE', 'UV_CONSTRAINT', 'PYTHONPATH', 'CONDA_PREFIX'):
         monkeypatch.setenv(key, str(tmp_path / 'bogus-index-config'))
     deb = builder.build(TAG, tmp_path / 'out', stage)
-    assert deb.name == 'lmdash-v0.1.0-rc.1-ubuntu24.04-amd64.deb'
-    assert run('dpkg-deb', '--field', deb, 'Version', text=True).strip() == '0.1.0~rc.1'
+    assert deb.name == f'lmdash-{TAG}-ubuntu24.04-amd64.deb'
+    assert run('dpkg-deb', '--field', deb, 'Version', text=True).strip() == DEB_VERSION
     assert run('dpkg-deb', '--field', deb, 'Architecture', text=True).strip() == 'amd64'
     assert run('dpkg-deb', '--field', deb, 'Package', text=True).strip() == 'lmdash'
     assert set(archive_members(deb, '--ctrl-tarfile')) == {'control'}
@@ -233,7 +234,10 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
         f'{hashlib.sha256(deb.read_bytes()).hexdigest()}  {deb.name}\n')
 
     release = set('README.md SETUP.md LICENSE THIRD_PARTY_NOTICES.md examples/config.example.toml pyproject.toml uv.lock'.split())
-    release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {'lmdash/_legacy_higgs.py'}
+    release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {
+        'lmdash/_legacy_higgs.py', 'lmdash/windows_profile.py', 'lmdash/windows_runtime.py',
+        'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py', 'lmdash/windows_tray.py',
+    }
     release |= {'bootstrap.py', 'web/dist/index.html', 'web/dist/mark.svg',
                 'web/dist/assets/index-abcDEF01.js', 'web/dist/assets/index-abcDEF02.css'}
     assert {name for name in files if not name.startswith('usr/lib/lmdash/vendor/')} == {
@@ -270,8 +274,8 @@ def test_deb_builds_are_reproducible_and_identity_tracks_inputs(builder, tmp_pat
         files = archive_members(deb, '--fsys-tarfile')
         return json.loads(files['usr/lib/lmdash/desktop-build.json'])
 
-    changed_tag = builder.build('v0.1.0', tmp_path / 'three', stage)
-    run('dpkg', '--compare-versions', '0.1.0~rc.1', 'lt', '0.1.0')
+    changed_tag = builder.build(f'v{PROJECT_VERSION}', tmp_path / 'three', stage)
+    run('dpkg', '--compare-versions', DEB_VERSION, 'lt', PROJECT_VERSION)
     with (source / 'lmdash/__init__.py').open('ab') as app:
         app.write(b'\n# Changed input\n')
     commit(source)

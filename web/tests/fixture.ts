@@ -6,6 +6,17 @@ export const small = model('nine','Qwen3.5-9B-HauhauCS-Q4_K_M','absent');
 export const large = {...model('large','Qwen3.8-27B-UD-Q4_K_M','present'),size_bytes:18600000000,reasoning_effort:{levels:['low','medium','xhigh'],default:'xhigh'}};
 export const idle = {state:'idle',name:null as string|null,run_id:null as string|null,port:null as number|null,managed:false,detail:'No managed run.'};
 export const active = {state:'ready',name:'Existing model',run_id:'owned-42',port:8222,managed:true,detail:'Health probe passed.'};
+const unavailableOnWindows=(detail:string)=>({available:false,reason:'windows_boot_only',detail} as const);
+export const windowsCapabilities={
+  platform:'windows',
+  model_launch:unavailableOnWindows('Model launch is not available in this Windows preview.'),
+  starter:unavailableOnWindows('Starter downloads and inference tests are not available in this Windows preview.'),
+  observe:unavailableOnWindows('Connecting to other servers is not available in this Windows preview.'),
+  integrations:unavailableOnWindows('Integrations are not available in this Windows preview.'),
+  scan:unavailableOnWindows('Folder scanning is not available in this Windows preview. Add a GGUF by path.'),
+  telemetry:unavailableOnWindows('Hardware monitoring is not available in this Windows preview.'),
+  presets:{available:true,reason:null,detail:null},
+} as const;
 export async function fixture(page:Page) {
   const f = {models:[{...large},{...small}], engine:{available:true,version:'fixture-10523',mtp:true,reasoning_effort:true}, run:{...idle} as typeof idle & {engine?:EngineId;previous?:PreviousRun;configuration?:{model_id:string;preset_id?:string|null;options:unknown}}, services:[{id:'higgs',name:'Higgs Audio',kind:'TTS',state:'ready',label:'Ready on demand',detail:'Socket listening; worker idle.',actions:['stop']},{id:'parakeet',name:'Parakeet',kind:'STT',state:'stopped',label:'Stopped',detail:'Launcher available.',actions:['start']},{id:'kokoro',name:'Kokoro',kind:'TTS',state:'unknown',label:'Unknown',detail:'Launcher not found.',actions:[]}], lines:[] as string[], fail:'', logsFail:false, statusFail:false, posts:[] as {url:string, data:any,marker:string|undefined,content:string|undefined}[], presets:Object.fromEntries([['nine',[{id:'base',name:'Verified 9B baseline',options:{...opts}}]],['large',[{id:'std',name:'Suggested 27B · untested',options:{...opts,alias:'local-large',context:8192}}]]])};
   await page.route('**/api/**', async route=>{

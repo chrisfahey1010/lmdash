@@ -49,7 +49,9 @@ def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabiliti
 
 
 def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+    # Windows st_ctime is (historically) creation time, not modification evidence.
+    changed = info.st_mtime_ns if os.name == 'nt' else info.st_ctime_ns
+    return info.st_dev, info.st_ino, changed, info.st_size
 
 
 class EngineConfirmation(NamedTuple):
@@ -302,6 +304,21 @@ def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str
     flags = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
              '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
     return _basic_argv(str(binary.resolve()), model, o, {'version': STARTER_VERSION, 'flags': flags})
+
+
+def supports_windows_cpu_starter(checked: LlamaCapabilities) -> bool:
+    return (checked.version == STARTER_VERSION and supports_basic_cpu_launch(checked)
+            and not {'--no-webui', '--no-ui'}.isdisjoint(checked.flags))
+
+
+def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
+    """The Windows ZIP must advertise its own CPU, loopback and offline flags."""
+    if not supports_windows_cpu_starter(checked):
+        raise ValueError('The Windows starter engine did not advertise the required offline CPU-only options.')
+    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
+                         basic=True, default_port=port)
+    _validate_model_files(model, o)
+    return _basic_argv(str(binary), model, o, checked.describe())
 
 
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,

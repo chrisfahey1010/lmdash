@@ -20,6 +20,15 @@ export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Part
 export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:true;starter_invocation?:string};
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string;action_token?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
+type Capability = {available:false;reason:'windows_boot_only';detail:string}|{available:true;reason:null;detail:null};
+export type Capabilities = {
+  platform:'windows';model_launch:Capability;starter:Capability;observe:Capability;integrations:Capability;
+  scan:Capability;telemetry:Capability;presets:Capability;
+};
+export function modelLaunchIssue(capabilities?:Capabilities){
+  const launch=capabilities?.model_launch;
+  return launch?.available===false?launch.detail:'';
+}
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
 export type StarterLaunch = {model_id:string;engine:'llama.cpp';options:Record<string,never>;starter:true;starter_port?:number};
 export type ReviewedStarterLaunch = StarterLaunch & {starter_port:number};
@@ -40,14 +49,15 @@ export type SetupStatus = {
   config_read_only?:boolean;
   engine:{state:'not_configured'|'candidate'|'available'|'needs_input'|'unsupported';reason:string;candidates:{id:string;label:string}[]};
   model:{state:'not_configured'|'available';reason:string};
-  supervisor:Supervisor;
-  observation:Observation|null;
+  supervisor?:Supervisor;
+  observation?:Observation|null;
+  capabilities?:Capabilities;
   manual_command?:string|null;
   starter?:Starter|null;
   install_kind:'source'|'bundle'|'deb';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
-export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;capabilities?:Capabilities;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · no working systemd user manager.';

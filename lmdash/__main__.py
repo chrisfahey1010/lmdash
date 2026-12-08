@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
-import fcntl
 import json
 import os
 import subprocess
@@ -16,7 +15,6 @@ from urllib.request import ProxyHandler, build_opener
 from .locks import private_lock_file
 from .settings import (LEGACY_OBSERVED_PORTS, ProfilePaths, Settings, gpu_info, matches_install,
                        profile_directory, unit_identity)
-from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,6 +75,8 @@ def assemble(settings: Settings, *, deb=False):
 
 @contextmanager
 def dashboard_profile_lock(paths: ProfilePaths):
+    import fcntl
+
     # Lock each resource independently: a different XDG_STATE_HOME does not
     # make using the same config or SQLite catalog concurrently safe. Anchor
     # to canonical, validated directories (including safe legacy symlinks).
@@ -92,7 +92,7 @@ def dashboard_profile_lock(paths: ProfilePaths):
         yield
 
 
-def dashboard_app(settings: Settings, *, deb: bool = False, packaged_ui=None):
+def dashboard_app(settings: Settings, *, deb: bool = False, packaged_ui=None, backend=None):
     from .api import create_app
 
     dist = ROOT / "web/dist"
@@ -105,7 +105,8 @@ def dashboard_app(settings: Settings, *, deb: bool = False, packaged_ui=None):
         assets = packaged_ui.assets
     elif not (dist / "index.html").is_file():
         raise RuntimeError('Missing web build. Run npm --prefix web ci && npm --prefix web run build.')
-    backend = assemble(settings, deb=deb)
+    if backend is None:
+        backend = assemble(settings, deb=deb)
     app = create_app(backend=backend, port=settings.port, static_dir=None if deb else dist,
                      web_assets=assets, setup=backend.setup, deb=deb)
     return app, backend
@@ -124,6 +125,8 @@ def serve(settings: Settings, *, deb: bool = False):
 
 
 def open_dashboard(url, browser):
+    from .supervisor import DASHBOARD_UNIT, dashboard_fragment, user_manager_available
+
     if not user_manager_available():
         raise SystemExit('No working systemd user manager. Run .venv/bin/python -m lmdash serve.')
     try:
@@ -160,6 +163,10 @@ def open_dashboard(url, browser):
 
 
 def main():
+    if sys.platform == 'win32':
+        from .windows_runtime import main as windows_main
+
+        return windows_main(dashboard_app)
     if sys.argv[1:2] and sys.argv[1] in {'setup', 'doctor'}:
         from .setup import cli
 

@@ -12,6 +12,17 @@ If a starter file already exists but LMDash rejects it on download, verification
 
 If you already have an engine, a model file, or a running server, use the corresponding setup option instead. If managed launch is unavailable, see **Advanced: manual CPU starter setup** in the guide.
 
+## Windows 11 installer pilot
+
+Use only the exact setup EXE and matching SHA-256 supplied by the maintainer. This is an unsigned, non-public-release candidate for native Intel/AMD x64 Windows 11 on a personal PC. Keep Defender, SmartScreen and Smart App Control enabled. If policy blocks the installer or engine, stop and report the prompt; do not change your security settings. Don't install the pilot over a profile you need, and don't use it on a shared or managed PC.
+
+1. Install from a standard Windows account, then open **LMDash** from **Start**. It opens your default browser at `http://127.0.0.1:7878/`. If the app says that address is busy, close the other app using its own controls; LMDash won't contact it or take it over. If LMDash is already open, find its icon in the notification area (including hidden icons) and choose **Open LMDash**.
+2. Choose **Get started** and **Download CPU starter**. Review the sources and sizes before downloading the separate llama.cpp CPU engine and Qwen model. Choose **Verify / Use starter engine**, **Add starter model**, **Review starter arguments**, and **Start CPU starter**. If verification reports a missing Microsoft runtime, report it; the installer does not install a system runtime or bypass protections.
+3. Wait for **Ready**, choose **Test starter** and check for a nonempty **Model response**, then **Stop starter**. Closing a browser tab doesn't quit LMDash. Right-click the tray icon and choose **Quit LMDash**. Quit cancels outstanding download work and stops any app-owned model. Use Quit before reinstalling, updating, or removing LMDash from **Settings → Apps → Installed apps**. Downgrading is not supported.
+4. Open LMDash again and check that a saved preset survived. The installer/uninstaller leaves `%LOCALAPPDATA%\LMDash\Profile` in place, including settings, catalog, presets and downloaded assets. The private dashboard log is `logs\dashboard.log` inside the profile. Don't send the raw profile or logs without reviewing them.
+
+For the qualification record and checksum command, see the [maintainer pilot checklist](docs/windows-installer-pilot.md#standard-account-windows-11-walkthrough).
+
 ## Terminal setup and recovery
 
 Use this section if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.

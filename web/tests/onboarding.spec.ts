@@ -1,5 +1,5 @@
 import {expect,test,type Page} from '@playwright/test';
-import {active,fixture,idle,small} from './fixture';
+import {active,fixture,idle,small,windowsCapabilities} from './fixture';
 import type {Observation,Service,SetupStatus,Starter,StarterJob,StarterLaunch} from '../src/api';
 
 const cpuPreset={id:'cpu',name:'CPU starter',options:{alias:'fixture-starter',context:2048,gpu_layers:'0',port:8222}};
@@ -17,9 +17,20 @@ function downloadJob(state:StarterJob['state']='downloading',received=0,error:st
 }
 type IntegrationRow=Service&{mode:'observed'|'managed'|'not_connected';port:number};
 
-async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null}={}) {
+const windowsCpuCapabilities={...windowsCapabilities,starter:{available:true,reason:null,detail:null}} as const;
+const windowsCwd='C:\\LMDash Profil λ & 空\\Engine';
+const windowsArgv=[`${windowsCwd}\\llama-server.exe`,'-m',`C:\\LMDash Profil λ & 空\\${starterManifest.model.filename}`,...starterArgv.slice(3)];
+
+async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null,windows=false,windowsCpu=false}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null;windows?:boolean;windowsCpu?:boolean}={}) {
+  windows ||= windowsCpu;
+  const capabilities=windowsCpu?windowsCpuCapabilities:windowsCapabilities;
   const dashboard=await fixture(page);
   const setup:SetupStatus={version:1,legacy,install_kind:'source',engine:{state:'not_configured',reason:'no_engine',candidates:[]},model:{state:'not_configured',reason:'no_model'},supervisor:{available:true,reason:null},observation:null};
+  const setupBody=()=>{
+    if(!windows)return setup;
+    const {supervisor,...rest}=setup;
+    return {...rest,capabilities};
+  };
   const requests:string[]=[];
   const setupPosts:{path:string;body:unknown;marker:string|undefined}[]=[];
   const libraryPosts:{path:string;body:unknown}[]=[];
@@ -37,21 +48,24 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     const request=route.request(),url=new URL(request.url());
     requests.push(`${request.method()} ${url.pathname}`);
     if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
-    if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setup});
+    if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setupBody()});
     if(url.pathname==='/api/setup/starter/job'&&request.method()==='GET')return route.fulfill({json:job});
-    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,supervisor:setup.supervisor,observation:setup.observation}});
+    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,...(windows?{capabilities}:{supervisor:setup.supervisor,observation:setup.observation})}});
     if(['POST /api/preview','POST /api/launch'].includes(`${request.method()} ${url.pathname}`)&&request.postDataJSON().starter===true){
       const body:StarterLaunch=request.postDataJSON();
       const port=body.starter_port??8222;
       starterLaunchPosts.push({path:url.pathname,body,marker:request.headers()['x-lmdash-request']});
-      if(url.pathname==='/api/preview')return route.fulfill({json:{argv:starterArgv.map((arg,i)=>i===starterArgv.indexOf('--port')+1?String(port):arg),command:starterCommand.replace('--port 8222',`--port ${port}`),port,engine:'llama.cpp'}});
+      if(url.pathname==='/api/preview')return route.fulfill({json:{argv:(windowsCpu?windowsArgv:starterArgv).map((arg,i)=>i===starterArgv.indexOf('--port')+1?String(port):arg),...(windowsCpu?{command_format:'argv',working_directory:windowsCwd}:{command:starterCommand.replace('--port 8222',`--port ${port}`)}),port,engine:'llama.cpp'}});
       if(dashboard.run.managed)return route.fulfill({status:409,json:{detail:'A run is already managed.'}});
       if(occupiedStarterPorts.has(port))return route.fulfill({status:409,json:{detail:`Local port ${port} is occupied; refusing launch.`}});
       const run={...active,state:'loading',run_id:'starter-run-1',name:'Starter CPU model',port,starter:true,starter_invocation:'a'.repeat(32)};
       dashboard.run=run;
       return route.fulfill({json:run});
     }
-    if(url.pathname==='/api/library'&&!legacy)return route.fulfill({json:{models:dashboard.models,root,engine:{...dashboard.engine,basic:true}}});
+    if(url.pathname==='/api/library'&&!legacy){
+      const engine={...dashboard.engine,basic:true};
+      return route.fulfill({json:{models:dashboard.models,root,engine,...(windows?{engines:{'llama.cpp':engine}}:{})}});
+    }
     if(url.pathname.startsWith('/api/presets/')&&request.method()==='GET'&&!legacy)return route.fulfill({json:{presets:[cpuPreset]}});
     if(url.pathname==='/api/library/scan'&&request.method()==='POST'&&root&&!legacy){
       libraryPosts.push({path:url.pathname,body:request.postDataJSON()});
@@ -83,13 +97,13 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
         setup.starter={...setup.starter,engine_verified:true};
         setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
         dashboard.engine.available=true;
-        return route.fulfill({json:setup});
+        return route.fulfill({json:setupBody()});
       }
       if(url.pathname==='/api/setup/starter/model'&&setup.starter){
-        setup.starter={...setup.starter,model_id:'starter-gguf'};
+        setup.starter={...setup.starter,model_id:'starter-gguf',...(windowsCpu&&setup.starter.engine_verified?{launch:starterLaunch}:{})};
         setup.model={state:'available',reason:'usable_gguf'};
         dashboard.models=[{...small,id:'starter-gguf',name:setup.starter.model.filename}];
-        return route.fulfill({json:setup});
+        return route.fulfill({json:setupBody()});
       }
       if(url.pathname==='/api/setup/starter/test')return route.fulfill({json:{response:await starterReply()}});
       const selected=url.pathname.match(/^\/api\/setup\/integrations\/(comfyui|kokoro|parakeet)\/(test|connect)$/);
@@ -109,7 +123,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
         setup.observation={...probe,port:body.port};
         return route.fulfill({json:setup.observation});
       }
-      if(url.pathname==='/api/setup/recheck')return route.fulfill({json:{...setup,manual_command:reviewedCommand??setup.manual_command}});
+      if(url.pathname==='/api/setup/recheck')return route.fulfill({json:{...setupBody(),manual_command:reviewedCommand??setup.manual_command}});
       if(url.pathname==='/api/setup/engine'){
         if(engineFailure){
           setup.engine=engineFailure;
@@ -127,6 +141,14 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(engine)setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
     if(model)setup.model={state:'available',reason:'usable_gguf'};
   }
+  if(windows){
+    setup.engine={state:'unsupported',reason:'windows_boot_only',candidates:[]};
+    dashboard.run.detail=windowsCapabilities.model_launch.detail;
+  }
+  if(windowsCpu){
+    setup.engine={state:'not_configured',reason:'engine_not_configured',candidates:[]};
+    setup.starter={...starterManifest,engine:{...starterManifest.engine,id:'llama-cpu',filename:'llama-b12359-bin-win-cpu-x64.zip',url:starterManifest.engine.url.replace('ubuntu-x64.tar.gz','win-cpu-x64.zip'),size:25_097_509},model:{...starterManifest.model,id:'qwen-cpu'}};
+  }
   return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,occupiedStarterPorts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean;starter_invocation?:string})=>{dashboard.run=run;}};
 }
 const guide=(page:Page)=>page.getByRole('region',{name:'Get started'});
@@ -138,6 +160,45 @@ async function openFromHelp(page:Page){
 }
 const local=(page:Page)=>guide(page).getByRole('button',{name:'Run a model on this computer'}).click({timeout:4000});
 
+test('Windows downloads, reviews literal arguments, tests and stops only the pinned starter',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true});
+  await page.goto('/');
+  await open(page);
+  const card=starterCard(page);
+  await expect(card).toContainText('llama-b12359-bin-win-cpu-x64.zip');
+  await expect(guide(page).getByRole('button',{name:/Connect a running server|Scan folder/})).toHaveCount(0);
+  await expect(guide(page).getByText(/Ubuntu|manual CPU starter setup|Official llama.cpp install instructions/)).toHaveCount(0);
+  const download=card.getByRole('button',{name:'Download CPU starter'});
+  await expect(download).toBeEnabled();
+  expect(f.setupPosts).toEqual([]);
+  await download.click();
+  await expect(card.getByRole('progressbar')).toBeVisible();
+  expect(f.setupPosts[0]).toEqual({path:'/api/setup/starter/download',body:{asset_ids:['llama-cpu','qwen-cpu']},marker:'1'});
+  Object.assign(f.setup.starter!,{engine_downloaded:true,model_downloaded:true});
+  f.setJob(downloadJob('complete'));
+  const verify=card.getByRole('button',{name:'Verify / Use starter engine'});
+  await expect(verify).toBeEnabled();
+  await verify.click();
+  await card.getByRole('button',{name:'Add starter model'}).click();
+  await card.getByRole('button',{name:'Review starter arguments'}).click();
+  await expect(card.getByText('Exact CPU starter arguments')).toBeVisible();
+  await expect(card.locator('pre')).toContainText('Profil λ & 空');
+  await expect(card.getByText('Working directory:',{exact:false})).toContainText(windowsCwd);
+  await expect(card.getByRole('button',{name:'Copy command'})).toHaveCount(0);
+  await card.getByRole('button',{name:'Start CPU starter'}).click();
+  await expect(card).toContainText('Loading the CPU starter');
+  f.setRun({...f.dashboard.run,state:'ready'});
+  const testButton=card.getByRole('button',{name:'Test starter'});
+  await expect(testButton).toBeEnabled();
+  await testButton.click();
+  await expect(card).toContainText('Hello from the local model.');
+  await card.getByRole('button',{name:'Stop starter'}).click();
+  await page.getByRole('dialog',{name:'Stop managed model?'}).getByRole('button',{name:'Confirm stop'}).click();
+  await expect(card.getByRole('button',{name:'Test starter'})).toHaveCount(0);
+  expect(f.dashboard.posts.filter(post=>post.url==='/stop').map(post=>post.data)).toEqual([{expected_run_id:'starter-run-1'}]);
+  expect(f.requests.filter(r=>r.startsWith('Network:')||r==='GET /api/logs')).toEqual([]);
+});
+
 test('a fresh dashboard offers both routes without scanning, probing or starting anything',async({page})=>{
   const {requests}=await setupFixture(page);
   await page.goto('/');
@@ -147,6 +208,67 @@ test('a fresh dashboard offers both routes without scanning, probing or starting
   await expect.poll(()=>requests.filter(request=>request==='GET /api/status').length).toBeGreaterThan(1);
   expect(requests.filter(request=>request.includes(' /api/')||request.startsWith('Network:')).filter(request=>
     !['GET /api/setup/status','GET /api/status','GET /api/library','GET /api/logs'].includes(request))).toEqual([]);
+});
+
+test('Windows preview setup leads to Add GGUF without offering unsupported workflows',async({page})=>{
+  await page.setViewportSize({width:390,height:780});
+  const f=await setupFixture(page,{windows:true});
+  let releasePlatform!:()=>void;
+  const platformResponse=new Promise<void>(resolve=>{releasePlatform=resolve;});
+  await page.route(/\/api\/(?:status|setup\/status)$/,async route=>{
+    await platformResponse;
+    await route.fallback();
+  });
+  await page.goto('/');
+  await expect(page.getByRole('heading',{name:'LMDash'})).toBeVisible();
+  await expect(page.getByText(/GPU memory|System RAM|Set up integrations|Scan folder/)).toHaveCount(0);
+  releasePlatform();
+  await open(page);
+  await expect(guide(page).getByRole('heading',{name:'Get started'})).toBeFocused();
+  await expect(guide(page)).toContainText(windowsCapabilities.model_launch.detail);
+  await expect(page.getByRole('button',{name:/Connect a running server|Run a model on this computer|Scan folder|Set up integrations|Stop model/})).toHaveCount(0);
+  await expect(page.getByText(/GPU memory|System RAM|No GPU telemetry|No RAM telemetry|CPU starter|Get llama\.cpp|Configure a model folder/)).toHaveCount(0);
+  await expect(page.getByRole('link',{name:/llama\.cpp install instructions|Hugging Face/})).toHaveCount(0);
+  await expect(page.getByRole('region',{name:'Integrations',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('region',{name:'Running server connection'})).toHaveCount(0);
+  await expect.poll(()=>f.requests.filter(r=>r==='GET /api/status').length).toBeGreaterThan(1);
+  const initialReads=['GET /api/setup/status','GET /api/status','GET /api/library'];
+  expect(f.requests.filter(r=>r.startsWith('Network:')||r.includes(' /api/')&&!initialReads.includes(r))).toEqual([]);
+
+  await guide(page).getByRole('button',{name:'Check again'}).press('Enter');
+  await expect(guide(page).getByRole('status')).toHaveText('Setup and model library checked.');
+  expect(f.setupPosts).toEqual([{path:'/api/setup/recheck',body:{},marker:'1'}]);
+
+  await page.getByRole('button',{name:'Help',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Optional integrations'})).toHaveCount(0);
+  await page.getByRole('button',{name:'Replay tour'}).press('Enter');
+  const tour=page.getByRole('region',{name:'Workspace tour'});
+  await expect(page.getByRole('region',{name:'Model library'})).toBeFocused();
+  await tour.getByRole('button',{name:'Next'}).press('Enter');
+  await expect(page.getByRole('region',{name:'Launch configuration'})).toBeFocused();
+  await expect(tour).toContainText('Step 2 of 3: Preset configuration');
+  await tour.getByRole('button',{name:'Next'}).press('Enter');
+  await expect(page.getByRole('region',{name:'Preview monitor'})).toBeFocused();
+  await tour.getByRole('button',{name:'Finish tour'}).press('Enter');
+  await expect(page.getByRole('button',{name:'Help',exact:true})).toBeFocused();
+
+  const path='C:\\Models\\Example.gguf';
+  await guide(page).getByRole('button',{name:'Add a GGUF you already have'}).press('Enter');
+  const add=page.getByRole('button',{name:'Add GGUF',exact:true});
+  await expect(add).toBeFocused();
+  await add.press('Enter');
+  const dialog=page.getByRole('dialog',{name:'Add GGUF'});
+  await expect(dialog.getByLabel('GGUF path')).toBeFocused();
+  await dialog.getByLabel('GGUF path').fill(path);
+  await dialog.getByRole('button',{name:'Add to library'}).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('heading',{name:'Added GGUF'})).toBeVisible();
+  await expect(resume(page)).toBeInViewport();
+  await resume(page).press('Enter');
+  await expect(guide(page)).toContainText(windowsCapabilities.model_launch.detail);
+  await expect(guide(page).getByRole('heading',{name:'Get started'})).toBeFocused();
+  expect(f.libraryPosts).toEqual([{path:'/api/library/add',body:{path}}]);
+  expect(f.requests.filter(r=>r.startsWith('Network:')||r.startsWith('POST /api/'))).toEqual(['POST /api/setup/recheck','POST /api/library/add']);
 });
 
 test('CPU starter engine verification timeout offers retry without recovery or refresh',async({page})=>{

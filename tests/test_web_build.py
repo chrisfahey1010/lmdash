@@ -8,9 +8,9 @@ import sys
 
 import pytest
 
-from release_fixtures import NODE_VERSION, candidate_source, commit, git, output_hashes, synthetic_stage
+from release_fixtures import NODE_VERSION, PROJECT_VERSION, candidate_source, commit, git, output_hashes, synthetic_stage
 
-TAG = 'v0.1.0-ci.0.104'
+TAG = f'v{PROJECT_VERSION}-ci.0.104'
 
 
 def cli(source, script, *args, env=None):

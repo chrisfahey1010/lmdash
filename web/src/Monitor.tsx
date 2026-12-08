@@ -24,7 +24,7 @@ function Journal({run}:{run:Run|null}){
   useEffect(()=>{if(follow&&ref.current)ref.current.scrollTop=ref.current.scrollHeight;},[feed.data,follow]);
   return <section className="panel journal" aria-label="Runtime journal"><div className="journal-head"><div><p className="kicker"><Terminal/> Output</p><h2>Runtime journal</h2></div><button className="follow" aria-label="Follow latest log output" aria-pressed={follow} onClick={()=>setFollow(v=>!v)}>{follow?<Pause/>:<ChevronDown/>}{follow?'Following':'Follow'}</button></div><div className="log-source"><i className={run?.managed?'live-dot':''}/>{run?.managed?`Managed · ${run.name||run.run_id}`:'Most recent managed run'}</div>{feed.error&&<Alert>{feed.error}</Alert>}<div className="log-view" ref={ref} tabIndex={0} aria-label="Log output">{lines.map((line,i)=><div className="log-line" key={i}><span aria-hidden="true">›</span><code>{line.length>4096?line.slice(0,4096)+'…':line}</code></div>)}{!lines.length&&!feed.error&&<div className="log-empty"><Terminal/><strong>{feed.data?'No output yet':'Reading journal…'}</strong><p>{feed.data?'Messages from managed runs appear here.':'Waiting for the local journal.'}</p></div>}</div></section>;
 }
-export default function Monitor({services,run,statusIssue,locked,onService,onSetup}:{services:Service[]|undefined;run:Run|null;statusIssue:string;locked:boolean;onService:(s:Service,a:string)=>void;onSetup:(trigger:HTMLButtonElement,target?:IntegrationTarget)=>void}){
+export default function Monitor({services,run,statusIssue,locked,onService,onSetup,waitingPlatform,previewReason,showJournal}:{services:Service[]|undefined;run:Run|null;statusIssue:string;locked:boolean;onService:(s:Service,a:string)=>void;onSetup:(trigger:HTMLButtonElement,target?:IntegrationTarget)=>void;waitingPlatform:boolean;previewReason?:string;showJournal:boolean}){
   const stale=!!statusIssue;
   const speech=services?.filter(s=>s.kind!=='Image'),image=services?.filter(s=>s.kind==='Image');
   function serviceRow(s:Service){
@@ -46,17 +46,19 @@ export default function Monitor({services,run,statusIssue,locked,onService,onSet
     </article>;
   }
   return <aside className="monitor" aria-label="Runtime monitor">
-    <section className="panel services" aria-label="Integrations" tabIndex={-1}>
-      <div className="panel-top"><h2><Plug aria-hidden="true"/> Integrations</h2></div>
+    <section className="panel services" aria-label={waitingPlatform?'Monitor':previewReason?'Preview monitor':'Integrations'} tabIndex={-1}>
+      <div className="panel-top"><h2>{waitingPlatform?'Monitor':previewReason?'Preview monitor':<><Plug aria-hidden="true"/> Integrations</>}</h2></div>
       <TourStop pane="monitor"/>
       <div className="service-list">
+        {waitingPlatform?<p className="service-empty">Waiting for dashboard status…</p>:previewReason?<p className="service-empty">{previewReason}</p>:<>
         {statusIssue&&<p className="service-empty" role="status">{statusIssue}{!!services?.length&&' Showing last known status.'}</p>}
         {!!speech?.length&&<><div className="list-label"><AudioLines aria-hidden="true"/> Speech services</div>{speech.map(serviceRow)}</>}
         {!stale&&!speech?.length&&!image?.length&&<p className="service-empty">{services?'No integrations connected.':'Waiting for service status…'}</p>}
         {!!image?.length&&<><div className="list-label"><Image aria-hidden="true"/> Image services</div>{image.map(serviceRow)}</>}
         <div className="integration-tools"><button id="monitor-integration-setup" onClick={e=>onSetup(e.currentTarget)}>Set up integrations</button></div>
+        </>}
       </div>
     </section>
-    <Journal key={run?.run_id??'last'} run={run}/>
+    {showJournal&&<Journal key={run?.run_id??'last'} run={run}/>}
   </aside>;
 }

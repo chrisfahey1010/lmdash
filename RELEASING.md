@@ -1,10 +1,11 @@
-# Release the Ubuntu desktop beta
+# Release the LMDash desktop beta from Ubuntu
 
 This is a maintainer checklist, not an install guide. Merging, pushing the
 release tag, creating a draft, publishing the draft, changing release settings,
 and deploying the site are separate decisions. GitHub Actions has read-only
 repository permissions; it never creates a tag or release. Do not change DNS or
-rebuild or restart the installed workstation checkout.
+rebuild or restart the installed workstation checkout. Windows is optional;
+an unqualified Windows build does not block the Ubuntu release.
 
 ## 1. Identify and retain the exact candidate
 
@@ -15,7 +16,12 @@ rebuild or restart the installed workstation checkout.
 2. After approval, push the exact prerelease tag for the reviewed commit. Its
    `vMAJOR.MINOR.PATCH` must match `pyproject.toml`; use a dotted Debian-compatible
    suffix, e.g. `v0.1.0-rc.1`. Do not promote a PR or manual `workflow_dispatch`
-   build: those are labeled `-ci.RUN.ATTEMPT`.
+   build: those are labeled `-ci.RUN.ATTEMPT`. The same tag triggers the
+   independent Windows builder on the same commit. Before tagging, review both
+   workflows on the integrated revision and decide whether to
+   [sign and qualify Windows](#5-optionally-sign-and-qualify-windows-11-x64)
+   or use the explicit [unsigned Windows beta](#6-optional-unsigned-windows-beta) procedure.
+   Keep the two workflows' run IDs separate.
 3. Identify the successful **Linux release candidate** tag-push run. Record its
    URL, run ID, attempt, full commit and exact tag. Retain that attempt's exact
    artifact before it expires, not a later run or rebuild. CI stages one locked
@@ -115,11 +121,12 @@ with the verified target package, and reopen. Removal retains profile data.
 Do not claim unverified rollback or platform support.
 
 The default **publication** inventory contains just the `.deb`, its checksum,
-and its manifest. It is not the six-file CI inventory:
+and its manifest. It is not the six-file CI inventory. Initialize both
+optional selections to empty:
 
 ```bash
-publish_names=$("${guard[@]}" assets "${identity[@]}")
-mapfile -t publish_assets <<< "$publish_names"
+windows_optional=()
+linux_optional=()
 ```
 
 Only after the separate no-admin guest pass, replace that list with the output
@@ -130,8 +137,21 @@ mapping the three exact tarball filenames to their SHA-256 values. The record
 must describe an actual executed qualification.
 
 ```bash
-publish_names=$("${guard[@]}" assets "${identity[@]}" --tarball-record "$TARBALL_RECORD" \
+linux_optional=(--tarball-record "$TARBALL_RECORD" \
   --qualified-dir "$QUALIFIED_DIR" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT")
+```
+
+Include Windows only after [its independent qualification](#5-optionally-sign-and-qualify-windows-11-x64).
+Then include its verified x64 requirements, limitations, publisher and hashes
+in the notes. Select the exact draft inventory from the approved options:
+
+```bash
+publication_inventory() { "${guard[@]}" assets "${identity[@]}" "${linux_optional[@]}" "${windows_optional[@]}"; }
+verify_retained() {
+  sha256sum --check --strict -- "$EVIDENCE_DIR/retained.sha256"
+  if ((${#windows_optional[@]})); then sha256sum --check --strict -- "$EVIDENCE_DIR/windows-retained.sha256"; fi
+}
+publish_names=$(publication_inventory)
 mapfile -t publish_assets <<< "$publish_names"
 ```
 
@@ -141,12 +161,12 @@ this tag. Read the exact tag and any peeled ref immediately before the write;
 
 ```bash
 cd "$QUALIFIED_DIR"
-sha256sum --check --strict -- "$EVIDENCE_DIR/retained.sha256"
+verify_retained
 gh api --hostname github.com --paginate --slurp "repos/$repo/releases?per_page=100" \
   | jq -e --arg tag "$TAG" 'all(.[][]; .tag_name != $tag)' >/dev/null
 tag_readback > "$EVIDENCE_DIR/pre-draft-tag.txt"
 gh release create "$TAG" "${publish_assets[@]}" --repo "github.com/$repo" --verify-tag \
-  --draft --prerelease --title "LMDash $TAG – Ubuntu desktop beta" --notes-file "$NOTES"
+  --draft --prerelease --title "LMDash $TAG – desktop beta" --notes-file "$NOTES"
 ```
 
 Read back the exact draft ID, tag, prerelease status, notes and inventory. Save
@@ -156,7 +176,7 @@ bytes, with no clobber or wildcard attachment:
 ```bash
 release_check() {
   "${guard[@]}" release "${identity[@]}" --repo "$repo" --state "$1" \
-    --json "$2" "${@:3}" --assets "${publish_assets[@]}"
+    --json "$2" "${@:3}" "${windows_optional[@]}" --assets "${publish_assets[@]}"
 }
 fetch_draft() { gh api --hostname github.com "repos/$repo/releases/$draft_id"; }
 compare_draft_bytes() {
@@ -182,7 +202,8 @@ back the exact remote tag immediately before publishing that numeric release ID:
 ```bash
 [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
 cd "$QUALIFIED_DIR"
-sha256sum --check --strict -- "$EVIDENCE_DIR/retained.sha256"
+verify_retained
+test "$(publication_inventory)" = "$(printf '%s\n' "${publish_assets[@]}")"
 compare_draft_bytes
 fetch_draft > "$EVIDENCE_DIR/pre-publication-draft.json"
 release_check draft "$EVIDENCE_DIR/pre-publication-draft.json" --expect-id "$draft_id"
@@ -224,9 +245,11 @@ left `null`. Verify the exact Cloudflare production commit and the public
 `/#install` anchor before changing README or SETUP from the working homepage URL
 to that fragment. Never populate the record just to make the anchor live.
 
-Only after the signed-out release checks pass, populate the single release
-record from the public release just verified. Include the no-admin path only
-after its separate pass.
+Only after the signed-out release checks pass, update the corresponding site
+record from the public release just verified. Include the Ubuntu no-admin path
+only after its separate pass. If Windows is not qualified, leave the site on
+its last independently verified Windows version (or no Windows link). Use a
+new approved tag for a later Windows release, not a published asset replacement.
 Run `npm test` at desktop and mobile sizes and check the preview links against
 signed-out downloads. Publish only with approval through existing Cloudflare
 Git integration. Verify the exact production commit and live CTA, download and
@@ -234,3 +257,165 @@ hash the `.deb`, then repeat the public URL through a real model response and
 Stop in a fresh Ubuntu guest without a terminal or preinstalled starter assets.
 If verification fails, restore the last verified site record or the explicit
 source-only state through the approved site workflow.
+
+## 5. Optionally sign and qualify Windows 11 x64
+
+### Rehearse first; provision signing only after approval
+
+Use a branch `workflow_dispatch` for the native **Windows release candidate**
+rehearsal. Ubuntu stages the locked production UI with `build_web.py`; one
+`windows-2025` x64 runner rechecks Git blob and UI bytes, freezes the app, and
+exercises the installed EXE. The unsigned `-ci` installer upload is opt-in;
+signed-in readers of this public repository can download it if uploaded.
+Windows Server CI is not Windows 11 desktop qualification. Complete the
+[standard-account pilot](docs/windows-installer-pilot.md#standard-account-windows-11-walkthrough)
+before approving signing. If setup or the downloaded engine is blocked, record
+which one failed. Do not disable Defender, SmartScreen or Smart App Control.
+
+Evaluate Microsoft Artifact Signing **Public Trust** first: Microsoft's
+[eligibility and identity validation](https://learn.microsoft.com/en-us/azure/trusted-signing/quickstart)
+include US/Canada individuals. Review the publisher identity it will expose
+and obtain the current [recurring Basic price](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+before buying. Compare with a publicly trusted code-signing certificate backed
+by a vendor signing service or hardware key on cost, key custody, and hosted
+CI compatibility. An alternative signer needs its own review and integration;
+a self-signed or Private Trust certificate is not a substitute.
+
+For the implemented Microsoft path, configure and read back the GitHub
+[`windows-release-signing` environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+**before** enabling signing. Allow deployment for only the exact approved tag,
+no branches; require an authorized reviewer and disable bypass. Use a
+short-lived Entra application secret with only the Artifact Signing Certificate
+Profile Signer role on the approved Public Trust profile. Store
+`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` **only** as secrets
+of that environment. Set its `ARTIFACT_SIGNING_ENDPOINT` (regional HTTPS URL,
+no trailing slash), `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE`, and
+`ARTIFACT_SIGNING_PUBLISHER` (exact signer certificate Subject). The
+`windows-build` environment needs no secrets. Set the repo variable
+`LMDASH_WINDOWS_SIGN_TAG` to the one approved tag before pushing it. Verify
+the workflow, event, tag and full commit at environment approval. Clear the
+opt-in and revoke the signing credential after retention.
+
+The tag must identify a reviewed commit already on public `main`. Without
+the exact signing opt-in, its Windows candidate is unsigned and ineligible
+for signed promotion. See the explicit [unsigned beta procedure](#6-optional-unsigned-windows-beta)
+for the only exception. When opted in, signing or configuration failures fail the
+Windows job, not silently fall back to unsigned. The
+[Microsoft client](https://learn.microsoft.com/en-us/azure/trusted-signing/how-to-signing-integrations)
+signs the launcher, and [Inno signs setup and its generated uninstaller](https://jrsoftware.org/ishelp/topic_setup_signtool.htm).
+The remaining executable images retain their existing bytes and signatures;
+the manifest records their hashes, signature status and publisher. The runner
+checks setup, launcher and uninstaller using
+[`signtool verify /pa /v /tw`](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+and reads back the expected subject and timestamp certificate. Hashes refer to
+the **final** setup. The separately downloaded engine is not signed by this
+workflow and must work under the default protections too.
+
+### Retain and qualify the exact signed tag run
+
+Use the tag and full commit checked in section 1, the separate
+`WINDOWS_RUN_ID` and `WINDOWS_RUN_ATTEMPT`, and a new absolute `WINDOWS_DIR`.
+Retain the artifact and compare signed status/publisher and all three hashes
+with the authenticated job summary for that exact attempt; never rebuild.
+
+```bash
+win="lmdash-$TAG-windows11-x64-setup.exe"
+win_files=("$win" "$win.sha256" "$win.manifest.json")
+win_artifact="lmdash-$TAG-windows11-x64-run-$WINDOWS_RUN_ID-attempt-$WINDOWS_RUN_ATTEMPT"
+win_run_json="$EVIDENCE_DIR/windows-run-attempt.json"
+gh api --hostname github.com "repos/$repo/actions/runs/$WINDOWS_RUN_ID/attempts/$WINDOWS_RUN_ATTEMPT" > "$win_run_json"
+jq -e --arg tag "$TAG" --arg sha "$COMMIT" --arg id "$WINDOWS_RUN_ID" --arg attempt "$WINDOWS_RUN_ATTEMPT" --arg repo "$repo" '
+  (.id | tostring) == $id and (.run_attempt | tostring) == $attempt and
+  .path == ".github/workflows/release-windows.yml" and .head_repository.full_name == $repo and
+  .head_branch == $tag and .head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success"
+' "$win_run_json" >/dev/null
+gh api --hostname github.com --paginate --slurp "repos/$repo/actions/runs/$WINDOWS_RUN_ID/artifacts?per_page=100" \
+  | jq -e --arg name "$win_artifact" '[.[].artifacts[] | select(.name == $name and .expired == false)]
+    | select(length == 1) | .[0]' > "$EVIDENCE_DIR/windows-artifact.json"
+win_id=$(jq -er '.id | select(type == "number" and . > 0)' "$EVIDENCE_DIR/windows-artifact.json")
+win_digest=$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' "$EVIDENCE_DIR/windows-artifact.json")
+win_zip="$EVIDENCE_DIR/windows-artifact.zip"
+gh api --hostname github.com "repos/$repo/actions/artifacts/$win_id/zip" > "$win_zip"
+printf '%s  %s\n' "$win_digest" "$win_zip" | sha256sum --check --strict
+cmp <(printf '%s\n' "${win_files[@]}" | LC_ALL=C sort) <(unzip -Z1 "$win_zip" | LC_ALL=C sort)
+mkdir -- "$WINDOWS_DIR"
+unzip -n "$win_zip" -d "$WINDOWS_DIR"
+/usr/bin/python3.12 -I -B -S "$REVIEWED_CHECKOUT/packaging/build_windows.py" verify \
+  --installer "$WINDOWS_DIR/$win" --expected-tag "$TAG" --expected-revision "$COMMIT" \
+  --expected-run-id "$WINDOWS_RUN_ID" --expected-attempt "$WINDOWS_RUN_ATTEMPT" > "$EVIDENCE_DIR/windows-manifest.json"
+jq -e '.signing.status == "authenticode"' "$EVIDENCE_DIR/windows-manifest.json" >/dev/null
+(cd "$WINDOWS_DIR"; sha256sum -- "${win_files[@]}") > "$EVIDENCE_DIR/windows-retained.sha256"
+```
+
+Use an approved browser download of the same setup EXE, not a rebuilt binary
+or copy that does not exercise normal Internet-download prompts. Match all
+three hashes against the summary and on the test devices before install.
+Verify setup's Authenticode subject and timestamp independently; the Ubuntu
+guard checks records and bytes, not Windows trust. Signing does not guarantee
+SmartScreen reputation. Use a clean Windows 11 x64 profile or VM **and** the
+physical x64 laptop, as standard users with normal protections. Record System
+type, installed RAM, `winver` build/revision, browser, publisher and actual
+protection prompts. Open LMDash from Start, choose **Get started**, download
+engine/model, then **Start → Test → Stop → Quit → reopen**. Require a real
+response, cleanup and preset readback without staging developer prerequisites
+or assets. Rehearse a true upgrade from a different retained setup, uninstall
+with data retention, and unknown-listener refusal without probing. If any gate
+is blocked, omit Windows rather than slipping the qualified Ubuntu release.
+
+Save a reviewed JSON `WINDOWS_RECORD` outside the asset directory. Use numeric
+`schema_version: 1`, `run_id`, `run_attempt`; exact `tag`, `source_revision`,
+`platform: "windows11-x64"`, `arch: "x64"`; the manifest's `signing` object
+(`status: "authenticode"`, `publisher`); and `sha256` keyed by the three exact
+filenames. `tests` contains `clean` and `laptop`, each with `result: "passed"`,
+`tester`, `device`, `windows_build` (e.g. `26200.9974`), `arch: "x64"`, `browser`,
+`protection_prompt` (explicit absence if appropriate), and `evidence`
+describing actual results and retained proof. Neither record nor run snapshot
+is a release asset. Copy only the exact files and set the options **after**
+initializing the arrays and **before** selecting `publication_inventory` in
+section 3:
+
+```bash
+for file in "${win_files[@]}"; do
+  (set -o noclobber; dd status=none if="$WINDOWS_DIR/$file" > "$QUALIFIED_DIR/$file")
+  cmp "$WINDOWS_DIR/$file" "$QUALIFIED_DIR/$file"
+done
+windows_optional=(--windows-record "$WINDOWS_RECORD" --windows-dir "$QUALIFIED_DIR" \
+  --windows-run-json "$win_run_json" --windows-run-id "$WINDOWS_RUN_ID" --windows-run-attempt "$WINDOWS_RUN_ATTEMPT")
+```
+
+## 6. Optional unsigned Windows beta
+
+Use only with explicit approval and a new `vX.Y.Z-beta.N` tag (positive `N`
+without leading zeros) on reviewed public `main`. Don't opt this tag into
+signing. This path is for a labeled prerelease, not for an unsigned RC or
+an Actions-only dispatch pilot. Linux qualification is unchanged. Retain the
+exact successful tag-run installer and sidecars with the same run/attempt,
+inventory, and digest checks as above. For this path, verify the manifest has
+`signing: "unsigned"` and Windows reports `NotSigned` on that EXE.
+
+Run the exact candidate from an approved HTTPS browser download of the setup
+EXE on clean Windows 11 x64 as a standard user. Match the checksum before
+install. Leave normal Windows protections on; if the download, setup or
+downstream engine is blocked, record where and don't promote. Run the guided
+starter from an empty profile through a real response, Stop, Quit and preset
+readback. Check upgrade, uninstall, and refusal on an unknown listener. Capture
+the clean environment's build, browser and actual protection prompt or its
+absence, plus measured disk and RAM use for the site. A prior laptop pilot is
+separate context, not evidence for the tag build and not a request for specs.
+
+Use the same qualification record and inventory procedure above with these
+differences: `signing` is the literal string `"unsigned"`; `tests` contains only
+`clean`, with `browser_download: true` and `normal_protections: true` in addition
+to the regular evidence fields. Keep the authored record and raw run evidence
+outside the release asset directory. Put this warning on the first line of
+both the draft and published prerelease notes:
+
+> **Windows 11 x64: unsigned beta.** Windows may warn or block this installer. If Windows blocks it, stop. Do not turn off Windows protections.
+
+Copy the warning itself without the Markdown blockquote marker. Append
+`--allow-unsigned-windows-beta` to `windows_optional` for the `assets` check
+and both `release` readbacks. This flag does not skip the three exact files,
+manifest, tag-run, or qualification checks. Publish only on approval, and
+download all three files signed out to compare to the retained bytes before
+activating the site's unsigned beta record. Repeat the clean Windows flow with
+the real site button and remove only the Windows pointer if it fails.
