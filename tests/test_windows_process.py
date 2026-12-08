@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 import time
 
@@ -170,6 +171,38 @@ def test_native_resume_failure_terminates_assigned_suspended_root(tmp_path, monk
 
 
 @native
+def test_native_child_drains_both_streams_until_exit(tmp_path):
+    argv = _child(tmp_path, """
+import sys
+assert sys.stdin.buffer.read() == b''
+sys.stdout.buffer.write(b'ggml_vulkan: Found 1 Vulkan devices:\\r\\n')
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'llama_prepare_model_devices: using device Vulkan0 (Fixture \\xff) (unknown id) - 4096 MiB free\\r\\n')
+sys.stderr.buffer.flush()
+sys.stdout.buffer.write(b'x' * (512 * 1024) + b'\\n')
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'load_tensors: offloaded 9/9 layers to GPU\\n')
+sys.stderr.buffer.flush()
+sys.stdout.buffer.write(b'load_tensors:     Vulkan0 model buffer size = 128.00 MiB')
+sys.stdout.buffer.flush()
+raise SystemExit(7)
+""")
+    child = win.launch(argv, PYTHON.parent)
+    try:
+        _eventually(lambda: child.exit_code() == 7)
+        child.stop()
+        assert child.startup_lines() == child.log_lines() == [
+            "ggml_vulkan: Found 1 Vulkan devices:",
+            "llama_prepare_model_devices: using device Vulkan0 (Fixture \ufffd) (unknown id) - 4096 MiB free",
+            "load_tensors: offloaded 9/9 layers to GPU",
+            "load_tensors:     Vulkan0 model buffer size = 128.00 MiB",
+        ]
+        assert child.exit_code() == 7 and not child.alive()
+    finally:
+        child.stop()
+
+
+@native
 def test_native_process_handles_are_not_inheritable(tmp_path):
     argv = _child(tmp_path, "import time; time.sleep(120)")
     process = win.launch(argv, PYTHON.parent)
@@ -317,7 +350,8 @@ def test_native_job_structure_sizes_on_64_bit_python():
 
 
 def _fixture_identity():
-    api = SimpleNamespace(wait=lambda _: False, GetProcessId=lambda _: LIVE_PID, creation_time=lambda _: 12345)
+    api = SimpleNamespace(wait=lambda _: False, GetProcessId=lambda _: LIVE_PID, creation_time=lambda _: 12345,
+                          exit_code=lambda _: 0)
     process = win.WindowsProcess(api, 1, 2, LIVE_PID)
     process._creation = 12345
     process._in_job = True
@@ -489,6 +523,178 @@ def test_probe_drains_buffered_output_only_after_confirming_job_empty(monkeypatc
     monkeypatch.setattr(win, "_api", lambda: api)
     monkeypatch.setattr(win, "_start", lambda _argv, _cwd, *, stdio: process)
     assert win.probe((r"C:\engine\a.exe",), Path(r"C:\engine")).splitlines() == ["first", "second\ufffd"]
+
+
+def test_launch_drains_high_output_and_keeps_private_text_out(monkeypatch):
+    process, api = _fixture_identity()
+    releases = []
+    vulkan = [
+        "ggml_vulkan: Found 1 Vulkan devices:",
+        "llama_prepare_model_devices: using device Vulkan0 (Fixture \ufffd) (unknown id) - 4096 MiB free",
+        "load_tensors: offloaded 33/33 layers to GPU",
+        "load_tensors:      Vulkan0 model buffer size = 1024.00 MiB",
+    ]
+    first = "\r\n".join([*vulkan, "srv  server_run_i: model loaded", ""]).encode()
+    first = first.replace(b"\xef\xbf\xbd", b"\xff")
+    final = "slot print_timing: id  0 | task 1 |    graphs reused =       1234"
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.setblocking(False)
+        writer.settimeout(5)
+
+        @contextmanager
+        def pipe():
+            try:
+                yield reader, (2, 3), lambda: releases.append("child stdio")
+            finally:
+                releases.append("reader")
+
+        def read(sock, limit):
+            assert releases == ["child stdio"]
+            try:
+                return sock.recv(min(limit, 17)) or None
+            except BlockingIOError:
+                return b""
+
+        api.capture_pipe = pipe
+        api.read_available = read
+        api.CloseHandle = lambda _: True
+        monkeypatch.setattr(win, "_api", lambda: api)
+        monkeypatch.setattr(win, "_start", lambda *_args, stdio, prepare: prepare(process) or process)
+        child = win.launch((r"C:\engine\a.exe",), Path(r"C:\engine"))
+        try:
+            writer.sendall(first)
+            _eventually(lambda: child.startup_lines() == vulkan)
+            writer.sendall(b"srv   log_server_r: request: PRIVATE-PROMPT\ncontinuation PRIVATE-PROMPT\n"
+                           b'srv  operator(): got exception: {"message":"PRIVATE-PROMPT"}\n')
+            writer.sendall(b"x" * (32 * 1024) + vulkan[2].encode() + b"\n")
+            marker = "slot print_timing: id  0 | task 1 |    graphs reused =          1"
+            writer.sendall(marker.encode() + b"\n")
+            _eventually(lambda: child.log_lines()[-1:] == [marker])
+            tail = child.log_lines()
+            assert not any("PRIVATE-PROMPT" in line for line in tail)
+            assert tail.count(vulkan[2]) == 1  # oversized line's suffix wasn't treated as evidence
+            writer.sendall((b"slot print_timing: id  0 | task 1 |    graphs reused =          0\r\n") * 5000)
+            writer.sendall(final.encode())  # final line arrives without a newline
+            writer.shutdown(socket.SHUT_WR)
+            _eventually(lambda: releases == ["child stdio", "reader"])
+            tail = child.log_lines()
+            assert tail[-1] == final and 1 < len(tail) <= 200
+            assert vulkan[2] not in tail
+            assert child.startup_lines() == vulkan
+            tail.clear()
+            assert child.log_lines()[-1] == final
+        finally:
+            writer.close()
+            process.close()
+
+
+def test_stop_drains_last_output_and_preserves_the_root_exit_code(monkeypatch):
+    process, api = _fixture_identity()
+    first_read = threading.Event()
+    root_exited = threading.Event()
+    pipe_closed = threading.Event()
+    chunks = iter([b"srv  server_run_i: exiting due to model loading error", b""])
+    closed = []
+
+    @contextmanager
+    def pipe():
+        try:
+            yield 4, (2, 3), lambda: None
+        finally:
+            pipe_closed.set()
+
+    def read(_pipe, _limit):
+        first_read.set()
+        return next(chunks, b"") if root_exited.is_set() else b""
+
+    api.capture_pipe = pipe
+    api.read_available = read
+    api.wait = lambda _: root_exited.is_set()
+    api.exit_code = lambda _: 259  # actual exit status can equal STILL_ACTIVE
+    api.active_processes = lambda _: 0
+    api.CloseHandle = lambda handle: closed.append(handle) or True
+    monkeypatch.setattr(win, "_api", lambda: api)
+    monkeypatch.setattr(win, "_start", lambda *_args, stdio, prepare=None: (prepare and prepare(process)) or process)
+    child = win.launch((r"C:\engine\a.exe",), Path(r"C:\engine"))
+    try:
+        assert first_read.wait(2)
+        assert child.exit_code() is None and child.exit_detail() is None
+        root_exited.set()
+        child.stop()
+        assert pipe_closed.is_set() and closed == [1, 2]
+        assert child.exit_code() == 259
+        assert child.exit_detail() == "Windows engine exited with exit code 259."
+        assert child.log_lines() == ["srv  server_run_i: exiting due to model loading error"]
+    finally:
+        child.close()
+
+
+def test_reader_start_failure_never_resumes_child_and_keeps_unsettled_job(monkeypatch):
+    calls = []
+
+    @contextmanager
+    def startup_attributes(job, handles):
+        assert job == 1 and handles == (4, 5)
+        yield None
+
+    @contextmanager
+    def capture_pipe():
+        try:
+            yield 6, (4, 5), lambda: calls.append("parent stdio released")
+        finally:
+            calls.append("reader closed")
+
+    def create(_application, _command, _pa, _ta, inherit, flags, _env, _dir, startup, info):
+        assert inherit and flags & win._CREATE_SUSPENDED
+        s = startup._obj.startup
+        assert s.dwFlags & win._STARTF_USESTDHANDLES
+        assert (s.hStdInput, s.hStdOutput, s.hStdError) == (4, 5, 5)
+        info._obj.hProcess, info._obj.hThread, info._obj.pid = 2, 3, LIVE_PID
+        return True
+
+    def is_member(_process, _job, member):
+        member._obj.value = 1
+        return True
+
+    def no_thread(_thread):
+        raise RuntimeError("cannot start fixture reader")
+
+    api = SimpleNamespace(
+        child_environment=lambda: None, CreateJobObjectW=lambda *_: 1, SetInformationJobObject=lambda *_: True,
+        startup_attributes=startup_attributes, capture_pipe=capture_pipe, CreateProcessW=create,
+        IsProcessInJob=is_member, GetProcessId=lambda _: LIVE_PID, creation_time=lambda _: 12345,
+        ResumeThread=lambda _: pytest.fail("unmonitored child was resumed"), wait=lambda _: False,
+        active_processes=lambda _: 1, TerminateJobObject=lambda *_: calls.append("terminate job") or True,
+        CloseHandle=lambda handle: calls.append(handle) or True, exit_code=lambda _: 1,
+    )
+    monkeypatch.setattr(win, "_api", lambda: api)
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    monkeypatch.setattr(win, "_STOP_SECONDS", 0)
+    with pytest.raises(win.LaunchCleanupError) as error:
+        win.launch((r"C:\engine\a.exe",), Path(r"C:\engine"))
+    process = error.value.process
+    try:
+        assert calls == ["parent stdio released", "reader closed", "terminate job", 3]
+        assert isinstance(error.value.__cause__, TimeoutError)
+        assert not process.alive()
+        api.active_processes = lambda _: 0
+        api.wait = lambda _: True
+        process.stop()
+        assert calls[-2:] == [1, 2]
+    finally:
+        process.close()
+
+
+def test_startup_snapshot_includes_placement_conflicts_and_allocation_errors():
+    output = win._RunOutput(None, None)
+    messages = [
+        "llama_prepare_model_devices: using device CPU (Unexpected CPU) (unknown id) - 1024 MiB free",
+        "llama_init_from_model: failed to allocate compute buffers",
+    ]
+    for line in messages:
+        output._record(line.encode())
+    assert output.snapshot(startup=True) == messages
 
 
 def test_stop_timeout_keeps_authority_for_retry(monkeypatch):

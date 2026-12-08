@@ -1,4 +1,4 @@
-"""Process authority for the verified Windows CPU engine (Windows 11).
+"""Process authority for verified Windows engines (Windows 11).
 
 Only launch an already verified, private engine directory. This layer does not
 verify binaries or authorize runs; it does not adopt processes from history.
@@ -6,6 +6,7 @@ TCP attribution is a bounded Windows table snapshot, not authentication or an
 atomic socket handoff. Check the connected client socket *before* sending bytes.
 """
 
+from collections import deque
 from contextlib import contextmanager, ExitStack
 import ctypes as C
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ import ipaddress
 import math
 from pathlib import Path, PureWindowsPath
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -50,6 +52,11 @@ _OPEN_EXISTING = 3
 _INVALID_HANDLE = HANDLE(-1).value
 _PIPE_CLOSED = (109, 233)  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
 _PROBE_OUTPUT_BYTES = 256 * 1024
+_OUTPUT_CHUNK_BYTES = 16 * 1024
+_OUTPUT_LINE_BYTES = 4 * 1024
+_OUTPUT_DRAIN_BYTES = 256 * 1024
+_LOG_LINES = 200
+_STARTUP_LINES = 64
 _STATUS_DLL_NOT_FOUND = 0xC0000135
 _VC_RUNTIME_HELP = ('The Windows engine could not find a required DLL. Install or repair the '
                     'Microsoft Visual C++ 2015–2022 x64 Redistributable, then verify the engine again.')
@@ -269,20 +276,21 @@ class _Win32:
             self.CloseHandle(read)
 
     def read_available(self, pipe, limit):
+        """Read one chunk without waiting on a writer; None denotes pipe EOF."""
         available = DWORD()
         if not self.PeekNamedPipe(pipe, None, 0, None, C.byref(available), None):
             code = C.get_last_error()
             if code in _PIPE_CLOSED:
-                return b""
+                return None
             raise _error("PeekNamedPipe", code)
         if not available.value:
             return b""
-        size = min(available.value, limit, 16384)
+        size = min(available.value, limit, _OUTPUT_CHUNK_BYTES)
         buffer, read = C.create_string_buffer(size), DWORD()
         if not self.ReadFile(pipe, buffer, size, C.byref(read), None):
             code = C.get_last_error()
             if code in _PIPE_CLOSED:
-                return b""
+                return None
             raise _error("ReadFile", code)
         return buffer[:read.value]
 
@@ -421,6 +429,133 @@ class EngineDependencyError(OSError):
         super().__init__(_VC_RUNTIME_HELP)
 
 
+# The managed argv never enables verbose prompts, and the clean environment
+# excludes logging overrides. Even then, b12359 can log request-derived text
+# in exception messages. Retain known diagnostics, not arbitrary engine output.
+_STARTUP_DIAGNOSTIC = re.compile(
+    r"ggml_vulkan: .*"
+    r"|load_backend: loaded Vulkan backend from .+"
+    r"|llama_prepare_model_devices: using device [A-Za-z0-9_]+ \(.+\) \(.+\) - [0-9]+ MiB free"
+    r"|load_tensors: (?:offloaded [0-9]+/[0-9]+ layers to GPU| *Vulkan[0-9]+ model buffer size += +[0-9.]+ MiB)"
+    r"|llama_init_from_model: failed to allocate compute buffers"
+    r"|srv +load_model: failed to load model, '.+'"
+)
+_LOG_DIAGNOSTIC = re.compile(
+    r"load_backend: loaded CPU backend from .+"
+    r"|load_tensors: +(?:CPU|CPU_Mapped|Vulkan_Host) model buffer size += +[0-9.]+ MiB"
+    r"|(?:llama_context|llama_kv_cache): +[A-Za-z0-9_]+ (?:compute|KV) buffer size += +[0-9.]+ MiB"
+    r"|llama_model_load_from_file_impl: error loading model: .+"
+    r"|srv +[A-Za-z_]+: (?:initializing \.\.\.|loading model '.+'|model loaded|"
+    r"failed to initialize HTTP server|exiting due to (?:model loading|HTTP server) error|"
+    r"listening on https?://127\.0\.0\.1:[0-9]+)"
+    r"|slot +print_timing: id +[0-9]+ \| task -?[0-9]+ \| +(?:graphs reused = +[0-9]+|"
+    r"(?:prompt eval|eval|total) time = +[0-9.]+ ms / +[0-9]+ tokens"
+    r"(?: \([0-9. ]+ ms per token, +[0-9.]+ tokens per second\))?)"
+)
+_MODEL_LOADED = re.compile(r"srv +[A-Za-z_]+: model loaded")
+
+
+class _RunOutput:
+    """One pipe reader, with independent first-startup and rolling snapshots."""
+
+    def __init__(self, api, pipe):
+        self._api = api
+        self._pipe = pipe
+        self._tail: deque[str] = deque(maxlen=_LOG_LINES)
+        self._startup: list[str] = []
+        self._model_loaded = False
+        self._lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self._done = threading.Event()
+        self._discard = False
+
+    def start(self, resources: ExitStack):
+        # Transfer the reader only, after the parent copies of child stdio
+        # have closed. From here the worker is the sole user of the handle.
+        owned = resources.pop_all()
+        try:
+            thread = threading.Thread(target=self._read, args=(owned,), name="lmdash-windows-output", daemon=True)
+            thread.start()
+        except Exception as error:
+            try:
+                owned.close()
+            finally:
+                self._done.set()
+            raise OSError("Could not start Windows engine output capture") from error
+
+    def abandon(self):
+        self._discard = True
+        self._shutdown.set()
+
+    def finish(self, deadline):
+        self._shutdown.set()
+        if not self._done.wait(max(0, deadline - time.monotonic())):
+            self.abandon()  # diagnostic loss does not undo proven Job settlement
+
+    def snapshot(self, *, startup=False) -> list[str]:
+        with self._lock:
+            return list(self._startup if startup else self._tail)
+
+    def _record(self, raw):
+        line = raw.decode("utf-8", errors="replace").rstrip("\r")
+        if not line.isprintable():
+            return
+        evidence = _STARTUP_DIAGNOSTIC.fullmatch(line) is not None
+        if not evidence and not _LOG_DIAGNOSTIC.fullmatch(line):
+            return
+        with self._lock:
+            self._tail.append(line)
+            if evidence and not self._model_loaded and len(self._startup) < _STARTUP_LINES:
+                self._startup.append(line)
+            if _MODEL_LOADED.fullmatch(line):
+                self._model_loaded = True
+
+    def _read(self, resources):
+        try:
+            with resources:
+                self._drain()
+        except OSError:
+            with self._lock:
+                self._tail.append("Windows engine output capture failed.")
+        finally:
+            self._done.set()
+
+    def _drain(self):
+        pending = bytearray()
+        oversized = False
+        remaining = _OUTPUT_DRAIN_BYTES
+        while not self._discard:
+            # Only after settlement is an empty read sufficient to stop. Take
+            # the event snapshot *before* reading so a racing last write isn't
+            # mistaken for EOF. Bound the final drain even with a stray writer.
+            finishing = self._shutdown.is_set()
+            chunk = self._api.read_available(self._pipe, min(_OUTPUT_CHUNK_BYTES, remaining))
+            if chunk is None or (not chunk and finishing):
+                if pending and not oversized:
+                    self._record(pending)
+                return
+            if not chunk:
+                self._shutdown.wait(0.01)
+                continue
+            parts = chunk.split(b"\n")
+            for i, part in enumerate(parts):
+                if not oversized:
+                    if len(pending) + len(part) <= _OUTPUT_LINE_BYTES:
+                        pending.extend(part)
+                    else:
+                        pending.clear()
+                        oversized = True
+                if i != len(parts) - 1:
+                    if pending:
+                        self._record(pending)
+                        pending.clear()
+                    oversized = False
+            if finishing:
+                remaining -= len(chunk)
+                if remaining <= 0:
+                    return
+
+
 class WindowsProcess:
     def __init__(self, api, job, process, pid):
         self.pid = pid
@@ -433,6 +568,33 @@ class WindowsProcess:
         self._settled = False
         self._abandoned = False
         self._lock = threading.RLock()
+        self._output: _RunOutput | None = None
+        self._exit_code: int | None = None
+
+    def log_lines(self) -> list[str]:
+        return self._output.snapshot() if self._output else []
+
+    def startup_lines(self) -> list[str]:
+        return self._output.snapshot(startup=True) if self._output else []
+
+    def exit_code(self) -> int | None:
+        """Return the exact root's status once signaled, including after Stop."""
+        with self._lock:
+            if self._exit_code is None and self._process:
+                try:
+                    if self._api.wait(self._process):
+                        self._exit_code = self._api.exit_code(self._process)
+                except OSError:
+                    pass  # diagnostics never establish ownership or settlement
+            return self._exit_code
+
+    def exit_detail(self) -> str | None:
+        code = self.exit_code()
+        if code is None:
+            return None
+        if code == _STATUS_DLL_NOT_FOUND:
+            return _VC_RUNTIME_HELP
+        return f"Windows engine exited with exit code {code}."
 
     def _live_identity(self) -> bool:
         return bool(
@@ -451,14 +613,7 @@ class WindowsProcess:
                 return False
 
     def dependency_failure(self) -> str | None:
-        with self._lock:
-            try:
-                if (self._process and not self._stopping and self._api.wait(self._process)
-                        and self._api.exit_code(self._process) == _STATUS_DLL_NOT_FOUND):
-                    return _VC_RUNTIME_HELP
-            except OSError:
-                pass
-        return None
+        return _VC_RUNTIME_HELP if self.exit_code() == _STATUS_DLL_NOT_FOUND else None
 
     def owns_listener(self, port: int) -> bool:
         if not _valid_port(port):
@@ -511,6 +666,8 @@ class WindowsProcess:
         with self._lock:
             self._stopping = True
             self._abandoned = not self._settled
+            if self._output:
+                self._output.abandon()
             self._close_handles()
 
     def _wait_empty(self, deadline: float) -> None:
@@ -545,6 +702,9 @@ class WindowsProcess:
                     _check(self._api.TerminateJobObject(self._job, 1), "TerminateJobObject")
                 self._wait_empty(deadline)
                 self._settled = True
+                self.exit_code()
+                if self._output:
+                    self._output.finish(deadline)
             self._close_handles()
 
 
@@ -579,7 +739,7 @@ def _require_engine_launch():
         raise OSError('Windows engine launch from this frozen dashboard entry point is not supported')
 
 
-def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
+def _start(argv: tuple[str, ...], cwd: Path, *, stdio=(), prepare=None) -> WindowsProcess:
     _require_engine_launch()
     application, command, directory = _command(argv, cwd)
     api = _api()
@@ -620,6 +780,8 @@ def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
         process._creation = api.creation_time(info.hProcess)
         if api.GetProcessId(info.hProcess) != process.pid or not process._creation:
             raise OSError("Windows process identity could not be established")
+        if prepare:
+            prepare(process)  # Capture startup failure must not resume the child.
         previous = api.ResumeThread(info.hThread)
         if previous == 0xFFFFFFFF:
             raise _error("ResumeThread")
@@ -642,8 +804,18 @@ def _start(argv: tuple[str, ...], cwd: Path, *, stdio=()) -> WindowsProcess:
 
 
 def launch(argv: tuple[str, ...], cwd: Path) -> WindowsProcess:
-    """Start a verified executable with literal argv in its own Win32 Job."""
-    return _start(argv, cwd)
+    """Start a verified executable with bounded, per-Job diagnostics."""
+    _require_engine_launch()
+    api = _api()
+    with ExitStack() as handles:
+        pipe, stdio, release_startup_handles = handles.enter_context(api.capture_pipe())
+
+        def prepare(process):
+            release_startup_handles()
+            process._output = _RunOutput(api, pipe)
+            process._output.start(handles)
+
+        return _start(argv, cwd, stdio=stdio, prepare=prepare)
 
 
 def _check_probe_exit(exit_code):
@@ -668,10 +840,12 @@ def probe(argv: tuple[str, ...], cwd: Path, timeout: float = 6) -> str:
 
     def read_chunk(pipe):
         data = api.read_available(pipe, _PROBE_OUTPUT_BYTES - len(output) + 1)
+        if not data:
+            return False
         output.extend(data)
         if len(output) > _PROBE_OUTPUT_BYTES:
             raise OSError("Windows probe exceeded its output limit")
-        return bool(data)
+        return True
 
     with api.capture_pipe() as (pipe, stdio, release_startup_handles):
         process = _start(argv, cwd, stdio=stdio)
