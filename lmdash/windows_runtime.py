@@ -18,12 +18,13 @@ from typing import Protocol
 
 from .adapters import LLAMA_CPP, EngineCatalog, LaunchSpec
 from .endpoints import LoopbackEndpoint, owned_starter_ready, read_starter_completion
-from .engine import (LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, windows_cpu_argv,
-                     windows_cpu_starter_argv, windows_workspace_options)
+from .engine import (LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, supports_windows_vulkan,
+                     windows_cpu_argv, windows_cpu_starter_argv, windows_vulkan_argv, windows_workspace_options)
 from .library import Library
 from .runtime_capabilities import Feature, RuntimeCapabilities
 from .settings import CONFIG_VERSION, ReservationBusy, Settings, validate_port
 from .windows_process import EngineDependencyError, LaunchCleanupError
+from .windows_vulkan import GPU_FAILURE, VulkanDevice, hardware_offload, parse_devices
 
 
 def _unavailable(detail: str) -> Feature:
@@ -42,17 +43,27 @@ CAPABILITIES: RuntimeCapabilities = {
 }
 
 
+@dataclass(frozen=True)
+class _GPUCheck:
+    signature: tuple
+    capabilities: LlamaCapabilities
+    selection_scope: str
+    devices: tuple[VulkanDevice, ...]
+    selected: VulkanDevice | None
+
+
 class WindowsSetup:
     id = LLAMA_CPP
 
     def __init__(self, library: Library, assets, default_port: int, *, probe, hold_model=None,
-                 log_event=None, installed=False, runtime_supported=True):
+                 log_event=None, installed=False, runtime_supported=True, gpu=None):
         if hold_model is None:
             from .windows_profile import hold_local_file_identity
 
             hold_model = hold_local_file_identity
         self.library = library
         self.assets = assets
+        self.gpu = gpu
         self.default_port = default_port
         self.probe = probe
         self._hold_model = hold_model
@@ -62,6 +73,9 @@ class WindowsSetup:
         self._checked: tuple[tuple, LlamaCapabilities] | None = None
         self._verification = Lock()
         self._review_scope = secrets.token_hex(16)
+        self._gpu_lock = Lock()
+        self._gpu_checked: _GPUCheck | None = None
+        self._gpu_failure: tuple[tuple | None, str] | None = None
 
     @staticmethod
     def _signature(read):
@@ -92,6 +106,98 @@ class WindowsSetup:
     def models(self) -> list[dict]:
         return self.library.models()
 
+    @staticmethod
+    def _public_device(check: _GPUCheck, device: VulkanDevice) -> dict:
+        key = sha256(repr((check.selection_scope, device)).encode()).hexdigest()
+        return {'id': key, 'name': device.name}
+
+    def workspace_status(self, *, cpu_signature=...) -> dict:
+        from .windows_starter_assets import ENGINE
+
+        if cpu_signature is ...:
+            cpu_signature = self._signature(self.assets.engine_signature)
+        result = {'cpu': {'asset': ENGINE.public(), 'state': self._cpu_state(cpu_signature)}}
+        if self.gpu is None:
+            return result
+        signature = self._signature(self.gpu.engine_signature)
+        check = self._gpu_checked
+        failure = self._gpu_failure
+        gpu = {'asset': self.gpu.asset.public(), 'devices': [], 'selected': None}
+        if not self._runtime_supported:
+            gpu['state'] = 'unsupported'
+        elif signature is None:
+            gpu['state'] = 'missing'
+        elif check is not None and check.signature == signature:
+            if check.selected is not None:
+                gpu.update(state='verified', selected=self._public_device(check, check.selected))
+            elif check.devices:
+                gpu['state'] = 'select_device'
+            else:
+                gpu.update(state='no_device', detail='No usable hardware Vulkan device was found. Check your graphics driver or choose CPU.')
+            gpu['devices'] = [self._public_device(check, device) for device in check.devices]
+        elif failure is not None and failure[0] == signature:
+            gpu.update(state='failed', detail=failure[1])
+        else:
+            gpu['state'] = 'unchecked'
+        return {**result, 'gpu': gpu}
+
+    def gpu_access(self):
+        if not self._runtime_supported or self.gpu is None:
+            raise RuntimeError('The pinned Vulkan engine is unavailable on this runtime.')
+        return self.gpu
+
+    @contextmanager
+    def _reserve_gpu(self):
+        if not self._gpu_lock.acquire(blocking=False):
+            raise ReservationBusy('A Windows Vulkan operation is in progress. Refresh and try again.')
+        try:
+            yield
+        finally:
+            self._gpu_lock.release()
+
+    def _gpu_probe(self, flag: str) -> str:
+        binary = self.gpu_access().engine_path
+        try:
+            return self.probe((str(binary), flag), binary.parent, timeout=6)
+        except LaunchCleanupError as exc:
+            exc.process.close()  # probes are never granted run authority
+            raise RuntimeError('The Vulkan compatibility check did not settle. Quit and reopen LMDash.') from exc
+        except EngineDependencyError as exc:
+            raise RuntimeError(f'Vulkan runtime dependency unavailable. Check your graphics driver. {exc}') from None
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError('Could not check the Vulkan graphics driver and device. Check the driver or choose CPU.') from exc
+
+    def verify_gpu(self) -> dict:
+        assets = self.gpu_access()
+        with self._reserve_gpu():
+            self._gpu_checked = self._gpu_failure = None
+            with assets.hold_engine() as signature:
+                try:
+                    checked = parse_capabilities(self._gpu_probe('--version'), self._gpu_probe('--help'))
+                    if not supports_windows_vulkan(checked):
+                        raise ValueError('The pinned Vulkan engine did not advertise the required offline full-offload flags.')
+                    devices = parse_devices(self._gpu_probe('--list-devices'))
+                    if assets.engine_signature() != signature:
+                        raise ValueError('The Vulkan engine changed during verification.')
+                except (RuntimeError, ValueError) as exc:
+                    self._gpu_failure = (signature, str(exc))
+                else:
+                    self._gpu_checked = _GPUCheck(signature, checked, secrets.token_hex(16), devices,
+                                                  devices[0] if len(devices) == 1 else None)
+        return self.status()
+
+    def select_gpu(self, device_id: str) -> dict:
+        assets = self.gpu_access()
+        with self._reserve_gpu():
+            check = self._gpu_checked
+            if check is None or self._signature(assets.engine_signature) != check.signature:
+                raise RuntimeError('Verify the current Vulkan engine before choosing a device.')
+            selected = next((item for item in check.devices if self._public_device(check, item)['id'] == device_id), None)
+            if selected is None:
+                raise RuntimeError('The verified Vulkan device list changed. Recheck before choosing a device.')
+            self._gpu_checked = _GPUCheck(check.signature, check.capabilities, check.selection_scope, check.devices, selected)
+        return self.status()
+
     def status(self) -> dict:
         from .windows_starter_assets import ENGINE, MODEL
 
@@ -110,7 +216,7 @@ class WindowsSetup:
             'model': {'state': 'available' if available else 'not_configured',
                       'reason': 'gguf_available' if available else 'gguf_not_configured'},
             'observation': None,
-            'workspace': {'cpu': {'asset': ENGINE.public(), 'state': self._cpu_state(engine)}},
+            'workspace': self.workspace_status(cpu_signature=engine),
             'starter': {'engine': ENGINE.public(), 'model': MODEL.public(), 'engine_downloaded': engine is not None,
                         'model_downloaded': downloaded, 'engine_verified': verified, 'model_id': model_id,
                         'blocked_engine': False, 'launch': {'model_id': model_id, 'engine': LLAMA_CPP,
@@ -122,32 +228,58 @@ class WindowsSetup:
         options = windows_workspace_options(options, self.default_port)
         if not model['available'] or model['shards'] != [model['path']]:
             raise ValueError('Choose an available single-file local text GGUF and recheck it if it changed.')
-        checked = self._checked
-        assets = self.assets
-        if checked is None or self._signature(assets.engine_signature) != checked[0] or not self._runtime_supported:
-            raise RuntimeError('Set up or verify the pinned Windows CPU engine before launching.')
+        cpu = self._checked
+        gpu = self._gpu_checked if options['gpu_layers'] == 'all' else None
+        device = None if gpu is None else gpu.selected
+        if options['gpu_layers'] == 'all':
+            assets = self.gpu_access()
+            if gpu is None or device is None or self._signature(assets.engine_signature) != gpu.signature:
+                raise RuntimeError('Set up and verify the pinned Windows Vulkan engine and select a device before launching.')
+            signature, checked, selection = gpu.signature, gpu.capabilities, gpu.selection_scope
+        else:
+            assets = self.assets
+            if cpu is None or self._signature(assets.engine_signature) != cpu[0] or not self._runtime_supported:
+                raise RuntimeError('Set up or verify the pinned Windows CPU engine before launching.')
+            signature, checked = cpu
+            selection = None
         binary = assets.engine_path
         with self._hold_model(model['path']) as (path, model_signature):
             if str(path) != model['path']:
                 raise RuntimeError('The GGUF path changed. Recheck the model.')
-            argv = windows_cpu_argv(binary, model, options, port=options['port'], checked=checked[1])
-        review_id = sha256(repr((self._review_scope, model['id'], model_signature, checked[0],
-                                 argv, str(binary.parent))).encode()).hexdigest()
+            argv = (windows_cpu_argv(binary, model, options, port=options['port'], checked=checked) if device is None
+                    else windows_vulkan_argv(binary, model, options, checked=checked, device=device.token))
+        review_id = sha256(repr((self._review_scope, model['id'], model_signature, signature, device,
+                                 selection, argv, str(binary.parent))).encode()).hexdigest()
 
         def recheck():
-            if (self._checked is not checked or self._signature(assets.engine_signature) != checked[0]
+            authorization_changed = self._checked is not cpu if gpu is None else self._gpu_checked is not gpu
+            if (authorization_changed or self._signature(assets.engine_signature) != signature
                     or not any(item == model for item in self.models())):
-                raise RuntimeError('The Windows CPU verification or GGUF registration changed. Review the launch again.')
+                raise RuntimeError('The Windows engine verification or GGUF registration changed. Review the launch again.')
+
+        def before_claim():
+            recheck()
+            if gpu is not None:
+                with self._reserve_gpu():
+                    recheck()
+                    try:
+                        current = parse_devices(self._gpu_probe('--list-devices'))
+                    except (RuntimeError, ValueError) as exc:
+                        self._gpu_checked = None
+                        raise RuntimeError('Could not recheck the Vulkan device. Verify the engine again.') from exc
+                    if current != gpu.devices:
+                        self._gpu_checked = None
+                        raise RuntimeError('The Vulkan devices changed. Verify the engine and review the launch again.')
 
         @contextmanager
         def hold():
             with assets.hold_engine() as engine_now, self._hold_model(model['path']) as (path_now, model_now):
-                if engine_now != checked[0] or model_now != model_signature or path_now != path:
+                if engine_now != signature or model_now != model_signature or path_now != path:
                     raise RuntimeError('The Windows engine or GGUF changed. Review the launch again.')
                 yield
 
         return LaunchSpec(LLAMA_CPP, argv, options['alias'], options['port'], cwd=binary.parent,
-                          review_id=review_id, hold=hold, before_claim=recheck)
+                          settings=options, review_id=review_id, hold=hold, before_claim=before_claim, device=device)
 
     def recheck(self) -> dict:
         return self.status()
@@ -260,25 +392,29 @@ class _OwnedRun:
     held: ExitStack
     deadline: float
     starter: bool = True
+    device: VulkanDevice | None = None
     ready: bool = False
 
     def view(self, state, detail=None) -> dict:
         return {'state': state, 'managed': True, 'name': self.name, 'port': self.port,
                 'run_id': self.run_id, 'starter': self.starter,
-                **({'starter_invocation': self.invocation} if self.starter else {'mode': 'cpu'}),
+                **({'starter_invocation': self.invocation} if self.starter else {'mode': 'vulkan' if self.device else 'cpu'}),
+                **({'device': self.device.name, 'full_offload': state == 'ready'} if self.device else {}),
                 'engine': LLAMA_CPP, 'detail': detail}
 
 
 class WindowsRuns:
     """An in-process reservation and one live Job; no disk record is authority."""
 
-    def __init__(self, assets, *, launch, port_available):
+    def __init__(self, assets, *, launch, port_available, gpu=None):
         self.assets = assets
+        self.gpu = gpu
         self._launch = launch
         self._port_available = port_available
         self._gate = Lock()
         self._test = Lock()
         self._run: _OwnedRun | None = None
+        self._failure: dict | None = None
         self._closing = Event()
 
     def begin_shutdown(self) -> None:
@@ -300,10 +436,12 @@ class WindowsRuns:
             self._gate.release()
 
     def launch(self, argv, name, port, expected_run_id, *, engine, identity, configuration, cwd, before_claim,
-               hold_workspace=None) -> dict:
+               hold_workspace=None, device=None) -> dict:
         starter = bool(configuration.get('starter'))
+        assets = self.assets if device is None else self.gpu
         if (expected_run_id is not None or engine != LLAMA_CPP or not before_claim
-                or cwd != self.assets.engine_path.parent or argv[0] != str(self.assets.engine_path)
+                or assets is None or cwd != assets.engine_path.parent or argv[0] != str(assets.engine_path)
+                or (starter and device is not None)
                 or not (starter or hold_workspace)):
             raise RuntimeError('Only a reviewed Windows llama.cpp run can start. Stop the current run first.')
         with self._reserve():
@@ -324,14 +462,16 @@ class WindowsRuns:
                     raise RuntimeError(f'Local port {port} is no longer free. Choose a different port.')
                 run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
                 self._require_open()
+                self._failure = None
                 try:
                     process = self._launch(tuple(argv), cwd)
                 except LaunchCleanupError as exc:
                     # Startup cleanup could not confirm that the Job settled.
                     # Keep its handles and asset locks until exact Stop or Quit.
-                    self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0, starter)
+                    self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0, starter, device)
                     raise RuntimeError('Windows startup did not settle. Stop the current run before retrying.') from exc
-                self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120, starter)
+                self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120,
+                                            starter, device)
             return run.view('loading')
 
     @staticmethod
@@ -339,17 +479,38 @@ class WindowsRuns:
         if not run.process.owns_connection(peer) or not run.process.owns_listener(run.port):
             raise RuntimeError('The connection no longer belongs to the Windows run; no request was sent.')
 
+    def _failed(self, run: _OwnedRun, detail: str) -> dict:
+        if run.starter:
+            return run.view('failed', detail)
+        try:
+            self._settle(run)
+        except (OSError, RuntimeError):
+            return run.view('failed', f'{detail} Job cleanup is not confirmed. Use Stop or Quit LMDash.')
+        self._failure = {**run.view('failed', detail), 'managed': False}
+        return self._failure.copy()
+
+    def _settle(self, run: _OwnedRun) -> None:
+        run.process.stop()
+        run.process.close()
+        run.held.close()
+        self._run = None
+
     def status(self) -> dict:
         try:
             with self._reserve():
                 run = self._run
                 if run is None:
-                    return _inactive()
+                    return self._failure.copy() if self._failure is not None else _inactive()
                 if not run.process.alive():
                     detail = getattr(run.process, 'dependency_failure', lambda: None)()
-                    return run.view('failed', detail or 'The engine exited. Stop to clear its Job before retrying.')
+                    detail = detail or 'The engine exited before the run could continue.'
+                    return self._failed(run, f'{detail} {GPU_FAILURE}' if run.device else detail)
+                evidence = ('full' if run.device is None else hardware_offload(
+                    getattr(run.process, 'startup_lines', lambda: [])(), run.device))
+                if evidence == 'invalid':
+                    return self._failed(run, GPU_FAILURE)
                 owns_port = run.process.owns_listener(run.port)
-                if not run.ready and owns_port and monotonic() < run.deadline:
+                if not run.ready and owns_port and monotonic() < run.deadline and evidence == 'full':
                     try:
                         run.ready = (owned_starter_ready(LoopbackEndpoint(run.port), connected=lambda peer: self._peer(run, peer))
                                      and run.process.owns_listener(run.port))
@@ -359,7 +520,8 @@ class WindowsRuns:
                 if run.ready and owns_port:
                     return run.view('ready')
                 if run.ready or monotonic() >= run.deadline:
-                    return run.view('failed', 'The Windows listener could not be verified. Stop and try again.')
+                    detail = GPU_FAILURE if run.device else 'The Windows listener could not be verified. Check the model and port.'
+                    return self._failed(run, detail)
                 return run.view('loading')
         except ReservationBusy:
             return _inactive('unknown', 'Waiting for the current Windows run operation.')
@@ -403,10 +565,8 @@ class WindowsRuns:
     def stop(self, expected_run_id: str) -> dict:
         with self._reserve():
             run = self._require_run(expected_run_id)
-            run.process.stop()
-            run.process.close()
-            run.held.close()
-            self._run = None
+            self._settle(run)
+            self._failure = None
             return _inactive()
 
     def require_stopped_for_asset_recovery(self) -> None:

@@ -308,7 +308,7 @@ def test_catalog_and_basic_preset_persist_without_an_engine(tmp_path):
         preset = dashboard.json(path, {'name': 'Private 空', 'options': options})['preset']
         assert {k: preset['options'][k] for k in options} == options
         assert dashboard.json('/api/setup/recheck', {})['model']['state'] == 'available'
-        invalid = ({'context': True}, {'gpu_layers': 'all'}, {'port': port}, {'mtp': True})
+        invalid = ({'context': True}, {'gpu_layers': '1'}, {'port': port}, {'mtp': True})
         for override in invalid:
             dashboard.json(path, {'name': 'Invalid', 'options': {**options, **override}}, status=422)
         with ThreadPoolExecutor(max_workers=4) as pool:

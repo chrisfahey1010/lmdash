@@ -168,7 +168,8 @@ def setup(tmp_path):
     launches = []
 
     def launch(argv, cwd):
-        assert assets.held == 1  # Guard the engine/model before the child can run.
+        selected = assets if argv[0] == str(assets.engine_path) else config.gpu
+        assert selected.held >= 1  # Guard the selected engine before the child can run.
         worker = Worker(int(argv[argv.index('--port') + 1]))
         launches.append((list(argv), cwd, worker))
         return worker

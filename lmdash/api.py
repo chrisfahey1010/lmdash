@@ -88,6 +88,10 @@ class StarterTest(Input):
     expected_invocation_id: str = Field(pattern=r'^[0-9a-f]{32}$')
 
 
+class WorkspaceDevice(Input):
+    device_id: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
 class ServiceAction(Input):
     expected_action_token: str | None = Field(None, min_length=1, max_length=128)
 
@@ -265,6 +269,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         # The Linux-only routes have already been gated before dispatch.
         return cast('SetupDashboard', setup_controller())
 
+    def windows_setup() -> 'WindowsSetup':
+        if not windows:
+            raise HTTPException(404, 'Windows workspace setup is unavailable.')
+        require_feature('model_launch')
+        return cast('WindowsSetup', setup_controller())
+
     @app.get('/api/setup/status')
     def setup_status():
         return with_capabilities(setup_controller().status())
@@ -296,6 +306,27 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/starter/model', dependencies=gated('starter'))
     def starter_model(_data: Input):
         return with_capabilities(setup_controller().add_starter_model())
+
+    @app.post('/api/setup/workspace/gpu/download', status_code=202)
+    def workspace_gpu_download(_data: Input):
+        assets = windows_setup().gpu_access()
+        return assets.start([assets.asset.id])
+
+    @app.get('/api/setup/workspace/gpu/job')
+    def workspace_gpu_job():
+        return windows_setup().gpu_access().job()
+
+    @app.post('/api/setup/workspace/gpu/cancel')
+    def workspace_gpu_cancel(data: StarterCancel):
+        return windows_setup().gpu_access().cancel(data.job_id)
+
+    @app.post('/api/setup/workspace/gpu/verify')
+    def workspace_gpu_verify(_data: Input):
+        return with_capabilities(windows_setup().verify_gpu())
+
+    @app.post('/api/setup/workspace/gpu/device')
+    def workspace_gpu_device(data: WorkspaceDevice):
+        return with_capabilities(windows_setup().select_gpu(data.device_id))
 
     @app.post('/api/setup/starter/recovery', dependencies=gated('starter'))
     def starter_recovery(data: StarterRecovery):
@@ -465,7 +496,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
             **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),
-            **({"hold_workspace": spec.hold} if spec.hold is not None else {}),
+            **({"hold_workspace": spec.hold, 'device': spec.device} if spec.hold is not None else {}),
         )
 
     @app.post("/api/restore", dependencies=gated('model_launch'))
@@ -515,6 +546,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             "gpu": backend.gpu() if supports('telemetry') else None,
             "ram": ram_info() if supports('telemetry') else None,
         }
+        if windows and setup is not None:
+            result['workspace'] = cast('WindowsSetup', setup).workspace_status()
         if supervisor := getattr(backend.runs, 'supervisor', None):
             result["supervisor"] = supervisor.describe()
             if not supervisor.available:

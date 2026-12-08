@@ -241,7 +241,7 @@ def supports_basic_cpu_launch(caps: LlamaCapabilities) -> bool:
     return bool(caps.version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
 
 
-def _basic_argv(executable, model, o, caps):
+def _basic_argv(executable, model, o, caps, *, device: str | None = None):
     argv, flags = [executable], set(caps['flags'])
     pinned = caps.get('version') == STARTER_VERSION
 
@@ -264,6 +264,11 @@ def _basic_argv(executable, model, o, caps):
     for item in _basic_flags(pinned=pinned, cpu=cpu, text_only=not o['projector'],
                              model_path=model['path'], options=o):
         add(item.feature, item.value, *item.names, required=item.required)
+
+    if device is not None:
+        add('disable automatic fit', 'off', '--fit')
+        add('selected Vulkan device', device, '--device')
+        add('disable multi-GPU splitting', 'none', '--split-mode')
 
     for key, label, *names in (
         ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),
@@ -317,8 +322,8 @@ def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: L
 
 
 def windows_workspace_options(options: dict, default_port: int) -> dict:
-    if options.keys() - {'alias', 'context', 'port', 'gpu_layers'} or options.get('gpu_layers') != '0':
-        raise ValueError('Windows workspace options support alias, context, port and GPU layers 0 (CPU) only.')
+    if options.keys() - {'alias', 'context', 'port', 'gpu_layers'} or options.get('gpu_layers') not in ('0', 'all'):
+        raise ValueError('Windows workspace options support alias, context, port and GPU layers 0 (CPU) or all (Vulkan).')
     o = validate_options(options, basic=True, default_port=default_port)
     return {key: o[key] for key in ('alias', 'context', 'gpu_layers', 'port')}
 
@@ -332,6 +337,23 @@ def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, che
         raise ValueError('The verified Windows CPU engine requires CPU-only text settings.')
     _validate_model_files(model, o)
     return _basic_argv(str(binary), model, o, checked.describe())
+
+
+def supports_windows_vulkan(checked: LlamaCapabilities) -> bool:
+    flags = set(checked.flags)
+    return (checked.version == STARTER_VERSION and {'-ngl', '--fit', '--device', '--split-mode', '--list-devices'} <= flags
+            and all(not flag.required or not flags.isdisjoint(flag.names)
+                    for flag in _basic_flags(pinned=True, cpu=False, text_only=True)))
+
+
+def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: LlamaCapabilities, device: str) -> list[str]:
+    if not supports_windows_vulkan(checked) or not re.fullmatch(r'Vulkan[0-9]{1,3}', device):
+        raise ValueError('The verified Windows Vulkan engine or its selected device is unavailable.')
+    o = validate_options(options, basic=True)
+    if o['gpu_layers'] != 'all' or o['projector'] or o['mtp']:
+        raise ValueError('The verified Windows Vulkan engine requires full-layer, text-only settings.')
+    _validate_model_files(model, o)
+    return _basic_argv(str(binary), model, o, checked.describe(), device=device)
 
 
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
