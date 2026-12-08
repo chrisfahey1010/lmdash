@@ -1,9 +1,10 @@
-"""Windows dashboard and its single pinned, Job-owned CPU starter."""
+"""Windows dashboard and its single Job-owned llama.cpp run."""
 
 import argparse
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 import logging
 from pathlib import Path
 import secrets
@@ -15,9 +16,10 @@ import tomllib
 from types import SimpleNamespace
 from typing import Protocol
 
-from .adapters import LLAMA_CPP, EngineCatalog, LaunchSpec, LlamaCpp
+from .adapters import LLAMA_CPP, EngineCatalog, LaunchSpec
 from .endpoints import LoopbackEndpoint, owned_starter_ready, read_starter_completion
-from .engine import LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, windows_cpu_starter_argv
+from .engine import (LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, windows_cpu_argv,
+                     windows_cpu_starter_argv, windows_workspace_options)
 from .library import Library
 from .runtime_capabilities import Feature, RuntimeCapabilities
 from .settings import CONFIG_VERSION, ReservationBusy, Settings, validate_port
@@ -30,7 +32,7 @@ def _unavailable(detail: str) -> Feature:
 
 CAPABILITIES: RuntimeCapabilities = {
     'platform': 'windows',
-    'model_launch': _unavailable('Windows can start the pinned CPU starter from Get started. Workspace launch is not available yet.'),
+    'model_launch': {'available': True, 'reason': None, 'detail': None},
     'starter': {'available': True, 'reason': None, 'detail': None},
     'observe': _unavailable('Connecting to other servers is not available in this Windows preview.'),
     'integrations': _unavailable('Integrations are not available in this Windows preview.'),
@@ -41,15 +43,25 @@ CAPABILITIES: RuntimeCapabilities = {
 
 
 class WindowsSetup:
-    def __init__(self, library: Library, assets, default_port: int, *, probe, log_event=None, installed=False):
+    id = LLAMA_CPP
+
+    def __init__(self, library: Library, assets, default_port: int, *, probe, hold_model=None,
+                 log_event=None, installed=False, runtime_supported=True):
+        if hold_model is None:
+            from .windows_profile import hold_local_file_identity
+
+            hold_model = hold_local_file_identity
         self.library = library
         self.assets = assets
         self.default_port = default_port
         self.probe = probe
+        self._hold_model = hold_model
+        self._runtime_supported = runtime_supported
         self._log_event = log_event
         self._install_kind = 'bundle' if installed else 'source'
         self._checked: tuple[tuple, LlamaCapabilities] | None = None
         self._verification = Lock()
+        self._review_scope = secrets.token_hex(16)
 
     @staticmethod
     def _signature(read):
@@ -61,6 +73,24 @@ class WindowsSetup:
     def _starter_model(self, item: dict) -> bool:
         path = str(self.assets.model_path)
         return item['available'] and item['path'] == path and item['shards'] == [path]
+
+    def _cpu_state(self, signature) -> str:
+        if not self._runtime_supported:
+            return 'unsupported'
+        if signature is None:
+            return 'missing'
+        checked = self._checked
+        return 'verified' if checked is not None and checked[0] == signature else 'unchecked'
+
+    def describe(self) -> dict:
+        state = self._cpu_state(self._signature(self.assets.engine_signature))
+        checked = self._checked
+        return {'available': state == 'verified', 'basic': True, 'default_port': self.default_port,
+                'version': checked[1].version if state == 'verified' and checked else None,
+                'detail': None if state == 'verified' else 'Set up or verify the pinned Windows CPU engine.'}
+
+    def models(self) -> list[dict]:
+        return self.library.models()
 
     def status(self) -> dict:
         from .windows_starter_assets import ENGINE, MODEL
@@ -80,11 +110,44 @@ class WindowsSetup:
             'model': {'state': 'available' if available else 'not_configured',
                       'reason': 'gguf_available' if available else 'gguf_not_configured'},
             'observation': None,
+            'workspace': {'cpu': {'asset': ENGINE.public(), 'state': self._cpu_state(engine)}},
             'starter': {'engine': ENGINE.public(), 'model': MODEL.public(), 'engine_downloaded': engine is not None,
                         'model_downloaded': downloaded, 'engine_verified': verified, 'model_id': model_id,
                         'blocked_engine': False, 'launch': {'model_id': model_id, 'engine': LLAMA_CPP,
                             'options': {}, 'starter': True} if verified and model_id is not None else None},
         }
+
+    def spec(self, model: dict, options: dict) -> LaunchSpec:
+        """Review reads guarded metadata; explicit Verify or Start executes code."""
+        options = windows_workspace_options(options, self.default_port)
+        if not model['available'] or model['shards'] != [model['path']]:
+            raise ValueError('Choose an available single-file local text GGUF and recheck it if it changed.')
+        checked = self._checked
+        assets = self.assets
+        if checked is None or self._signature(assets.engine_signature) != checked[0] or not self._runtime_supported:
+            raise RuntimeError('Set up or verify the pinned Windows CPU engine before launching.')
+        binary = assets.engine_path
+        with self._hold_model(model['path']) as (path, model_signature):
+            if str(path) != model['path']:
+                raise RuntimeError('The GGUF path changed. Recheck the model.')
+            argv = windows_cpu_argv(binary, model, options, port=options['port'], checked=checked[1])
+        review_id = sha256(repr((self._review_scope, model['id'], model_signature, checked[0],
+                                 argv, str(binary.parent))).encode()).hexdigest()
+
+        def recheck():
+            if (self._checked is not checked or self._signature(assets.engine_signature) != checked[0]
+                    or not any(item == model for item in self.models())):
+                raise RuntimeError('The Windows CPU verification or GGUF registration changed. Review the launch again.')
+
+        @contextmanager
+        def hold():
+            with assets.hold_engine() as engine_now, self._hold_model(model['path']) as (path_now, model_now):
+                if engine_now != checked[0] or model_now != model_signature or path_now != path:
+                    raise RuntimeError('The Windows engine or GGUF changed. Review the launch again.')
+                yield
+
+        return LaunchSpec(LLAMA_CPP, argv, options['alias'], options['port'], cwd=binary.parent,
+                          review_id=review_id, hold=hold, before_claim=recheck)
 
     def recheck(self) -> dict:
         return self.status()
@@ -196,11 +259,13 @@ class _OwnedRun:
     process: _Process
     held: ExitStack
     deadline: float
+    starter: bool = True
     ready: bool = False
 
     def view(self, state, detail=None) -> dict:
         return {'state': state, 'managed': True, 'name': self.name, 'port': self.port,
-                'run_id': self.run_id, 'starter_invocation': self.invocation, 'starter': True,
+                'run_id': self.run_id, 'starter': self.starter,
+                **({'starter_invocation': self.invocation} if self.starter else {'mode': 'cpu'}),
                 'engine': LLAMA_CPP, 'detail': detail}
 
 
@@ -227,29 +292,36 @@ class WindowsRuns:
     @contextmanager
     def _reserve(self):
         if not self._gate.acquire(blocking=False):
-            raise ReservationBusy('Another starter operation is in progress. Refresh and try again.')
+            raise ReservationBusy('Another Windows run operation is in progress. Refresh and try again.')
         try:
             self._require_open()
             yield
         finally:
             self._gate.release()
 
-    def launch(self, argv, name, port, expected_run_id, *, engine, identity, configuration, cwd, before_claim) -> dict:
-        if (expected_run_id is not None or not configuration.get('starter') or engine != LLAMA_CPP
-                or not before_claim or cwd != self.assets.engine_path.parent or argv[0] != str(self.assets.engine_path)):
-            raise RuntimeError('Windows can only start the pinned CPU starter. Stop the current run first.')
+    def launch(self, argv, name, port, expected_run_id, *, engine, identity, configuration, cwd, before_claim,
+               hold_workspace=None) -> dict:
+        starter = bool(configuration.get('starter'))
+        if (expected_run_id is not None or engine != LLAMA_CPP or not before_claim
+                or cwd != self.assets.engine_path.parent or argv[0] != str(self.assets.engine_path)
+                or not (starter or hold_workspace)):
+            raise RuntimeError('Only a reviewed Windows llama.cpp run can start. Stop the current run first.')
         with self._reserve():
             if self._run is not None:
-                raise RuntimeError('Stop the current Windows CPU starter before starting again.')
+                raise RuntimeError('Stop the current Windows run before starting again.')
             if not self._port_available(port):
-                raise RuntimeError(f'Local port {port} is in use or unavailable. Choose a different starter port.')
+                raise RuntimeError(f'Local port {port} is in use or unavailable. Choose a different port.')
             with ExitStack() as hold:
-                hold.enter_context(self.assets.hold_pair())
+                if starter:
+                    hold.enter_context(self.assets.hold_pair())
+                else:
+                    assert hold_workspace is not None
+                    hold.enter_context(hold_workspace())
                 before_claim()
                 # The check is not a held reservation of the model port: only
                 # native live ownership can authorize readiness or Test later.
                 if not self._port_available(port):
-                    raise RuntimeError(f'Local port {port} is no longer free. Choose a different starter port.')
+                    raise RuntimeError(f'Local port {port} is no longer free. Choose a different port.')
                 run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
                 self._require_open()
                 try:
@@ -257,15 +329,15 @@ class WindowsRuns:
                 except LaunchCleanupError as exc:
                     # Startup cleanup could not confirm that the Job settled.
                     # Keep its handles and asset locks until exact Stop or Quit.
-                    self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0)
-                    raise RuntimeError('Windows startup did not settle. Stop the current starter before retrying.') from exc
-                self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120)
+                    self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0, starter)
+                    raise RuntimeError('Windows startup did not settle. Stop the current run before retrying.') from exc
+                self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120, starter)
             return run.view('loading')
 
     @staticmethod
     def _peer(run: _OwnedRun, peer: socket.socket) -> None:
         if not run.process.owns_connection(peer) or not run.process.owns_listener(run.port):
-            raise RuntimeError('The connection no longer belongs to the starter; no request was sent.')
+            raise RuntimeError('The connection no longer belongs to the Windows run; no request was sent.')
 
     def status(self) -> dict:
         try:
@@ -275,7 +347,7 @@ class WindowsRuns:
                     return _inactive()
                 if not run.process.alive():
                     detail = getattr(run.process, 'dependency_failure', lambda: None)()
-                    return run.view('failed', detail or 'The starter process exited. Stop to clear its Job before retrying.')
+                    return run.view('failed', detail or 'The engine exited. Stop to clear its Job before retrying.')
                 owns_port = run.process.owns_listener(run.port)
                 if not run.ready and owns_port and monotonic() < run.deadline:
                     try:
@@ -287,20 +359,24 @@ class WindowsRuns:
                 if run.ready and owns_port:
                     return run.view('ready')
                 if run.ready or monotonic() >= run.deadline:
-                    return run.view('failed', 'The starter listener could not be verified. Stop and try again.')
+                    return run.view('failed', 'The Windows listener could not be verified. Stop and try again.')
                 return run.view('loading')
         except ReservationBusy:
-            return _inactive('unknown', 'Waiting for the current starter operation.')
+            return _inactive('unknown', 'Waiting for the current Windows run operation.')
+
+    def logs(self) -> list[str]:
+        view = self.status()
+        return [view['detail']] if view['state'] == 'failed' and view['detail'] else []
 
     def _require_run(self, run_id: str) -> _OwnedRun:
         run = self._run
         if run is None or run_id != run.run_id:
-            raise RuntimeError('The starter run changed. Refresh before trying again.')
+            raise RuntimeError('The Windows run changed. Refresh before trying again.')
         return run
 
     def _require_ready(self, run_id: str, invocation: str) -> _OwnedRun:
         run = self._require_run(run_id)
-        if (not run.ready or invocation != run.invocation or not run.process.alive()
+        if (not run.starter or not run.ready or invocation != run.invocation or not run.process.alive()
                 or not run.process.owns_listener(run.port)):
             raise RuntimeError('The starter run or listener is no longer verified. Check runtime before testing.')
         return run
@@ -336,7 +412,7 @@ class WindowsRuns:
     def require_stopped_for_asset_recovery(self) -> None:
         with self._reserve():
             if self._run is not None:
-                raise RuntimeError('Stop the Windows CPU starter before recovering its files.')
+                raise RuntimeError('Stop the Windows run before recovering starter files.')
 
     def close(self) -> None:
         self.begin_shutdown()
@@ -385,7 +461,7 @@ def _settings(profile, port: int) -> Settings:
 
 def assemble_windows(profile, port: int, *, installed: bool = False):
     from .windows_process import engine_launch_supported, launch, port_available, probe
-    from .windows_profile import open_local_gguf
+    from .windows_profile import hold_local_file_identity, open_local_gguf
     from .windows_starter_assets import WindowsStarterAssets
 
     settings = _settings(profile, port)
@@ -394,15 +470,17 @@ def assemble_windows(profile, port: int, *, installed: bool = False):
     assets = WindowsStarterAssets(settings.data)
     capabilities = CAPABILITIES
     unsupported_frozen = getattr(sys, 'frozen', False) and (not installed or not engine_launch_supported())
-    if sys.platform == 'win32' and (unsupported_frozen or not assets.supported()):
-        capabilities = {**CAPABILITIES, 'starter': _unavailable(
-            'The CPU starter requires a supported, native Windows x64 dashboard.')}
+    supported = sys.platform != 'win32' or not (unsupported_frozen or not assets.supported())
+    if not supported:
+        issue = _unavailable('Managed llama.cpp requires a supported, native Windows x64 dashboard.')
+        capabilities = {**CAPABILITIES, 'starter': issue, 'model_launch': issue}
     runs = WindowsRuns(assets, launch=launch, port_available=port_available)
+    setup = WindowsSetup(library, assets, settings.inference_port, probe=probe, hold_model=hold_local_file_identity,
+                         log_event=profile.log_launcher_event if installed else None, installed=installed,
+                         runtime_supported=supported)
     return settings, SimpleNamespace(
         capabilities=capabilities, root=None, library=library,
-        setup=WindowsSetup(library, assets, settings.inference_port, probe=probe,
-                           log_event=profile.log_launcher_event if installed else None, installed=installed),
-        runs=runs, engines=EngineCatalog(LlamaCpp(library, None, basic=True, default_port=settings.inference_port)),
+        setup=setup, runs=runs, engines=EngineCatalog(setup),
     )
 
 

@@ -312,11 +312,24 @@ def supports_windows_cpu_starter(checked: LlamaCapabilities) -> bool:
 
 
 def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
-    """The Windows ZIP must advertise its own CPU, loopback and offline flags."""
+    return windows_cpu_argv(binary, model, {'alias': Path(model['path']).stem, 'context': 2048,
+                                           'gpu_layers': '0'}, port=port, checked=checked)
+
+
+def windows_workspace_options(options: dict, default_port: int) -> dict:
+    if options.keys() - {'alias', 'context', 'port', 'gpu_layers'} or options.get('gpu_layers') != '0':
+        raise ValueError('Windows workspace options support alias, context, port and GPU layers 0 (CPU) only.')
+    o = validate_options(options, basic=True, default_port=default_port)
+    return {key: o[key] for key in ('alias', 'context', 'gpu_layers', 'port')}
+
+
+def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
+    """Build the same verified offline CPU recipe for the guide and workspace."""
     if not supports_windows_cpu_starter(checked):
         raise ValueError('The Windows starter engine did not advertise the required offline CPU-only options.')
-    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
-                         basic=True, default_port=port)
+    o = validate_options(options, basic=True, default_port=port)
+    if o['gpu_layers'] != '0' or o['projector'] or o['mtp']:
+        raise ValueError('The verified Windows CPU engine requires CPU-only text settings.')
     _validate_model_files(model, o)
     return _basic_argv(str(binary), model, o, checked.describe())
 

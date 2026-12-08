@@ -69,6 +69,8 @@ class LaunchSpec:
     settings: dict | None = None
     cwd: Path | None = None
     before_claim: Callable[[], None] | None = None
+    review_id: str | None = None
+    hold: Callable | None = None
 
 
 class Engine(Protocol):
