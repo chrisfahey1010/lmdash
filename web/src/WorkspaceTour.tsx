@@ -11,17 +11,23 @@ const previewCopy={
   configure:{title:'Preset configuration',detail:'Select a GGUF and save its alias, context length, and port. This preview does not launch models.'},
   monitor:{title:'Preview monitor',detail:'Runtime monitoring is not available in this Windows preview.'},
 };
-export const TourContext=createContext<{index:number;preview:boolean;go:(index:number)=>void;close:()=>void}|null>(null);
-function tourCopy(index:number,preview:boolean){return preview?previewCopy[stops[index].pane]:stops[index];}
-export function tourProgress(index:number,preview:boolean){return `Step ${index+1} of ${stops.length}: ${tourCopy(index,preview).title}`;}
+const windowsCopy={
+  library:stops[0],
+  configure:{title:'Launch preview',detail:'Choose CPU or Vulkan, verify the matching engine, and review the exact argument list before launching.'},
+  monitor:{title:'Runtime & logs',detail:'See the managed run above and read its output here. Stop from the active runtime panel.'},
+};
+type TourMode='linux'|'windows-preview'|'windows-workspace';
+export const TourContext=createContext<{index:number;mode:TourMode;go:(index:number)=>void;close:()=>void}|null>(null);
+function tourCopy(index:number,mode:TourMode){return mode==='windows-preview'?previewCopy[stops[index].pane]:mode==='windows-workspace'?windowsCopy[stops[index].pane]:stops[index];}
+export function tourProgress(index:number,mode:TourMode){return `Step ${index+1} of ${stops.length}: ${tourCopy(index,mode).title}`;}
 
 export function TourStop({pane}:{pane:WorkspacePane}){
   const tour=useContext(TourContext);
   if(!tour||stops[tour.index].pane!==pane)return null;
-  const {index,preview,go,close}=tour,last=index===stops.length-1;
+  const {index,mode,go,close}=tour,last=index===stops.length-1;
   return <section className="tour-stop" aria-label="Workspace tour">
-    <p><strong>{tourProgress(index,preview)}</strong></p>
-    <p>{tourCopy(index,preview).detail}</p>
+    <p><strong>{tourProgress(index,mode)}</strong></p>
+    <p>{tourCopy(index,mode).detail}</p>
     <div className="setup-actions">
       {index>0&&<button onClick={()=>go(index-1)}>Back</button>}
       <button onClick={last?close:()=>go(index+1)}>{last?'Finish tour':'Next'}</button>

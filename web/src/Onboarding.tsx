@@ -103,7 +103,11 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
     <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
     {data?.starter&&<CpuStarter windows={windows} starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
-    {windows&&<div className="setup-actions"><p>Imported GGUFs can be added to the library and used to save presets, but only the pinned CPU starter can run in this preview.</p><button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button></div>}
+    {windows&&<div className="setup-actions">
+      {data.capabilities?.model_launch.available?<><p>To run your own text GGUF, choose CPU or Vulkan in the Launch Workspace. Download and verify just the engine you need there; you do not need the starter model.</p>
+        <button disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Open Launch Workspace</button></>:
+        <p>Imported GGUFs can be added to the library and used to save presets, but only the pinned CPU starter can run in this preview.</p>}
+      <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button></div>}
     {data&&!windows&&<ol className="setup-steps">
       <li>
         <h4>{engineReady?'Engine ready':existingEngine?'Existing engine configuration':unchecked?'Engine registered — not checked':'Get llama.cpp'}</h4>
@@ -178,10 +182,11 @@ export default function Onboarding(props:Props){
   const title=useRef<HTMLHeadingElement>(null);
   const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
   const windowsCpu=data?.capabilities?.platform==='windows'&&data.capabilities.starter.available;
+  const windowsWorkspace=data?.capabilities?.platform==='windows'&&data.capabilities.model_launch.available;
   useLayoutEffect(()=>{if(!startLocal||previewIssue)title.current?.focus();},[startLocal,previewIssue]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
-    {waitingPlatform?<p role="status">Checking setup…</p>:windowsCpu?<>
+    {waitingPlatform?<p role="status">Checking setup…</p>:windowsCpu||windowsWorkspace?<>
       <LocalModel {...props} onConnectRoute={()=>{}}/>
       <div className="setup-actions"><button onClick={onSkip}>Skip for now</button></div>
     </>:previewIssue?<PreviewSetup {...props}/>:<>

@@ -5,7 +5,7 @@ import {Alert} from './components';
 export type LiteralArguments = {argv:string[];working_directory:string};
 
 export function ExactArguments({args,title='Exact launch arguments'}:{args:LiteralArguments;title?:string}){
-  return <section className="command">
+  return <section className="command literal-arguments">
     <div className="command-head"><h3><Terminal/> {title}</h3></div>
     <p>Working directory: <code>{args.working_directory}</code></p>
     <p>Each array element is one argument. This is not a terminal command.</p>

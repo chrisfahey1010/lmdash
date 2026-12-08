@@ -4,15 +4,15 @@ import {api,engineIds,engineLabel,errorText,type Engine,type EngineId,type Model
 import {Alert} from './components';
 import LaunchBar from './LaunchBar';
 
-type SelectorProps={entry:ModelEntry;engine:EngineId;profiles:StrataModel[];target?:string;locked:boolean;
+type SelectorProps={entry:ModelEntry;engine:EngineId;profiles:StrataModel[];target?:string;locked:boolean;windows?:boolean;
   onEngine:(id:EngineId)=>void;onProfile:(id:string)=>void};
-export default function EngineSelector({entry,engine,profiles,target,locked,onEngine,onProfile}:SelectorProps){
-  const reasons=useId();
+export default function EngineSelector({entry,engine,profiles,target,locked,onEngine,onProfile,windows}:SelectorProps){
+  const reasons=useId(), engines=windows?(['llama.cpp'] as const):engineIds;
   return <div className="form-group engine-choice">
     <label className="field">Inference engine<select aria-label="Inference engine" aria-describedby={reasons} value={engine} disabled={locked} onChange={e=>onEngine(e.target.value as EngineId)}>
-      {engineIds.map(id=><option key={id} value={id} disabled={!!entry.incompatible?.[id]}>{engineLabel[id]}{entry.incompatible?.[id]?' (incompatible)':''}</option>)}
+      {engines.map(id=><option key={id} value={id} disabled={!!entry.incompatible?.[id]}>{engineLabel[id]}{entry.incompatible?.[id]?' (incompatible)':''}</option>)}
     </select></label>
-    <div id={reasons}>{engineIds.map(id=>entry.incompatible?.[id]&&<p key={id} className="field-help">{entry.incompatible[id]}</p>)}</div>
+    <div id={reasons}>{engines.map(id=>entry.incompatible?.[id]&&<p key={id} className="field-help">{entry.incompatible[id]}</p>)}</div>
     {engine==='strata'&&profiles.length>0&&(profiles.length>1||!profiles.some(p=>p.id===target))&&<label className="field">Strata profile<select value={target??''} disabled={locked} onChange={e=>onProfile(e.target.value)}>
       {!profiles.some(p=>p.id===target)&&<option value="">Choose a prepared profile</option>}
       {profiles.map(p=><option key={p.id} value={p.id}>{p.profile}{p.available?'':' (unavailable)'}</option>)}
