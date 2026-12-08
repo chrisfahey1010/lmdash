@@ -25,6 +25,11 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 OutputBaseFilename={#OutputStem}
+#ifdef ReleaseSign
+SignTool=lmdash
+SignedUninstaller=yes
+SignedUninstallerDir=.
+#endif
 
 [Messages]
 SetupAppRunningError=%1 is running.%n%nChoose Quit LMDash from the LMDash notification-area icon, then click OK to continue or Cancel to exit.

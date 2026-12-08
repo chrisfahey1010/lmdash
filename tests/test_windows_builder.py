@@ -113,6 +113,9 @@ def test_verified_frontend_rejects_unbound_or_unexpected_bytes(staged_ui, change
 
 PILOT = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_SHA=SHA, GITHUB_REF_TYPE='branch',
              GITHUB_RUN_ID='47735678901', GITHUB_RUN_ATTEMPT='2', GITHUB_RUN_NUMBER='19', RUNNER_ARCH='X64')
+TAG_REF = 'refs/tags/v0.1.0-rc.2'
+TAG_PUSH = PILOT | dict(GITHUB_EVENT_NAME='push', GITHUB_REF_TYPE='tag', GITHUB_REF=TAG_REF,
+                        GITHUB_REF_NAME=TAG_REF.removeprefix('refs/tags/'))
 
 
 def test_pilot_identity_uses_run_label_and_bounded_chronology():
@@ -136,6 +139,103 @@ def test_pilot_identity_uses_run_label_and_bounded_chronology():
 def test_pilot_identity_rejects_mislabeled_builds(change, match):
     with pytest.raises(ValueError, match=match):
         builder().build_identity('0.1.0', SHA, PILOT | change)
+
+
+@pytest.mark.parametrize('annotated', [False, True])
+def test_tag_push_binds_both_the_full_event_sha_and_the_exact_peeled_ref(source_repo, annotated):
+    root, _ = source_repo
+    tool = builder()
+    revision = git(root, 'rev-parse', 'HEAD')
+    tag = TAG_PUSH['GITHUB_REF_NAME']
+    flag = ['-a', '-m', 'Reviewed'] if annotated else []
+    git(root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', '-c', 'tag.gpgSign=false',
+        'tag', *flag, tag, revision)
+    env = TAG_PUSH | {'GITHUB_SHA': git(root, 'rev-parse', TAG_REF)}
+    result = tool.checkout_identity(root, '0.1.0', revision, env)
+    assert result['source_revision'] == revision
+    assert result['tag'] == result['release_tag'] == result['build_label'] == tag
+    assert result['installer'] == f'lmdash-{tag}-windows11-x64-setup.exe'
+    assert result['installer_version'] == '0.1.0.32787'
+    with pytest.raises(ValueError, match='tag.*commit|Git HEAD'):
+        tool.checkout_identity(root, '0.1.0', revision, env | {'GITHUB_SHA': 'f' * 40})
+    git(root, 'update-ref', '-d', TAG_REF)
+    with pytest.raises(ValueError, match='tag.*commit|Git HEAD'):
+        tool.checkout_identity(root, '0.1.0', revision, env)
+
+
+@pytest.mark.parametrize('tag', ['v0.1.0', 'v0.1.0-ci.1.2', 'v0.1.0-CI.1.2', 'v0.1.1-rc.2', 'v0.1.0-rc-2'])
+def test_tag_identity_uses_the_release_policy_and_project_version(tag):
+    env = TAG_PUSH | dict(GITHUB_REF_NAME=tag, GITHUB_REF='refs/tags/' + tag)
+    with pytest.raises(ValueError, match='tag syntax|project version'):
+        builder().build_identity('0.1.0', SHA, env)
+
+
+def test_tag_identity_refuses_manual_dispatch_and_pilot_version_override():
+    tool = builder()
+    with pytest.raises(ValueError, match='workflow_dispatch'):
+        tool.build_identity('0.1.0', SHA, TAG_PUSH | {'GITHUB_EVENT_NAME': 'workflow_dispatch'})
+    with pytest.raises(ValueError, match='sequence'):
+        tool.build_identity('0.1.0', SHA, TAG_PUSH, pilot_sequence='19')
+
+
+def test_tag_manifest_distinguishes_a_signed_build_from_an_unsigned_tag_rehearsal(tmp_path, staged_ui):
+    tool, stage, revision, inputs, _ = staged_ui
+    identity = tool.build_identity('0.1.0', revision, TAG_PUSH | {'GITHUB_SHA': revision})
+    record = tool.build_manifest(identity, {'major': 10, 'minor': 0, 'build': 26100},
+                                 {'fastapi': '0.165.0'}, tool.frontend(stage, revision, inputs), {})
+    setup = tmp_path / identity['installer']
+    setup.write_bytes(b'tagged installer test fixture')
+    tool.write_sidecars(setup, record)
+    assert tool.verify_installer(setup, expected_tag=identity['tag'])['signing'] == 'unsigned'
+    with pytest.raises(ValueError, match='tag'):
+        tool.verify_installer(setup, expected_tag='v0.1.0-rc.3')
+    with pytest.raises(ValueError, match='executable audit'):
+        tool.check_manifest(record | {'signing': {'status': 'authenticode', 'publisher': 'CN=Fixture'}})
+    signed = record | dict(signing={'status': 'authenticode', 'publisher': 'CN=Fixture'}, executables={
+        'LMDash.exe': dict(sha256='a' * 64, status='Valid', publisher='CN=Fixture'),
+        '_internal/python312.dll': dict(sha256='b' * 64, status='NotSigned', publisher=''),
+    })
+    tool.write_sidecars(setup, signed)
+    assert tool.verify_installer(setup, expected_tag=identity['tag']) == signed
+
+
+def test_signing_requires_authorized_tag_even_if_credentials_are_present():
+    tool = builder()
+    for env in (PILOT, PILOT | {'LMDASH_SIGN_TAG': TAG_PUSH['GITHUB_REF_NAME']}, TAG_PUSH):
+        identity = tool.build_identity('0.1.0', SHA, env)
+        with pytest.raises(ValueError, match='approved tag'):
+            tool.check_signing_request(identity, env)
+    tool.check_signing_request(tool.build_identity('0.1.0', SHA, TAG_PUSH),
+                               TAG_PUSH | {'LMDASH_SIGN_TAG': TAG_PUSH['GITHUB_REF_NAME']})
+
+
+def test_executable_audit_binds_hashes_and_does_not_resign_vendor_payload(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    tool = builder()
+    (tmp_path / '_internal').mkdir()
+    files = {'LMDash.exe': b'MZ launcher', '_internal/extension.pyd': b'MZ native',
+             '_internal/resource.dat': b'MZ another image', '_internal/info.txt': b'not executable'}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    signatures = {
+        tmp_path / 'LMDash.exe': dict(status='Valid', type='Authenticode', publisher='CN=Fixture', timestamp='A' * 40),
+        tmp_path / '_internal/extension.pyd': dict(status='NotSigned'),
+        tmp_path / '_internal/resource.dat': dict(status='Valid', publisher='CN=Upstream'),
+    }
+    monkeypatch.setattr(tool, 'signature_info', lambda paths: [signatures[path] for path in paths])
+    audit = tool.executable_audit(tmp_path, 'CN=Fixture')
+    assert set(audit) == set(files) - {'_internal/info.txt'}
+    assert audit['_internal/resource.dat'] == dict(status='Valid', publisher='CN=Upstream',
+                                                  sha256=sha256(files['_internal/resource.dat']).hexdigest())
+    assert (tmp_path / '_internal/resource.dat').read_bytes() == files['_internal/resource.dat']
+    (tmp_path / '_internal/resource.dat').write_bytes(b'MZ replacement')
+    assert tool.executable_audit(tmp_path, 'CN=Fixture') != audit
+    with pytest.raises(ValueError, match='publisher or timestamp'):
+        tool.executable_audit(tmp_path, 'CN=Wrong')
+    signatures[tmp_path / 'LMDash.exe']['timestamp'] = ''
+    with pytest.raises(ValueError, match='publisher or timestamp'):
+        tool.executable_audit(tmp_path, 'CN=Fixture')
 
 
 def test_installer_verification_checks_checksum_manifest_identity_and_installed_bytes(tmp_path, staged_ui):

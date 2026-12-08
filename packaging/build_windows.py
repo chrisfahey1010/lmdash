@@ -18,6 +18,7 @@ from zipfile import ZipFile
 # Run by filename, including with CPython's isolated mode.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_web import ROOT, STAMP, NODE_VERSION, hashes, verified_web
+from check_release_tag import validate as validate_release_tag
 
 WINDOWS_PATH_PART = re.compile(r'[^<>:"/\\|?*\x00-\x1f]+')
 DEVICE = re.compile(r'(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]|CONIN\$|CONOUT\$)', re.I)
@@ -33,15 +34,18 @@ def source_path(name):
     return path
 
 
-def git_snapshot(root):
-    """Read HEAD blobs, never a CRLF-transformed working tree, for provenance and packaging."""
-    env = {key: value for key, value in os.environ.items() if not key.upper().startswith('GIT_')}
+def git_bytes(root, *args, data=None):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith(('GIT_', 'AZURE_'))}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull,
                GIT_NO_REPLACE_OBJECTS='1', GIT_OPTIONAL_LOCKS='0')
+    return subprocess.run(['git', '-c', 'core.fsmonitor=false', *args], cwd=root, env=env,
+                          input=data, check=True, capture_output=True, timeout=60).stdout
 
+
+def git_snapshot(root):
+    """Read HEAD blobs, never a CRLF-transformed working tree, for provenance and packaging."""
     def git(*args, data=None):
-        return subprocess.run(['git', '-c', 'core.fsmonitor=false', *args], cwd=root, env=env,
-                              input=data, check=True, capture_output=True, timeout=60).stdout
+        return git_bytes(root, *args, data=data)
 
     try:
         if Path(git('rev-parse', '--show-toplevel').decode('utf-8').rstrip('\r\n')).resolve() != root.resolve():
@@ -166,23 +170,59 @@ def build_identity(version, revision, env, *, pilot_sequence=None):
         raise ValueError('GITHUB_SHA must equal the full Git HEAD commit.')
     if env.get('RUNNER_ARCH') != 'X64':
         raise ValueError('Build requires an x64 GitHub runner.')
-    # Tag/signing and release publication require a later, separately approved gate.
-    if env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch' or env.get('GITHUB_REF_TYPE') != 'branch':
-        raise ValueError('This unsigned packager accepts only a branch workflow_dispatch pilot.')
+    trigger = env.get('GITHUB_EVENT_NAME'), env.get('GITHUB_REF_TYPE')
+    if trigger not in {('workflow_dispatch', 'branch'), ('push', 'tag')}:
+        raise ValueError('Expected a branch workflow_dispatch pilot or an exact release tag push.')
     if (not isinstance(version, str) or not PACKAGE_VERSION.fullmatch(version)
             or any(int(chunk) > 65535 for chunk in version.split('.'))):
         raise ValueError('Expected an A.B.C project version with 16-bit components.')
     run_id = positive_decimal(env.get('GITHUB_RUN_ID'), 'run ID')
     run_attempt = positive_decimal(env.get('GITHUB_RUN_ATTEMPT'), 'run attempt')
     run_number = positive_decimal(env.get('GITHUB_RUN_NUMBER'), 'run number')
-    sequence = positive_decimal(pilot_sequence if pilot_sequence is not None else run_number, 'pilot sequence')
-    if int(sequence) > 32767:
-        raise ValueError('Expected a pilot sequence in 1..32767; the upper half is reserved for releases.')
-    label = f'v{version}-ci.{run_id}.{run_attempt}'
-    # `tag` is the artifact label used by existing package checks, not a Git ref.
-    return dict(platform=PLATFORM, arch='x64', tag=label, release_tag=None, project_version=version, build_label=label,
+    release_tag = None
+    if trigger == ('push', 'tag'):
+        label = env.get('GITHUB_REF_NAME', '')
+        validate_release_tag(label, revision)
+        if label[1:].partition('-')[0] != version:
+            raise ValueError('Release tag version must match the project version.')
+        if env.get('GITHUB_REF') != f'refs/tags/{label}':
+            raise ValueError('Expected the exact release tag ref.')
+        if pilot_sequence is not None or int(run_number) > 32767:
+            raise ValueError('Release sequence must come from a workflow run number in 1..32767.')
+        sequence = 32768 + int(run_number)
+        release_tag = label
+    else:
+        sequence = int(positive_decimal(pilot_sequence if pilot_sequence is not None else run_number, 'pilot sequence'))
+        if sequence > 32767:
+            raise ValueError('Expected a pilot sequence in 1..32767; the upper half is reserved for releases.')
+        label = f'v{version}-ci.{run_id}.{run_attempt}'
+    return dict(platform=PLATFORM, arch='x64', tag=label, release_tag=release_tag, project_version=version, build_label=label,
                 source_revision=revision, run_id=run_id, run_attempt=run_attempt, run_number=run_number,
                 installer_version=f'{version}.{sequence}', installer=f'lmdash-{label}-{PLATFORM}-setup.exe')
+
+
+def checkout_identity(root, version, revision, env, *, pilot_sequence=None):
+    if (env.get('GITHUB_EVENT_NAME'), env.get('GITHUB_REF_TYPE')) == ('push', 'tag'):
+        event_sha = env.get('GITHUB_SHA', '')
+        if not SHA.fullmatch(event_sha):
+            raise ValueError('Expected a full GITHUB_SHA for the tag commit.')
+        # GitHub can supply the annotated object or its commit. Validate the
+        # literal ref before using it as a Git argument, and peel both identities.
+        identity = build_identity(version, revision, dict(env, GITHUB_SHA=revision), pilot_sequence=pilot_sequence)
+        try:
+            for ref in (event_sha, f'refs/tags/{identity["release_tag"]}'):
+                if git_bytes(root, 'rev-parse', '--verify', f'{ref}^{{commit}}').decode('ascii').strip() != revision:
+                    raise ValueError('Expected the tag and event commit to equal Git HEAD.')
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError('Cannot read the exact tag and event commit from Git.') from exc
+        return identity
+    return build_identity(version, revision, env, pilot_sequence=pilot_sequence)
+
+
+def check_signing_request(identity, env):
+    if (not identity['release_tag'] or env.get('GITHUB_EVENT_NAME') != 'push' or env.get('GITHUB_REF_TYPE') != 'tag'
+            or env.get('LMDASH_SIGN_TAG') != identity['release_tag']):
+        raise ValueError('Signing is only allowed for the explicitly approved tag push.')
 
 
 def build_manifest(identity, windows, wheels, files, licenses):
@@ -203,19 +243,49 @@ def check_hash_map(mapping):
             raise ValueError(f'Invalid manifest SHA-256: {name}.')
 
 
+def check_executable_audit(audit):
+    if not isinstance(audit, dict) or f'{BUNDLE}.exe' not in audit or len(audit) < 2:
+        raise ValueError('Missing Windows executable audit.')
+    for name, entry in audit.items():
+        source_path(name)
+        if (not isinstance(entry, dict) or set(entry) != {'sha256', 'status', 'publisher'}
+                or not isinstance(entry['sha256'], str) or not SHA256.fullmatch(entry['sha256'])
+                or entry['status'] not in ('Valid', 'NotSigned') or not isinstance(entry['publisher'], str)
+                or bool(entry['publisher'].strip()) != (entry['status'] == 'Valid')):
+            raise ValueError(f'Invalid executable audit entry: {name}.')
+
+
 def check_manifest(record):
     if (not isinstance(record.get('installer_version'), str) or '.' not in record['installer_version']):
         raise ValueError('Invalid manifest installer version.')
     env = dict(GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_ARCH='X64', GITHUB_REF_TYPE='branch',
                GITHUB_SHA=record.get('source_revision'), GITHUB_RUN_ID=record.get('run_id'),
                GITHUB_RUN_ATTEMPT=record.get('run_attempt'), GITHUB_RUN_NUMBER=record.get('run_number'))
-    identity = build_identity(record.get('project_version'), record.get('source_revision'), env,
-                              pilot_sequence=record['installer_version'].rsplit('.', 1)[1])
+    tag = record.get('release_tag')
+    if tag is None:
+        kwargs = dict(pilot_sequence=record['installer_version'].rsplit('.', 1)[1])
+    elif isinstance(tag, str):
+        env.update(GITHUB_EVENT_NAME='push', GITHUB_REF_TYPE='tag', GITHUB_REF_NAME=tag, GITHUB_REF=f'refs/tags/{tag}')
+        kwargs = {}
+    else:
+        raise ValueError('Invalid Windows release tag in manifest.')
+    identity = build_identity(record.get('project_version'), record.get('source_revision'), env, **kwargs)
+    signing = record.get('signing')
+    fields = set(identity) | {'schema_version', 'signing', 'runner', 'tools', 'wheels', 'files', 'licenses'}
+    if signing != 'unsigned':
+        if (not tag or not isinstance(signing, dict) or set(signing) != {'status', 'publisher'}
+                or signing['status'] != 'authenticode' or not isinstance(signing['publisher'], str)
+                or not signing['publisher'].strip()):
+            raise ValueError('Invalid Windows Authenticode manifest identity.')
+        check_executable_audit(record.get('executables'))
+        if record['executables'][f'{BUNDLE}.exe']['publisher'] != signing['publisher']:
+            raise ValueError('Signed launcher publisher differs from the executable audit.')
+        fields.add('executables')
     if (type(record.get('schema_version')) is not int or record['schema_version'] != 1
-            or set(record) != set(identity) | {'schema_version', 'signing', 'runner', 'tools', 'wheels', 'files', 'licenses'}
+            or set(record) != fields
             or any(record[key] != value for key, value in identity.items())
-            or record['signing'] != 'unsigned' or record['tools'] != TOOL_VERSIONS):
-        raise ValueError('Invalid Windows pilot manifest identity or tools.')
+            or record['tools'] != TOOL_VERSIONS):
+        raise ValueError('Invalid Windows installer manifest identity or tools.')
     runner = record['runner']
     if (not isinstance(runner, dict) or set(runner) != {'os', 'major', 'minor', 'build'}
             or runner['os'] != 'Windows' or any(type(runner[k]) is not int for k in ('major', 'minor', 'build'))
@@ -272,7 +342,7 @@ def verify_payload(payload, manifest, embedded):
 
 
 def verify_installer(installer, installed_dir=None, *, expected_revision=None, expected_run_id=None,
-                     expected_attempt=None):
+                     expected_attempt=None, expected_tag=None):
     installer = Path(installer)
     if read_tree_file(installer.parent, installer.name + '.sha256') != checksum(installer):
         raise ValueError('Installer SHA-256 or filename differs from the checksum sidecar.')
@@ -282,6 +352,7 @@ def verify_installer(installer, installed_dir=None, *, expected_revision=None, e
     for key, expected, name in (
         ('installer', installer.name, 'installer filename'), ('source_revision', expected_revision, 'source revision'),
         ('run_id', expected_run_id, 'run ID'), ('run_attempt', expected_attempt, 'run attempt'),
+        ('release_tag', expected_tag, 'release tag'),
     ):
         if expected is not None and manifest[key] != expected:
             raise ValueError(f'Manifest {name} differs from the expected value.')
@@ -406,11 +477,85 @@ def audit_frozen(bundle):
             raise ValueError('Corrupt PyInstaller base standard library archive.')
 
 
-def compile_setup(iscc, recipe, bundle, output, identity):
+def signature_info(paths):
+    shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    code = r'''
+        $ErrorActionPreference = 'Stop'
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+        $rows = @(foreach ($file in (ConvertFrom-Json -InputObject $env:LMDASH_SIGNATURE_PATHS)) {
+          $s = Get-AuthenticodeSignature -LiteralPath $file
+          @{status=$s.Status.ToString(); type=$s.SignatureType.ToString();
+            publisher=[string]$s.SignerCertificate.Subject; timestamp=[string]$s.TimeStamperCertificate.Thumbprint}
+        })
+        ConvertTo-Json -Compress -InputObject $rows
+    '''
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('AZURE_')}
+    env['LMDASH_SIGNATURE_PATHS'] = json.dumps([str(p) for p in paths])
+    rows = json.loads(subprocess.check_output([str(shell), '-NoProfile', '-NonInteractive', '-Command', code],
+                                              env=env, encoding='utf-8', timeout=120))
+    if not isinstance(rows, list) or len(rows) != len(paths):
+        raise ValueError('Windows returned an incomplete signature audit.')
+    return rows
+
+
+def require_signature(path, signature, publisher):
+    if (signature['status'] != 'Valid' or signature['type'] != 'Authenticode'
+            or signature['publisher'] != publisher or not re.fullmatch(r'[0-9A-Fa-f]{40}', signature['timestamp'])):
+        raise ValueError(f'Invalid Authenticode publisher or timestamp: {path.name}.')
+
+
+def verify_signature(signtool, path, publisher):
+    real_entry(signtool, directory=False)
+    real_entry(path, directory=False)
+    subprocess.run([str(signtool), 'verify', '/pa', '/v', '/tw', str(path)], stdout=sys.stderr, check=True, timeout=120)
+    require_signature(path, signature_info([path])[0], publisher)
+
+
+def executable_audit(bundle, publisher, *, uninstaller=None):
+    images = []
+    for path in sorted(bundle.rglob('*')):
+        directory = path.is_dir()
+        real_entry(path, directory=directory)
+        if directory or path == uninstaller:
+            continue
+        with path.open('rb') as stream:
+            if stream.read(2) == b'MZ' or path.suffix.lower() in {'.exe', '.dll', '.pyd'}:
+                images.append(path)
+    audit = {}
+    for path, signature in zip(images, signature_info(images), strict=True):
+        name = path.relative_to(bundle).as_posix()
+        if name == f'{BUNDLE}.exe':
+            require_signature(path, signature, publisher)
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        audit[name] = dict(sha256=digest, status=signature['status'], publisher=signature.get('publisher', ''))
+    check_executable_audit(audit)
+    return audit
+
+
+class Signing:
+    def __init__(self, tool, dlib, metadata, publisher):
+        self.tool, self.dlib, self.metadata = (path.resolve(strict=True) for path in (tool, dlib, metadata))
+        self.publisher = publisher
+        for path in (self.tool, self.dlib, self.metadata):
+            real_entry(path, directory=False)
+
+    def command(self):
+        return [str(self.tool), 'sign', '/fd', 'SHA256', '/tr', 'http://timestamp.acs.microsoft.com', '/td', 'SHA256',
+                '/dlib', str(self.dlib), '/dmdf', str(self.metadata)]
+
+    def inno_args(self):
+        # Inno expands $q to literal quotes, $$ to a dollar and $f to a quoted path.
+        return ['/DReleaseSign=1', '/Slmdash=' + ' '.join(
+            '$q' + arg.replace('$', '$$') + '$q' for arg in self.command()) + ' $f']
+
+
+def compile_setup(iscc, recipe, bundle, output, identity, *, signing=None):
     real_entry(iscc, directory=False)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('PYTHON', 'PYINSTALLER', 'ISPP'))}
     result = subprocess.run(
-        [str(iscc), f'/O{output}', f'/DBundleDir={bundle}', f'/DOutputStem={Path(identity["installer"]).stem}',
+        [str(iscc), *(signing.inno_args() if signing else ()),
+         f'/O{output}', f'/DBundleDir={bundle}', f'/DOutputStem={Path(identity["installer"]).stem}',
          f'/DPackageVersion={identity["installer_version"]}', f'/DSourceRevision={identity["source_revision"]}',
          str(recipe)], cwd=recipe.parent, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300,
     )
@@ -423,7 +568,8 @@ def compile_setup(iscc, recipe, bundle, output, identity):
     return output / identity['installer']
 
 
-def build(root, stage, output, iscc, *, pilot_sequence=None):
+def build(root, stage, output, iscc, *, pilot_sequence=None, signtool=None, sign_dlib=None, sign_metadata=None,
+          expected_publisher=None):
     windows = native_platform()
     if not stage.is_absolute() or stage.resolve().is_relative_to(root.resolve()):
         raise ValueError('--web-build must be an absolute frontend stage outside the checkout.')
@@ -436,11 +582,19 @@ def build(root, stage, output, iscc, *, pilot_sequence=None):
     missing = set(PACKAGE_INPUTS) - source.keys()
     if missing:
         raise ValueError(f'Package inputs must be committed; missing from HEAD: {sorted(missing)}.')
-    for script in ('packaging/build_windows.py', 'packaging/build_web.py'):
+    for script in ('packaging/build_windows.py', 'packaging/build_web.py', 'packaging/check_release_tag.py'):
         if (root / script).read_bytes().replace(b'\r\n', b'\n') != source.get(script):
             raise ValueError(f'Build script differs from its Git HEAD blob: {script}.')
-    identity = build_identity(tomllib.loads(source['pyproject.toml'].decode())['project']['version'],
-                              revision, os.environ, pilot_sequence=pilot_sequence)
+    identity = checkout_identity(root, tomllib.loads(source['pyproject.toml'].decode())['project']['version'],
+                                 revision, os.environ, pilot_sequence=pilot_sequence)
+    signing = None
+    if any((signtool, sign_dlib, sign_metadata, expected_publisher)):
+        check_signing_request(identity, os.environ)
+        if not (signtool and sign_dlib and sign_metadata and expected_publisher and expected_publisher.strip()):
+            raise ValueError('Signing requires SignTool, the approved dlib, provider metadata and expected publisher.')
+        signing = Signing(signtool, sign_dlib, sign_metadata, expected_publisher)
+    elif identity['release_tag'] and os.environ.get('LMDASH_SIGN_TAG') == identity['release_tag']:
+        raise ValueError('The approved signing tag may not fall back to an unsigned build.')
     ui = frontend(stage, revision, source)
     pins = locked_wheels(source['uv.lock'])
     licenses = wheel_notices(source, pins)
@@ -454,7 +608,7 @@ def build(root, stage, output, iscc, *, pilot_sequence=None):
         packaged = {name: data for name, data in source.items() if name.startswith('lmdash/') and name.endswith('.py')}
         packaged.update({name: source[name] for name in PACKAGE_INPUTS if name.startswith('packaging/windows/')})
         stage_files(snapshot, packaged | ui | licenses | {MANIFEST_NAME: embedded})
-        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('PYTHON', 'PYINSTALLER'))}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('PYTHON', 'PYINSTALLER', 'AZURE_'))}
         env.update(PYINSTALLER_CONFIG_DIR=str(scratch / 'cache'), SOURCE_DATE_EPOCH='0')
         dist = scratch / 'dist'
         subprocess.run([sys.executable, '-I', '-B', '-m', 'PyInstaller', '--clean', '--noconfirm',
@@ -463,19 +617,41 @@ def build(root, stage, output, iscc, *, pilot_sequence=None):
                        check=True, timeout=900)
         bundle = dist / BUNDLE
         audit_frozen(bundle)
+        if signing:
+            launcher = bundle / f'{BUNDLE}.exe'
+            if signature_info([launcher])[0]['status'] != 'NotSigned':
+                raise ValueError('Expected an unsigned project launcher before Authenticode signing.')
+            subprocess.run([*signing.command(), str(launcher)], check=True, timeout=120)
+            verify_signature(signing.tool, launcher, signing.publisher)
+            record['signing'] = dict(status='authenticode', publisher=signing.publisher)
+            record['executables'] = executable_audit(bundle, signing.publisher)
+            check_manifest(record)
+            embedded = json_bytes(record)
+            (bundle / INTERNAL / MANIFEST_NAME).write_bytes(embedded)
         verify_payload(bundle / INTERNAL, record, embedded)
         pending = scratch / 'output'
         pending.mkdir()
         installer = compile_setup(iscc.resolve(strict=True), snapshot / 'packaging/windows/LMDash.iss',
-                                  bundle, pending, identity)
+                                  bundle, pending, identity, signing=signing)
+        if signing:
+            verify_signature(signing.tool, installer, signing.publisher)
         write_sidecars(installer, record)
         verify_installer(installer, bundle, expected_revision=revision,
-                         expected_run_id=identity['run_id'], expected_attempt=identity['run_attempt'])
+                         expected_run_id=identity['run_id'], expected_attempt=identity['run_attempt'],
+                         expected_tag=identity['release_tag'])
         pending.rename(output)
     return output / identity['installer']
 
 
 def main():
+    if sys.argv[1:] == ['identity']:
+        try:
+            revision, source = git_snapshot(ROOT)
+            version = tomllib.loads(source['pyproject.toml'].decode('utf-8'))['project']['version']
+            print(json_bytes(checkout_identity(ROOT, version, revision, os.environ)).decode(), end='')
+        except (ValueError, OSError) as exc:
+            sys.exit(f'Cannot identify Windows installer: {exc}')
+        return
     if len(sys.argv) > 1 and sys.argv[1] == 'verify':
         parser = argparse.ArgumentParser(prog=f'{Path(sys.argv[0]).name} verify', description=__doc__)
         parser.add_argument('--installer', type=Path, required=True)
@@ -483,10 +659,18 @@ def main():
         parser.add_argument('--expected-revision')
         parser.add_argument('--expected-run-id')
         parser.add_argument('--expected-attempt')
+        parser.add_argument('--expected-tag')
+        parser.add_argument('--signtool', type=Path, help='Require a live signed setup verification on Windows.')
         args = parser.parse_args(sys.argv[2:])
+        options = vars(args).copy()
+        signtool = options.pop('signtool')
         try:
-            manifest = verify_installer(**vars(args))
-        except (ValueError, OSError) as exc:
+            manifest = verify_installer(**options)
+            if signtool:
+                if manifest['signing'] == 'unsigned':
+                    raise ValueError('Expected a signed Windows installer.')
+                verify_signature(signtool, args.installer, manifest['signing']['publisher'])
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
             parser.exit(1, f'Cannot verify installer: {exc}\n')
         print(json_bytes(manifest).decode(), end='')
         return
@@ -495,9 +679,15 @@ def main():
     parser.add_argument('--output-dir', required=True, type=Path)
     parser.add_argument('--iscc', required=True, type=Path)
     parser.add_argument('--pilot-sequence', help='Bounded version sequence override (default GITHUB_RUN_NUMBER).')
+    parser.add_argument('--signtool', type=Path)
+    parser.add_argument('--sign-dlib', type=Path)
+    parser.add_argument('--sign-metadata', type=Path)
+    parser.add_argument('--expected-publisher')
     args = parser.parse_args()
     try:
-        installer = build(ROOT, args.web_build, args.output_dir, args.iscc, pilot_sequence=args.pilot_sequence)
+        installer = build(ROOT, args.web_build, args.output_dir, args.iscc, pilot_sequence=args.pilot_sequence,
+                          signtool=args.signtool, sign_dlib=args.sign_dlib, sign_metadata=args.sign_metadata,
+                          expected_publisher=args.expected_publisher)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f'Cannot build Windows installer: {exc}\n')
     print(installer)

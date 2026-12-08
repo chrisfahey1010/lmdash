@@ -1,4 +1,4 @@
-"""Install and drive the exact unsigned Windows pilot, in a disposable runner login.
+"""Install and drive the exact Windows candidate, in a disposable runner login.
 
 The PowerShell/pytest drivers are maintainer tooling. None is on the installed
 app's environment PATH. The source fixtures do not stand in for the frozen app.
@@ -22,6 +22,7 @@ from time import monotonic, sleep
 import pytest
 
 from lmdash.windows_starter_assets import _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
+from test_windows_builder import builder
 from test_windows_real_starter import assert_settled, listeners_on, poll, track_listener
 from test_windows_runtime import Dashboard, _gguf, _private_port
 
@@ -288,6 +289,16 @@ class Rehearsal:
         expected_ui = {key: sha for key, sha in manifest['files'].items() if key.startswith('web/dist/')}
         assert files == expected_ui and len(files) == 4
         assert set(Path(p).suffix for p in files) == {'.js', '.css', '.svg', '.html'}
+        if manifest['signing'] != 'unsigned':
+            tool = builder()
+            installed = registration()
+            assert installed and installed[0] == self.install and installed[1].parent == self.install
+            uninstaller = installed[1]
+            publisher = manifest['signing']['publisher']
+            signtool = Path(os.environ['LMDASH_SIGNTOOL'])
+            tool.verify_signature(signtool, uninstaller, publisher)
+            tool.verify_signature(signtool, self.exe, publisher)
+            assert tool.executable_audit(self.install, publisher, uninstaller=uninstaller) == manifest['executables']
         return files
 
     def reject_linked_uninstall(self):
@@ -415,7 +426,7 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
         assert old[1]['source_revision'] != expected[1]['source_revision'], 'Upgrade needs two committed builds.'
         assert digest(old_setup) != digest(setup)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
-        assert expected[1]['source_revision'] == os.environ['GITHUB_SHA']
+        assert expected[1]['source_revision'] == os.environ['LMDASH_WINDOWS_EXPECTED_REVISION']
     lab = settle_upgrade_context(Rehearsal(tmp_path.resolve(strict=True)))
     first, first_expected = (old_setup, old) if old else (setup, expected)
     try:

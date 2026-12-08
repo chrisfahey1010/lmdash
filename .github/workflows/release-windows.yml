@@ -1,9 +1,9 @@
-name: Windows installer rehearsal
+name: Windows release candidate
 
 on:
-  # Register this workflow before integration. This event never builds or
-  # uploads an installer; the first actual rehearsal must be a manual dispatch.
   push:
+    tags: ['v*']
+    # Part 3 review-branch registration only; no build, signing or upload.
     branches: ['feat/windows-installer']
   workflow_dispatch:
     inputs:
@@ -18,28 +18,50 @@ on:
         description: 'Exact attempt of that earlier run (required with previous_run_id)'
         type: string
 
-# No signing, tag writes or GitHub Release writes. This job makes only unsigned,
-# Actions-only rehearsal artifacts. Public repository artifacts are not access control.
+# No tag or GitHub Release writes. Only a separately approved exact tag uses
+# signing credentials, which belong to the protected environment.
 permissions:
   contents: read
   actions: read
 
 jobs:
   register-review-workflow:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - run: printf '%s\n' 'Review-branch registration only; run the installer rehearsal manually.'
 
   frontend:
-    if: github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch') || (github.event_name == 'push' && github.ref_type == 'tag')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.identity.outputs.commit }}
+      release_tag: ${{ steps.identity.outputs.release_tag }}
+      sign: ${{ steps.identity.outputs.sign }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Bind the exact reviewed commit and candidate label
+        id: identity
+        env:
+          APPROVED_SIGN_TAG: ${{ vars.LMDASH_WINDOWS_SIGN_TAG }}
+        run: |
+          set -euo pipefail
+          identity=$(/usr/bin/python3.12 -I -B -S packaging/build_windows.py identity)
+          commit=$(jq -er .source_revision <<< "$identity")
+          tag=$(jq -r '.release_tag // empty' <<< "$identity")
+          sign=false
+          if [[ -n "$tag" ]]; then
+            git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+            /usr/bin/python3.12 -I -B -S packaging/check_release_tag.py tag --tag "$tag" --commit "$commit" \
+              --remote "https://github.com/$GITHUB_REPOSITORY.git"
+            if [[ "$tag" == "$APPROVED_SIGN_TAG" ]]; then sign=true; fi
+          fi
+          printf 'commit=%s\nrelease_tag=%s\nsign=%s\n' "$commit" "$tag" "$sign" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22.23.4'
@@ -56,6 +78,7 @@ jobs:
     needs: frontend
     runs-on: windows-2025
     timeout-minutes: 40
+    environment: ${{ needs.frontend.outputs.sign == 'true' && 'windows-release-signing' || 'windows-build' }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -94,6 +117,7 @@ jobs:
           }
           "LMDASH_ISCC=$dir\ISCC.exe" >> $env:GITHUB_ENV
       - name: Validate optional previous rehearsal provenance
+        if: github.event_name == 'workflow_dispatch'
         id: previous
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,47 +147,126 @@ jobs:
           path: ${{ runner.temp }}/lmdash-previous
           run-id: ${{ inputs.previous_run_id }}
           github-token: ${{ github.token }}
-      - name: Recheck frontend provenance, freeze, and build the installer
+      - name: Recheck frontend provenance and build the unsigned installer
+        if: needs.frontend.outputs.sign != 'true'
         run: |
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
           .\.venv\Scripts\python.exe packaging/build_windows.py --web-build "$env:RUNNER_TEMP\lmdash-web" --output-dir "$env:RUNNER_TEMP\lmdash-windows" --iscc "$env:LMDASH_ISCC"
+      - name: Prepare pinned Microsoft Artifact Signing tools
+        if: github.event_name == 'push' && github.ref_type == 'tag' && needs.frontend.outputs.sign == 'true'
+        env:
+          ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          if ($env:ENDPOINT -cnotmatch '\Ahttps://[a-z0-9]+\.codesigning\.azure\.net\z' -or
+              $env:ACCOUNT -cnotmatch '\A[A-Za-z0-9-]{3,24}\z' -or $env:PROFILE -cnotmatch '\A[A-Za-z0-9-]{3,100}\z') {
+            throw 'Configure the regional endpoint, account and Public Trust profile in the protected signing environment.'
+          }
+          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+          if (-not (Test-Path -LiteralPath $signtool -PathType Leaf)) { throw 'Pinned x64 Windows SDK SignTool not found.' }
+          if (-not ((dotnet --list-runtimes) -match '^Microsoft\.NETCore\.App 8\.')) { throw 'Signing needs the native .NET 8 runtime.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'lmdash-signing'
+          $client = "$dir.zip"
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg' -OutFile $client
+          if ((Get-FileHash -LiteralPath $client -Algorithm SHA256).Hash.ToLowerInvariant() -cne '35375a4bc4e1102da729fc3d8d9925f774c3baae6b8b7ff6398d948ca9ab0d8a') {
+            throw 'Artifact Signing client package SHA-256 mismatch.'
+          }
+          Expand-Archive -LiteralPath $client -DestinationPath $dir
+          $metadata = Join-Path $dir 'metadata.json'
+          @{
+            Endpoint = $env:ENDPOINT
+            CodeSigningAccountName = $env:ACCOUNT
+            CertificateProfileName = $env:PROFILE
+            CorrelationId = "$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+            ExcludeCredentials = @('ManagedIdentityCredential', 'WorkloadIdentityCredential', 'SharedTokenCacheCredential',
+              'VisualStudioCredential', 'VisualStudioCodeCredential', 'AzureCliCredential', 'AzurePowerShellCredential',
+              'AzureDeveloperCliCredential', 'InteractiveBrowserCredential', 'BrokerCredential')
+          } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding utf8NoBOM
+          "LMDASH_SIGNTOOL=$signtool" >> $env:GITHUB_ENV
+          "LMDASH_SIGN_DLIB=$dir\bin\x64\Azure.CodeSigning.Dlib.dll" >> $env:GITHUB_ENV
+          "LMDASH_SIGN_METADATA=$metadata" >> $env:GITHUB_ENV
+      - name: Freeze and sign the reviewed tag in the protected environment
+        if: github.event_name == 'push' && github.ref_type == 'tag' && needs.frontend.outputs.sign == 'true'
+        env:
+          LMDASH_SIGN_TAG: ${{ vars.LMDASH_WINDOWS_SIGN_TAG }}
+          EXPECTED_PUBLISHER: ${{ vars.ARTIFACT_SIGNING_PUBLISHER }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          if ($env:LMDASH_SIGN_TAG -cne $env:GITHUB_REF_NAME -or -not $env:AZURE_CLIENT_ID -or
+              -not $env:AZURE_TENANT_ID -or -not $env:AZURE_CLIENT_SECRET -or -not $env:EXPECTED_PUBLISHER) {
+            throw 'Missing approved tag, scoped signing credentials or expected publisher.'
+          }
+          .\.venv\Scripts\python.exe -I -B packaging/build_windows.py --web-build "$env:RUNNER_TEMP\lmdash-web" `
+            --output-dir "$env:RUNNER_TEMP\lmdash-windows" --iscc "$env:LMDASH_ISCC" `
+            --signtool "$env:LMDASH_SIGNTOOL" --sign-dlib "$env:LMDASH_SIGN_DLIB" `
+            --sign-metadata "$env:LMDASH_SIGN_METADATA" --expected-publisher "$env:EXPECTED_PUBLISHER"
       - name: Verify checksums and smoke the exact installed bytes
         env:
+          COMMIT: ${{ needs.frontend.outputs.commit }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          SIGNED_CANDIDATE: ${{ needs.frontend.outputs.sign }}
           OLD_SHA: ${{ steps.previous.outputs.old_sha }}
           OLD_RUN: ${{ inputs.previous_run_id }}
           OLD_ATTEMPT: ${{ inputs.previous_attempt }}
         run: |
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-          function Get-CheckedSetup($dir, $sha, $runId, $attempt) {
+          function Get-CheckedSetup($dir, $sha, $runId, $attempt, $tag = '', $signed = $false) {
             $setup = @(Get-ChildItem -LiteralPath $dir -File -Filter 'lmdash-*-windows11-x64-setup.exe')
             if ($setup.Count -ne 1 -or @(Get-ChildItem -LiteralPath $dir -Force).Count -ne 3) { throw "Unexpected installer inventory in $dir" }
             $setup = $setup[0]
-            if ((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Expected an unsigned rehearsal.' }
-            .\.venv\Scripts\python.exe packaging/build_windows.py verify --installer "$($setup.FullName)" --expected-revision "$sha" --expected-run-id "$runId" --expected-attempt "$attempt" | Out-Null
+            $options = @('--expected-revision', $sha, '--expected-run-id', $runId, '--expected-attempt', $attempt)
+            if ($tag) { $options += @('--expected-tag', $tag) }
+            if ($signed) { $options += @('--signtool', $env:LMDASH_SIGNTOOL) }
+            elseif ((Get-AuthenticodeSignature -LiteralPath $setup.FullName).Status -ne 'NotSigned') { throw 'Expected an unsigned installer.' }
+            .\.venv\Scripts\python.exe -I -B packaging/build_windows.py verify --installer "$($setup.FullName)" @options | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Candidate checksum or provenance mismatch.' }
+            $manifest = Get-Content -LiteralPath "$($setup.FullName).manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $tag -and $null -ne $manifest.release_tag) { throw 'A dispatch rehearsal must have a CI label.' }
+            if (-not $signed -and $manifest.signing -cne 'unsigned') { throw 'Incorrect unsigned manifest signing status.' }
             return $setup.FullName
+          }
+          function Get-Inventory {
+            Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\lmdash-windows" -File | Sort-Object Name | ForEach-Object {
+              $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "| $($_.Name) | $hash |"
+            }
           }
           uv sync --locked --no-build --no-python-downloads --python "$env:LMDASH_BUILD_PYTHON"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:LMDASH_WINDOWS_SETUP = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:GITHUB_SHA $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT
+          $signed = $env:SIGNED_CANDIDATE -ceq 'true'
+          $env:LMDASH_WINDOWS_EXPECTED_REVISION = $env:COMMIT
+          $env:LMDASH_WINDOWS_SETUP = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:COMMIT $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:RELEASE_TAG $signed
+          $before = @(Get-Inventory)
           if ($env:OLD_SHA) {
             $env:LMDASH_WINDOWS_PREVIOUS_SETUP = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-previous" $env:OLD_SHA $env:OLD_RUN $env:OLD_ATTEMPT
           }
           .\.venv\Scripts\python.exe -m pytest -q -ra -s tests/test_windows_builder.py tests/test_windows_launcher.py tests/test_windows_package.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $null = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:GITHUB_SHA $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT
-          "### Unsigned installer rehearsal — not a release`n`nCommit: $env:GITHUB_SHA. Run: $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT." >> $env:GITHUB_STEP_SUMMARY
+          $null = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:COMMIT $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:RELEASE_TAG $signed
+          $after = @(Get-Inventory)
+          if (($before -join "`n") -cne ($after -join "`n")) { throw 'Smoke-tested asset bytes changed.' }
+          $manifest = Get-Content -LiteralPath "$env:LMDASH_WINDOWS_SETUP.manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $signature = if ($signed) { "Authenticode verified (timestamped): $($manifest.signing.publisher)" } else { 'Unsigned — ineligible for public release' }
+          "### Windows installer candidate — Actions only`n`nLabel: $($manifest.build_label). Commit: $env:COMMIT. Run: $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT.`n`nSigning: $signature" >> $env:GITHUB_STEP_SUMMARY
           if ($env:OLD_SHA) { "`nTwo-source upgrade exercised from $env:OLD_SHA." >> $env:GITHUB_STEP_SUMMARY }
           else { "`nNo previous build supplied; two-source upgrade not exercised." >> $env:GITHUB_STEP_SUMMARY }
           "`n| Asset | SHA-256 |`n|---|---|" >> $env:GITHUB_STEP_SUMMARY
-          Get-ChildItem -LiteralPath "$env:RUNNER_TEMP\lmdash-windows" -File | ForEach-Object {
-            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "| $($_.Name) | $hash |" >> $env:GITHUB_STEP_SUMMARY
-          }
+          $after >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: inputs.upload_installer
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_installer
         with:
           name: lmdash-windows11-x64-ci.${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/lmdash-windows/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: lmdash-${{ needs.frontend.outputs.release_tag }}-windows11-x64-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/lmdash-windows/*
           if-no-files-found: error
           compression-level: 0
