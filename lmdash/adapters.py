@@ -75,6 +75,7 @@ class LaunchSpec:
     review_id: str | None = None
     hold: Callable[[], ContextManager[None]] | None = None
     device: 'VulkanDevice | None' = None
+    source_key: str | None = None
 
 
 class Engine(Protocol):

@@ -248,8 +248,8 @@ class WindowsSetup:
                 raise RuntimeError('The GGUF path changed. Recheck the model.')
             argv = (windows_cpu_argv(binary, model, options, port=options['port'], checked=checked) if device is None
                     else windows_vulkan_argv(binary, model, options, checked=checked, device=device.token))
-        review_id = sha256(repr((self._review_scope, model['id'], model_signature, signature, device,
-                                 selection, argv, str(binary.parent))).encode()).hexdigest()
+        source_key = sha256(repr((model['id'], model_signature, signature, device, str(binary))).encode()).hexdigest()
+        review_id = sha256(repr((self._review_scope, source_key, selection, argv, str(binary.parent))).encode()).hexdigest()
 
         def recheck():
             authorization_changed = self._checked is not cpu if gpu is None else self._gpu_checked is not gpu
@@ -279,7 +279,8 @@ class WindowsSetup:
                 yield
 
         return LaunchSpec(LLAMA_CPP, argv, options['alias'], options['port'], cwd=binary.parent,
-                          settings=options, review_id=review_id, hold=hold, before_claim=before_claim, device=device)
+                          settings=options, review_id=review_id, hold=hold, before_claim=before_claim, device=device,
+                          source_key=source_key)
 
     def recheck(self) -> dict:
         return self.status()
@@ -382,6 +383,26 @@ class _Process(Protocol):
     def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class _WorkspaceSnapshot:
+    name: str
+    port: int
+    configuration: dict
+    source_key: str
+
+    @classmethod
+    def from_spec(cls, spec: LaunchSpec, configuration: dict):
+        if spec.source_key is None or spec.settings is None:
+            raise RuntimeError('The Windows workspace spec is missing its validated source and options.')
+        confirmed = {'model_id': configuration['model_id'], 'engine': LLAMA_CPP, 'options': dict(spec.settings)}
+        if configuration.get('preset_id') is not None:
+            confirmed['preset_id'] = configuration['preset_id']
+        return cls(spec.model_name, spec.port, confirmed, spec.source_key)
+
+    def public(self) -> dict:
+        return {'name': self.name, 'port': self.port, 'engine': LLAMA_CPP}
+
+
 @dataclass
 class _OwnedRun:
     run_id: str
@@ -394,12 +415,16 @@ class _OwnedRun:
     starter: bool = True
     device: VulkanDevice | None = None
     ready: bool = False
+    snapshot: _WorkspaceSnapshot | None = None
+    previous: _WorkspaceSnapshot | None = None
+    unsettled: str | None = None
 
     def view(self, state, detail=None) -> dict:
         return {'state': state, 'managed': True, 'name': self.name, 'port': self.port,
                 'run_id': self.run_id, 'starter': self.starter,
                 **({'starter_invocation': self.invocation} if self.starter else {'mode': 'vulkan' if self.device else 'cpu'}),
                 **({'device': self.device.name, 'full_offload': state == 'ready'} if self.device else {}),
+                **({'configuration': deepcopy(self.snapshot.configuration)} if self.snapshot else {}),
                 'engine': LLAMA_CPP, 'detail': detail}
 
 
@@ -415,6 +440,8 @@ class WindowsRuns:
         self._test = Lock()
         self._run: _OwnedRun | None = None
         self._failure: dict | None = None
+        self._previous: _WorkspaceSnapshot | None = None
+        self._last_logs: list[str] = []
         self._closing = Event()
 
     def begin_shutdown(self) -> None:
@@ -435,44 +462,96 @@ class WindowsRuns:
         finally:
             self._gate.release()
 
+    def setup_operation(self, operation):
+        # Setup can update verification/device state but must not race the
+        # recheck, Stop and spawn sequence of another Windows request.
+        with self._reserve():
+            return operation()
+
     def launch(self, argv, name, port, expected_run_id, *, engine, identity, configuration, cwd, before_claim,
-               hold_workspace=None, device=None) -> dict:
+               workspace_spec=None) -> dict:
         starter = bool(configuration.get('starter'))
+        spec = workspace_spec or LaunchSpec(engine, argv, name, port, cwd=cwd, before_claim=before_claim)
+        snapshot = None if starter else _WorkspaceSnapshot.from_spec(spec, configuration)
+        with self._reserve():
+            if self._run is None:
+                if expected_run_id is not None:
+                    raise RuntimeError('The Windows run changed. Refresh before trying again.')
+                old = None
+            else:
+                old = self._run
+                if starter or old.starter:
+                    raise RuntimeError('Stop the current run before switching between the CPU starter and workspace.')
+                if expected_run_id is None or old.run_id != expected_run_id:
+                    raise RuntimeError('Confirm Switch with the exact current Windows run.')
+                if old.unsettled:
+                    raise RuntimeError('The previous Windows Job is not settled. Use exact Stop or Quit LMDash.')
+            return self._start(spec, snapshot, old=old, previous=old.snapshot if old else None)
+
+    def _start(self, spec: LaunchSpec, snapshot: _WorkspaceSnapshot | None, *,
+               old: _OwnedRun | None = None, previous: _WorkspaceSnapshot | None = None) -> dict:
+        argv, cwd, name, port = spec.argv, spec.cwd, spec.model_name, spec.port
+        device, before_claim = spec.device, spec.before_claim
+        starter = snapshot is None
         assets = self.assets if device is None else self.gpu
-        if (expected_run_id is not None or engine != LLAMA_CPP or not before_claim
+        if (spec.engine != LLAMA_CPP or not before_claim or not argv or cwd is None
                 or assets is None or cwd != assets.engine_path.parent or argv[0] != str(assets.engine_path)
                 or (starter and device is not None)
-                or not (starter or hold_workspace)):
-            raise RuntimeError('Only a reviewed Windows llama.cpp run can start. Stop the current run first.')
-        with self._reserve():
-            if self._run is not None:
-                raise RuntimeError('Stop the current Windows run before starting again.')
-            if not self._port_available(port):
-                raise RuntimeError(f'Local port {port} is in use or unavailable. Choose a different port.')
-            with ExitStack() as hold:
-                if starter:
-                    hold.enter_context(self.assets.hold_pair())
-                else:
-                    assert hold_workspace is not None
-                    hold.enter_context(hold_workspace())
-                before_claim()
-                # The check is not a held reservation of the model port: only
-                # native live ownership can authorize readiness or Test later.
+                or not (starter or spec.hold)):
+            raise RuntimeError('Only a reviewed Windows llama.cpp run can start.')
+        if not self._port_available(port) and not (old and old.port == port and old.process.owns_listener(port)):
+            raise RuntimeError(f'Local port {port} is in use or unavailable. Choose a different port.')
+        with ExitStack() as hold:
+            if starter:
+                hold.enter_context(self.assets.hold_pair())
+            else:
+                assert spec.hold is not None
+                hold.enter_context(spec.hold())
+            before_claim()
+            self._require_open()
+            if old:
+                try:
+                    self._settle(old)
+                except (OSError, RuntimeError) as exc:
+                    old.unsettled = 'The current Windows Job did not settle. Use exact Stop or Quit LMDash.'
+                    raise RuntimeError(old.unsettled) from exc
+            run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
+            # This check is not a held port reservation. No readiness traffic
+            # may be sent until the new Job independently owns its listener.
+            try:
                 if not self._port_available(port):
                     raise RuntimeError(f'Local port {port} is no longer free. Choose a different port.')
-                run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
                 self._require_open()
-                self._failure = None
-                try:
-                    process = self._launch(tuple(argv), cwd)
-                except LaunchCleanupError as exc:
-                    # Startup cleanup could not confirm that the Job settled.
-                    # Keep its handles and asset locks until exact Stop or Quit.
-                    self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0, starter, device)
-                    raise RuntimeError('Windows startup did not settle. Stop the current run before retrying.') from exc
-                self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120,
-                                            starter, device)
-            return run.view('loading')
+                process = self._launch(tuple(argv), cwd)
+            except LaunchCleanupError as exc:
+                detail = 'Windows startup did not settle. Use exact Stop or Quit LMDash.'
+                self._run = _OwnedRun(run_id, invocation, port, name, exc.process, hold.pop_all(), 0, starter, device,
+                                      snapshot=snapshot, unsettled=detail if not starter else None)
+                self._failure = self._previous = None
+                raise RuntimeError(detail) from exc
+            except (OSError, RuntimeError) as exc:
+                if starter:
+                    raise
+                detail = str(exc) if isinstance(exc, (RuntimeError, EngineDependencyError)) else 'The Windows engine could not be started.'
+                if device:
+                    detail = f'{detail} {GPU_FAILURE}'
+                return self._record_failure({'state': 'failed', 'managed': False, 'run_id': run_id,
+                                             'name': name, 'port': port, 'engine': LLAMA_CPP, 'detail': detail}, previous)
+            self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120,
+                                        starter, device, snapshot=snapshot, previous=previous)
+            self._failure = self._previous = None
+            self._last_logs = []
+        return run.view('loading')
+
+    def restore(self, expected_run_id, build) -> dict:
+        with self._reserve():
+            previous = self._previous
+            if self._run is not None or self._failure is None or self._failure['run_id'] != expected_run_id or previous is None:
+                raise RuntimeError('No previous workspace launch can be restored for this run.')
+            spec = build(deepcopy(previous.configuration), previous.port)
+            if (spec.source_key, spec.model_name, spec.port, spec.engine) != (previous.source_key, previous.name, previous.port, LLAMA_CPP):
+                raise RuntimeError('The previous model, Windows engine or Vulkan device changed. Restore cannot substitute another launch.')
+            return self._start(spec, previous, previous=previous)
 
     @staticmethod
     def _peer(run: _OwnedRun, peer: socket.socket) -> None:
@@ -483,11 +562,18 @@ class WindowsRuns:
         if run.starter:
             return run.view('failed', detail)
         try:
+            self._last_logs = getattr(run.process, 'log_lines', lambda: [])()
             self._settle(run)
         except (OSError, RuntimeError):
-            return run.view('failed', f'{detail} Job cleanup is not confirmed. Use Stop or Quit LMDash.')
-        self._failure = {**run.view('failed', detail), 'managed': False}
-        return self._failure.copy()
+            run.unsettled = f'{detail} Job cleanup is not confirmed. Use Stop or Quit LMDash.'
+            return run.view('failed', run.unsettled)
+        return self._record_failure({**run.view('failed', detail), 'managed': False}, run.previous)
+
+    def _record_failure(self, result: dict, previous: _WorkspaceSnapshot | None) -> dict:
+        self._failure, self._previous = result, previous
+        if previous is not None:
+            result['previous'] = previous.public()
+        return deepcopy(result)
 
     def _settle(self, run: _OwnedRun) -> None:
         run.process.stop()
@@ -500,10 +586,14 @@ class WindowsRuns:
             with self._reserve():
                 run = self._run
                 if run is None:
-                    return self._failure.copy() if self._failure is not None else _inactive()
+                    return deepcopy(self._failure) if self._failure is not None else _inactive()
+                if run.unsettled:
+                    return run.view('failed', run.unsettled)
                 if not run.process.alive():
                     detail = getattr(run.process, 'dependency_failure', lambda: None)()
-                    detail = detail or 'The engine exited before the run could continue.'
+                    exit_code = getattr(run.process, 'exit_code', lambda: None)()
+                    detail = detail or (f'The Windows engine exited (code {exit_code}).' if exit_code is not None
+                                        else 'The engine exited before the run could continue.')
                     return self._failed(run, f'{detail} {GPU_FAILURE}' if run.device else detail)
                 evidence = ('full' if run.device is None else hardware_offload(
                     getattr(run.process, 'startup_lines', lambda: [])(), run.device))
@@ -527,8 +617,13 @@ class WindowsRuns:
             return _inactive('unknown', 'Waiting for the current Windows run operation.')
 
     def logs(self) -> list[str]:
-        view = self.status()
-        return [view['detail']] if view['state'] == 'failed' and view['detail'] else []
+        try:
+            with self._reserve():
+                if run := self._run:
+                    return getattr(run.process, 'log_lines', lambda: [])()
+                return ([*self._last_logs, self._failure['detail']] if self._failure is not None else [])
+        except ReservationBusy:
+            return []
 
     def _require_run(self, run_id: str) -> _OwnedRun:
         run = self._run
@@ -565,8 +660,13 @@ class WindowsRuns:
     def stop(self, expected_run_id: str) -> dict:
         with self._reserve():
             run = self._require_run(expected_run_id)
-            self._settle(run)
-            self._failure = None
+            try:
+                self._settle(run)
+            except (OSError, RuntimeError) as exc:
+                run.unsettled = 'Windows Job cleanup is not confirmed. Retry exact Stop or Quit LMDash.'
+                raise RuntimeError(run.unsettled) from exc
+            self._failure = self._previous = None
+            self._last_logs = []
             return _inactive()
 
     def require_stopped_for_asset_recovery(self) -> None:

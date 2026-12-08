@@ -224,7 +224,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                     return adapter, item
             # A confirmed recovery of persisted configuration is not a new
             # library launch. Removing an entry must not break rollback.
-            if restore and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
+            if restore and not windows and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
                 return adapter, item
         raise HTTPException(404, "Model is not in the library.")
 
@@ -301,7 +301,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/starter/engine', dependencies=gated('starter'))
     def starter_engine(_data: Input):
-        return with_capabilities(setup_controller().use_starter_engine())
+        authorize = setup_controller().use_starter_engine
+        return with_capabilities(backend.runs.setup_operation(authorize) if windows else authorize())
 
     @app.post('/api/setup/starter/model', dependencies=gated('starter'))
     def starter_model(_data: Input):
@@ -322,11 +323,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/workspace/gpu/verify')
     def workspace_gpu_verify(_data: Input):
-        return with_capabilities(windows_setup().verify_gpu())
+        return with_capabilities(backend.runs.setup_operation(windows_setup().verify_gpu))
 
     @app.post('/api/setup/workspace/gpu/device')
     def workspace_gpu_device(data: WorkspaceDevice):
-        return with_capabilities(windows_setup().select_gpu(data.device_id))
+        controller = windows_setup()
+        return with_capabilities(backend.runs.setup_operation(lambda: controller.select_gpu(data.device_id)))
 
     @app.post('/api/setup/starter/recovery', dependencies=gated('starter'))
     def starter_recovery(data: StarterRecovery):
@@ -496,14 +498,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             ),
             **({"cwd": spec.cwd} if spec.cwd is not None else {}),
             **({"before_claim": spec.before_claim} if spec.before_claim is not None else {}),
-            **({"hold_workspace": spec.hold, 'device': spec.device} if spec.hold is not None else {}),
+            **({"workspace_spec": spec} if spec.hold is not None else {}),
         )
 
     @app.post("/api/restore", dependencies=gated('model_launch'))
     def restore(data: Confirmation):
         require_supervision(launch=True)
-        if windows and not hasattr(backend.runs, 'restore'):
-            raise RuntimeError('There is no previous workspace launch to restore.')
         def build(saved, previous_port):
             saved = LaunchConfiguration.model_validate(saved)
             adapter = backend.engines.engine_for(saved.model_id)

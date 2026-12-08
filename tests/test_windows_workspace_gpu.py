@@ -52,7 +52,7 @@ def gpu_request(s, **kwargs):
 
 
 def launch(s, request, *, expected=None):
-    preview = ok(s.client.post('/api/preview', json=request))
+    preview = ok(s.client.post('/api/preview', json={key: value for key, value in request.items() if key != 'preset_id'}))
     return ok(s.client.post('/api/launch', json={**request, 'review_id': preview['review_id'],
                                                 'expected_run_id': expected}))
 
