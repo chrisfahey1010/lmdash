@@ -13,14 +13,14 @@ from urllib.request import Request
 
 import pytest
 
-from release_fixtures import candidate_source, git, synthetic_stage
+from release_fixtures import PROJECT_VERSION, candidate_source, git, synthetic_stage
 from test_library import gguf
 from test_onboarding import (LOCAL, exercise_engine_guide, listener, local_json, local_read,
                              read_local_guide_commands, run_setup_example, running_dashboard, spare_port, write_profile)
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TAG = 'v0.1.0-rc.1'
+TAG = f'v{PROJECT_VERSION}-rc.1'
 STEM = f'lmdash-{TAG}-linux-x86_64'
 
 

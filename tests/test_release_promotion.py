@@ -142,22 +142,25 @@ def test_reads_exact_release_state_and_asset_scope(state, tmp_path):
 
 
 @pytest.fixture
-def windows_candidate(tmp_path):
+def windows_candidate(tmp_path, request):
+    tag = getattr(request, 'param', TAG)
+    setup = f'lmdash-{tag}-windows11-x64-setup.exe'
+    names = [setup, f'{setup}.sha256', f'{setup}.manifest.json']
     retained = tmp_path / 'retained'
     retained.mkdir()
-    paths = {name: retained / name for name in WINDOWS}
-    paths[SETUP].write_bytes(b'fixture installer, not an actual signed PE')
-    paths[WINDOWS[1]].write_text(f'{hashlib.sha256(paths[SETUP].read_bytes()).hexdigest()}  {SETUP}\n')
+    paths = {name: retained / name for name in names}
+    paths[setup].write_bytes(b'fixture installer, not an actual PE')
+    paths[names[1]].write_text(f'{hashlib.sha256(paths[setup].read_bytes()).hexdigest()}  {setup}\n')
     signing = dict(status='authenticode', publisher='CN=LMDash Fixture')
-    manifest = dict(schema_version=1, tag=TAG, build_label=TAG, release_tag=TAG, source_revision=COMMIT,
-                    project_version='0.1.0', run_id='2480', run_attempt='2',
-                    platform='windows11-x64', arch='x64', installer=SETUP, signing=signing)
-    paths[WINDOWS[2]].write_text(json.dumps(manifest))
+    manifest = dict(schema_version=1, tag=tag, build_label=tag, release_tag=tag, source_revision=COMMIT,
+                    project_version=tag[1:].partition('-')[0], run_id='2480', run_attempt='2',
+                    platform='windows11-x64', arch='x64', installer=setup, signing=signing)
+    paths[names[2]].write_text(json.dumps(manifest))
 
     def qualification(**changes):
         test = dict(tester='Fixture tester', device='Clean VM', windows_build='26200.9974', arch='x64',
                     browser='Edge', protection_prompt='Expected verified publisher', evidence='Fixture pass', result='passed')
-        return dict(schema_version=1, tag=TAG, source_revision=COMMIT, run_id=2480, run_attempt=2,
+        return dict(schema_version=1, tag=tag, source_revision=COMMIT, run_id=2480, run_attempt=2,
                     platform='windows11-x64', arch='x64', signing=signing,
                     tests={'clean': test, 'laptop': {**test, 'device': 'Physical laptop'}},
                     sha256={name: hashlib.sha256(p.read_bytes()).hexdigest() for name, p in paths.items()}) | changes
@@ -165,12 +168,75 @@ def windows_candidate(tmp_path):
     record = tmp_path / 'qualification.json'
     record.write_text(json.dumps(qualification()))
     run = tmp_path / 'run-attempt.json'
-    run.write_text(json.dumps(dict(id=2480, run_attempt=2, head_branch=TAG, head_sha=COMMIT, event='push',
+    run.write_text(json.dumps(dict(id=2480, run_attempt=2, head_branch=tag, head_sha=COMMIT, event='push',
                                   status='completed', conclusion='success', path='.github/workflows/release-windows.yml',
                                   head_repository={'full_name': REPO})))
     evidence = ('--windows-record', record, '--windows-run-json', run, '--windows-dir', retained,
                 '--windows-run-id', '2480', '--windows-run-attempt', '2')
     return qualification, manifest, paths, record, run, evidence
+
+
+BETA_TAG = 'v0.1.1-beta.1'
+BETA_FLAG = '--allow-unsigned-windows-beta'
+BETA_NOTICE = ('**Windows 11 x64: unsigned beta.** Windows may warn or block this installer. '
+               'If Windows blocks it, stop. Do not turn off Windows protections.')
+
+
+@pytest.mark.parametrize('windows_candidate', [BETA_TAG], indirect=True)
+def test_unsigned_beta_needs_explicit_opt_in_and_exact_clean_browser_evidence(windows_candidate):
+    qualification, manifest, paths, record, run, evidence = windows_candidate
+    options = ('assets', '--tag', BETA_TAG, '--commit', COMMIT, *evidence)
+    clean = qualification()['tests']['clean'] | dict(browser_download=True, normal_protections=True)
+    paths[manifest['installer'] + '.manifest.json'].write_text(json.dumps(manifest | {'signing': 'unsigned'}))
+    unsigned = qualification(signing='unsigned', tests={'clean': clean})
+    record.write_text(json.dumps(unsigned))
+    assert 'requires a verified Authenticode publisher' in cli(*options).stderr
+    assert checked(*options, BETA_FLAG).splitlines() == [name.replace(TAG, BETA_TAG) for name in PRIMARY] + list(paths)
+    for change in ({'browser_download': False}, {'normal_protections': False}, {'result': 'blocked'}, {'windows_build': 'unknown'}):
+        record.write_text(json.dumps(unsigned | {'tests': {'clean': clean | change}}))
+        assert cli(*options, BETA_FLAG).returncode == 1
+    for change in ({'tests': {}}, {'sha256': {}}, {'signing': manifest['signing']}):
+        record.write_text(json.dumps(unsigned | change))
+        assert cli(*options, BETA_FLAG).returncode == 1
+    record.write_text(json.dumps(unsigned))
+    assert cli(*options, BETA_FLAG, '--ci').returncode == 1
+    run.write_text(json.dumps(json.loads(run.read_text()) | {'event': 'workflow_dispatch'}))
+    assert cli(*options, BETA_FLAG).returncode == 1
+
+
+def test_unsigned_beta_rejects_a_non_beta_tag_or_missing_windows_evidence(windows_candidate):
+    _, _, _, _, _, evidence = windows_candidate
+    options = ('assets', '--tag', TAG, '--commit', COMMIT)
+    assert 'beta.N tag' in cli(*options, *evidence, BETA_FLAG).stderr
+    result = cli('assets', '--tag', BETA_TAG, '--commit', COMMIT, BETA_FLAG)
+    assert result.returncode == 1 and 'qualification record' in result.stderr
+
+
+@pytest.mark.parametrize('windows_candidate', [BETA_TAG], indirect=True)
+@pytest.mark.parametrize('state', ['draft', 'published'])
+def test_unsigned_beta_release_requires_an_explicit_notice(tmp_path, windows_candidate, state):
+    qualification, manifest, paths, record, _, evidence = windows_candidate
+    paths[manifest['installer'] + '.manifest.json'].write_text(json.dumps(manifest | {'signing': 'unsigned'}))
+    clean = qualification()['tests']['clean'] | dict(browser_download=True, normal_protections=True)
+    record.write_text(json.dumps(qualification(signing='unsigned', tests={'clean': clean})))
+    response = tmp_path / 'release.json'
+    names = [name.replace(TAG, BETA_TAG) for name in PRIMARY] + list(paths)
+    entries: list[dict[str, object]] = [
+        dict(name=name, state='uploaded', browser_download_url=f'https://github.com/{REPO}/releases/download/{BETA_TAG}/{name}')
+        for name in names
+    ]
+    for entry in entries[-3:]:
+        data = paths[str(entry['name'])].read_bytes()
+        entry.update(size=len(data), digest='sha256:' + hashlib.sha256(data).hexdigest())
+    release = dict(id=42, tag_name=BETA_TAG, draft=state == 'draft', prerelease=True, assets=entries)
+    args = ('release', '--tag', BETA_TAG, '--commit', COMMIT, '--repo', REPO, '--state', state, '--json', response,
+            '--expect-id', '42', *evidence, BETA_FLAG, '--assets', *names)
+    response.write_text(json.dumps(release | {'body': 'Windows installer release'}))
+    assert 'unsigned-beta notice' in cli(*args).stderr
+    response.write_text(json.dumps(release | {'body': '<!--\n' + BETA_NOTICE + '\n-->'}))
+    assert 'unsigned-beta notice' in cli(*args).stderr
+    response.write_text(json.dumps(release | {'body': BETA_NOTICE + '\n\nRelease notes'}))
+    assert checked(*args) == '42'
 
 
 def test_windows_is_opt_in_and_requires_signed_tag_qualification(windows_candidate):

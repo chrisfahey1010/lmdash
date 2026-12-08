@@ -250,7 +250,9 @@ jobs:
           $after = @(Get-Inventory)
           if (($before -join "`n") -cne ($after -join "`n")) { throw 'Smoke-tested asset bytes changed.' }
           $manifest = Get-Content -LiteralPath "$env:LMDASH_WINDOWS_SETUP.manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
-          $signature = if ($signed) { "Authenticode verified (timestamped): $($manifest.signing.publisher)" } else { 'Unsigned — ineligible for public release' }
+          $signature = if ($signed) { "Authenticode verified (timestamped): $($manifest.signing.publisher)" }
+          elseif ($env:RELEASE_TAG -cmatch '\Av[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*\z') { 'Unsigned — explicit beta qualification required before publication' }
+          else { 'Unsigned — ineligible for public release' }
           "### Windows installer candidate — Actions only`n`nLabel: $($manifest.build_label). Commit: $env:COMMIT. Run: $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT.`n`nSigning: $signature" >> $env:GITHUB_STEP_SUMMARY
           if ($env:OLD_SHA) { "`nTwo-source upgrade exercised from $env:OLD_SHA." >> $env:GITHUB_STEP_SUMMARY }
           else { "`nNo previous build supplied; two-source upgrade not exercised." >> $env:GITHUB_STEP_SUMMARY }

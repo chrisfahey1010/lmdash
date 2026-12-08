@@ -114,13 +114,21 @@ def has_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
+UNSIGNED_BETA_TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*')
+UNSIGNED_BETA_NOTICE = ('**Windows 11 x64: unsigned beta.** Windows may warn or block this installer. '
+                        'If Windows blocks it, stop. Do not turn off Windows protections.')
+
+
 def check_windows_record(args, repo=LMDASH_REPO):
+    unsigned_beta = args.allow_unsigned_windows_beta
     options = (args.windows_record, args.windows_dir, args.windows_run_json,
                args.windows_run_id, args.windows_run_attempt)
-    if all(value is None for value in options):
+    if not unsigned_beta and all(value is None for value in options):
         return {}
     if not all(value is not None for value in options) or getattr(args, 'ci', False):
         raise ValueError('Windows publication needs a qualification record, retained directory and exact tag-run evidence; not --ci.')
+    if unsigned_beta and not UNSIGNED_BETA_TAG.fullmatch(args.tag):
+        raise ValueError('An unsigned Windows beta requires an exact vX.Y.Z-beta.N tag.')
 
     run_id, attempt = args.windows_run_id, args.windows_run_attempt
     run = load_object(args.windows_run_json)
@@ -135,11 +143,18 @@ def check_windows_record(args, repo=LMDASH_REPO):
     if not matches(record, common | dict(run_id=int(run_id), run_attempt=int(attempt))):
         raise ValueError('Windows qualification record does not match the exact tag, commit, x64 platform, run and attempt.')
     signing = record.get('signing')
-    if (not isinstance(signing, dict) or set(signing) != {'status', 'publisher'}
-            or signing['status'] != 'authenticode' or not has_text(signing['publisher'])):
+    if unsigned_beta:
+        if signing != 'unsigned':
+            raise ValueError('The unsigned-beta option requires an unsigned installer and qualification record.')
+    elif (not isinstance(signing, dict) or set(signing) != {'status', 'publisher'}
+          or signing['status'] != 'authenticode' or not has_text(signing['publisher'])):
         raise ValueError('Windows qualification requires a verified Authenticode publisher.')
     tests = record.get('tests')
-    if not isinstance(tests, dict) or set(tests) != {'clean', 'laptop'}:
+    if unsigned_beta:
+        if (not isinstance(tests, dict) or set(tests) != {'clean'} or not isinstance(tests['clean'], dict)
+                or not matches(tests['clean'], dict(browser_download=True, normal_protections=True))):
+            raise ValueError('An unsigned Windows beta requires exact clean Windows browser-download evidence with normal protections.')
+    elif not isinstance(tests, dict) or set(tests) != {'clean', 'laptop'}:
         raise ValueError('Windows qualification needs both clean desktop and physical laptop evidence.')
     for test in tests.values():
         if (not isinstance(test, dict) or test.get('arch') != 'x64' or test.get('result') != 'passed'
@@ -168,7 +183,7 @@ def check_windows_record(args, repo=LMDASH_REPO):
     if not matches(package, common | dict(run_id=run_id, run_attempt=attempt, installer=setup,
                                          project_version=args.tag[1:].partition('-')[0],
                                          release_tag=args.tag, build_label=args.tag, signing=signing)):
-        raise ValueError('Windows installer manifest does not identify the signed tag candidate.')
+        raise ValueError('Windows installer manifest does not identify the exact tag candidate and signing status.')
     return files
 
 
@@ -201,6 +216,10 @@ def check_release(args):
             or type(release.get('id')) is not int or release['id'] < 1
             or (args.expect_id is not None and release['id'] != args.expect_id)):
         raise ValueError('Release ID, tag or requested draft/prerelease state does not match.')
+    if args.allow_unsigned_windows_beta:
+        body = release.get('body')
+        if not isinstance(body, str) or body.splitlines()[:1] != [UNSIGNED_BETA_NOTICE]:
+            raise ValueError('The GitHub prerelease is missing the required unsigned-beta notice.')
     seen = Counter()
     entries = release.get('assets')
     if not isinstance(entries, list):
@@ -243,6 +262,8 @@ def main():
         return value
 
     for command in (assets, release):
+        command.add_argument('--allow-unsigned-windows-beta', action='store_true',
+                             help='Accept a separately qualified unsigned Windows installer only for an explicit beta tag.')
         command.add_argument('--windows-record', type=Path)
         command.add_argument('--windows-dir', type=Path)
         command.add_argument('--windows-run-json', type=Path)

@@ -19,7 +19,8 @@ an unqualified Windows build does not block the Ubuntu release.
    build: those are labeled `-ci.RUN.ATTEMPT`. The same tag triggers the
    independent Windows builder on the same commit. Before tagging, review both
    workflows on the integrated revision and decide whether to
-   [sign and qualify Windows](#5-optionally-sign-and-qualify-windows-11-x64).
+   [sign and qualify Windows](#5-optionally-sign-and-qualify-windows-11-x64)
+   or use the explicit [unsigned Windows beta](#6-optional-unsigned-windows-beta) procedure.
    Keep the two workflows' run IDs separate.
 3. Identify the successful **Linux release candidate** tag-push run. Record its
    URL, run ID, attempt, full commit and exact tag. Retain that attempt's exact
@@ -297,7 +298,8 @@ opt-in and revoke the signing credential after retention.
 
 The tag must identify a reviewed commit already on public `main`. Without
 the exact signing opt-in, its Windows candidate is unsigned and ineligible
-for promotion. When opted in, signing or configuration failures fail the
+for signed promotion. See the explicit [unsigned beta procedure](#6-optional-unsigned-windows-beta)
+for the only exception. When opted in, signing or configuration failures fail the
 Windows job, not silently fall back to unsigned. The
 [Microsoft client](https://learn.microsoft.com/en-us/azure/trusted-signing/how-to-signing-integrations)
 signs the launcher, and [Inno signs setup and its generated uninstaller](https://jrsoftware.org/ishelp/topic_setup_signtool.htm).
@@ -380,3 +382,40 @@ done
 windows_optional=(--windows-record "$WINDOWS_RECORD" --windows-dir "$QUALIFIED_DIR" \
   --windows-run-json "$win_run_json" --windows-run-id "$WINDOWS_RUN_ID" --windows-run-attempt "$WINDOWS_RUN_ATTEMPT")
 ```
+
+## 6. Optional unsigned Windows beta
+
+Use only with explicit approval and a new `vX.Y.Z-beta.N` tag (positive `N`
+without leading zeros) on reviewed public `main`. Don't opt this tag into
+signing. This path is for a labeled prerelease, not for an unsigned RC or
+an Actions-only dispatch pilot. Linux qualification is unchanged. Retain the
+exact successful tag-run installer and sidecars with the same run/attempt,
+inventory, and digest checks as above. For this path, verify the manifest has
+`signing: "unsigned"` and Windows reports `NotSigned` on that EXE.
+
+Run the exact candidate from an approved HTTPS browser download of the setup
+EXE on clean Windows 11 x64 as a standard user. Match the checksum before
+install. Leave normal Windows protections on; if the download, setup or
+downstream engine is blocked, record where and don't promote. Run the guided
+starter from an empty profile through a real response, Stop, Quit and preset
+readback. Check upgrade, uninstall, and refusal on an unknown listener. Capture
+the clean environment's build, browser and actual protection prompt or its
+absence, plus measured disk and RAM use for the site. A prior laptop pilot is
+separate context, not evidence for the tag build and not a request for specs.
+
+Use the same qualification record and inventory procedure above with these
+differences: `signing` is the literal string `"unsigned"`; `tests` contains only
+`clean`, with `browser_download: true` and `normal_protections: true` in addition
+to the regular evidence fields. Keep the authored record and raw run evidence
+outside the release asset directory. Put this warning on the first line of
+both the draft and published prerelease notes:
+
+> **Windows 11 x64: unsigned beta.** Windows may warn or block this installer. If Windows blocks it, stop. Do not turn off Windows protections.
+
+Copy the warning itself without the Markdown blockquote marker. Append
+`--allow-unsigned-windows-beta` to `windows_optional` for the `assets` check
+and both `release` readbacks. This flag does not skip the three exact files,
+manifest, tag-run, or qualification checks. Publish only on approval, and
+download all three files signed out to compare to the retained bytes before
+activating the site's unsigned beta record. Repeat the clean Windows flow with
+the real site button and remove only the Windows pointer if it fails.

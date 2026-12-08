@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE_VERSION = '22.23.4'
+PROJECT_VERSION = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
 
 
 def git(root, *args):
