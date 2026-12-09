@@ -24,6 +24,8 @@ import pytest
 from lmdash.windows_starter_assets import _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
 from test_windows_builder import builder
 from test_windows_real_starter import assert_settled, listeners_on, poll, track_listener
+from test_windows_real_workspace import import_request, real_completion, review_start, setup_asset, stop_and_track, wait_ready
+from workspace_fixture_models import download_models
 from test_windows_runtime import Dashboard, _gguf, _private_port
 
 PORT = 7878
@@ -425,6 +427,8 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
     if old:
         assert old[1]['source_revision'] != expected[1]['source_revision'], 'Upgrade needs two committed builds.'
         assert digest(old_setup) != digest(setup)
+        version = lambda item: tuple(map(int, item[1]['installer_version'].split('.')))
+        assert version(old) < version(expected), 'The candidate must advance the installed Windows version floor.'
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         assert expected[1]['source_revision'] == os.environ['LMDASH_WINDOWS_EXPECTED_REVISION']
     lab = settle_upgrade_context(Rehearsal(tmp_path.resolve(strict=True)))
@@ -544,6 +548,38 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
                     assert_settled(new_port, tracked)
         lab.apply(setup)
         lab.check_payload(expected)
+        imported = download_models(tmp_path / 'Installed workspace λ models')
+        with lab.launch() as child:
+            dash = lab.ready(child)
+            assert setup_asset(dash)['state'] == 'verified'
+            workspace = import_request(dash, imported[0], alias='Installed CPU', port=_private_port())
+            workspace_presets = f"/api/presets/{workspace['model_id']}"
+            gpu_options = {**workspace['options'], 'gpu_layers': 'all'}
+            saved_gpu = dash.json(workspace_presets, {'name': 'Retained Vulkan preset', 'options': gpu_options})['preset']
+            before, started = review_start(dash, workspace)
+            running = wait_ready(dash, workspace['options']['port'])
+            assert running['run_id'] == started['run_id'] and running['mode'] == 'cpu'
+            audit_engine_modules(running['port'], Path(before['working_directory']), lab.system)
+            real_completion(dash, running)
+            next_model = import_request(dash, imported[1], alias='Installed CPU second', port=_private_port())
+            with track_listener(running['port']) as tracked:
+                _, switched = review_start(dash, next_model, running['run_id'])
+                assert_settled(running['port'], tracked)
+            running = wait_ready(dash, next_model['options']['port'])
+            assert running['run_id'] == switched['run_id'] and running['mode'] == 'cpu'
+            audit_engine_modules(running['port'], Path(before['working_directory']), lab.system)
+            real_completion(dash, running)
+            stop_and_track(dash, running)
+            if os.environ.get('LMDASH_WINDOWS_EXPECT_NO_VULKAN_DEVICE') == '1':
+                gpu = setup_asset(dash, gpu=True)
+                assert gpu['state'] in ('no_device', 'failed') and gpu['selected'] is None and gpu['detail'], gpu
+                dash.json('/api/preview', {**workspace, 'options': gpu_options}, status=409)
+            quit_port = _private_port()
+            review_start(dash, {**next_model, 'options': {**next_model['options'], 'port': quit_port}})
+            wait_ready(dash, quit_port)
+            with track_listener(quit_port) as tracked:
+                lab.quit(child)
+                assert_settled(quit_port, tracked)
         lab.reject_linked_uninstall()
         lab.remove()
         assert_retained(lab, retained)
@@ -559,10 +595,12 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             dash = lab.ready(child)
             assert dash.json('/api/status')['run']['state'] == 'idle'
             assert preset in dash.json(presets)['presets']
+            assert saved_gpu in dash.json(workspace_presets)['presets']
             starter = dash.json('/api/setup/status')['starter']
             assert starter['engine_downloaded'] and starter['model_downloaded'] and starter['model_id'] == launch['model_id']
             lab.quit(child)
         print('Exact setup: app-only install, package interlock, isolated runtime, real inference, Quit, reinstall and retained profile.')
+        print('Exact setup: two imported CPU workspace completions, native DLL audits, Stop/Quit and Vulkan preset retention.')
         if old:
             print(f"Two-source upgrade, preset retention and downgrade refusal before/after uninstall: "
                   f"{old[1]['source_revision']} -> {expected[1]['source_revision']}")

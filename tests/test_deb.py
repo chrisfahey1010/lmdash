@@ -237,6 +237,7 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
     release |= set(run('git', 'ls-files', 'lmdash', cwd=ROOT, text=True).splitlines()) - {
         'lmdash/_legacy_higgs.py', 'lmdash/windows_profile.py', 'lmdash/windows_runtime.py',
         'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py', 'lmdash/windows_tray.py',
+        'lmdash/windows_vulkan.py', 'lmdash/windows_workspace_assets.py',
     }
     release |= {'bootstrap.py', 'web/dist/index.html', 'web/dist/mark.svg',
                 'web/dist/assets/index-abcDEF01.js', 'web/dist/assets/index-abcDEF02.css'}

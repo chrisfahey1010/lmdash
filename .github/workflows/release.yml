@@ -124,10 +124,26 @@ jobs:
           set -euo pipefail
           export LMDASH_RELEASE_ARCHIVE="$RUNNER_TEMP/lmdash-release/$TARBALL"
           export LMDASH_RELEASE_DEB="$RUNNER_TEMP/lmdash-release/$DEB"
-          env -u PYTHONPATH .venv/bin/python -m pytest -qs \
+          report="$RUNNER_TEMP/linux-exact-packages.xml"
+          env -u PYTHONPATH .venv/bin/python -m pytest -qs --junitxml="$report" \
             tests/test_deb.py::test_deb_refuses_a_real_wheel_without_a_matching_hash \
             tests/test_deb.py::test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui \
             tests/test_release.py::test_install_open_doctor_and_uninstall_candidate
+          /usr/bin/python3.12 - "$report" <<'PY'
+          import sys
+          from collections import Counter
+          from xml.etree import ElementTree as ET
+          cases = list(ET.parse(sys.argv[1]).iter('testcase'))
+          expected = Counter([
+              'test_deb_refuses_a_real_wheel_without_a_matching_hash',
+              'test_exact_deb_loads_its_vendored_runtime_and_serves_shipped_ui',
+              'test_install_open_doctor_and_uninstall_candidate',
+          ])
+          passing = Counter(case.attrib['name'] for case in cases
+                            if not any(element.tag in ('skipped', 'failure', 'error') for element in case))
+          if passing != expected:
+              raise SystemExit(f'Required exact-package results differ: {passing}')
+          PY
           cd "$RUNNER_TEMP/lmdash-release"
           sha256sum --check --strict -- "$DEB.sha256" "$TARBALL.sha256"
           printf '### Candidate assets (not a publication)\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
