@@ -26,8 +26,9 @@ try {
   await expect(argvLocator).toContainText(JSON.stringify(inferencePort));
   await expect(exact).toContainText('This is not a terminal command.');
   const argv = JSON.parse(await argvLocator.innerText());
-  assert.equal(argv[argv.index('--port') + 1], inferencePort);
-  assert.equal(argv[argv.index('--alias') + 1], 'Workspace source');
+  assert.ok(Array.isArray(argv));
+  assert.equal(argv[argv.indexOf('--port') + 1], inferencePort);
+  assert.equal(argv[argv.indexOf('--alias') + 1], 'Workspace source');
   const launching = page.waitForResponse(r => r.url() === `${origin}/api/launch` && r.request().method() === 'POST');
   await page.getByRole('button', {name: 'Launch model', exact: true}).click();
   const response = await launching;
