@@ -128,6 +128,7 @@ def test_windows_workspace_failed_switch_restores_previous_spec_and_port(setup):
     failed = ok(switch(s, target, old['run_id']))
     assert failed['state'] == 'failed' and not failed['managed']
     assert failed['previous']['port'] == s.port and not s.launches[0][2].alive()
+    assert failed['previous']['mode'] == 'cpu' and 'device' not in failed['previous']
     s.config.default_port = free_port()
     token = {'expected_run_id': failed['run_id']}
     assert s.client.post('/api/restore', json={'expected_run_id': old['run_id']}).status_code == 409
@@ -136,6 +137,43 @@ def test_windows_workspace_failed_switch_restores_previous_spec_and_port(setup):
     assert restored['configuration']['preset_id'] == saved['id'] and s.launches[-1][0] == old_argv
     assert saved in ok(s.client.get(path))['presets']
     assert s.client.post('/api/restore', json=token).status_code == 409
+
+
+def test_failed_switch_restores_exact_vulkan_device_mode_and_port(gpu):
+    s = gpu
+    verify(s)
+    old = launch(s, gpu_request(s))
+    old_argv = s.launches[0][0]
+    ok(s.client.post('/api/setup/starter/engine', json={}))
+    target = workspace_request(s, filename='Failed CPU.gguf')
+    target['options']['port'] = free_port()
+    fail_next_launch(s)
+    failed = ok(switch(s, target, old['run_id']))
+    assert failed['previous'] == {'name': old['name'], 'port': s.port, 'engine': 'llama.cpp',
+                                  'mode': 'vulkan', 'device': DEVICE}
+    restored = ok(s.client.post('/api/restore', json={'expected_run_id': failed['run_id']}))
+    assert restored['run_id'] not in (old['run_id'], failed['run_id'])
+    assert restored['mode'] == 'vulkan' and restored['device'] == DEVICE and restored['port'] == s.port
+    assert s.launches[-1][0] == old_argv
+
+
+def test_failed_workspace_run_keeps_the_final_drained_diagnostics(setup):
+    s = setup
+    _, old = start_cpu(s)
+    worker = s.launches[-1][2]
+    stop = worker.stop
+    visible = []
+    worker.log_lines = lambda: visible.copy()
+
+    def settle():
+        stop()
+        visible.append('Engine final startup diagnostic')
+
+    worker.stop = settle
+    stop()  # Root exited; the Job has not finished draining its output.
+    failed = ok(s.client.get('/api/status'))['run']
+    assert failed['state'] == 'failed' and failed['run_id'] == old['run_id']
+    assert s.runs.logs() == ['Engine final startup diagnostic', failed['detail']]
 
 
 @pytest.mark.parametrize('change', ['engine', 'model', 'device', 'port'])

@@ -392,6 +392,7 @@ class _WorkspaceSnapshot:
     port: int
     configuration: dict
     source_key: str
+    device: VulkanDevice | None
 
     @classmethod
     def from_spec(cls, spec: LaunchSpec, configuration: dict):
@@ -400,10 +401,12 @@ class _WorkspaceSnapshot:
         confirmed = {'model_id': configuration['model_id'], 'engine': LLAMA_CPP, 'options': dict(spec.settings)}
         if configuration.get('preset_id') is not None:
             confirmed['preset_id'] = configuration['preset_id']
-        return cls(spec.model_name, spec.port, confirmed, spec.source_key)
+        return cls(spec.model_name, spec.port, confirmed, spec.source_key, spec.device)
 
     def public(self) -> dict:
-        return {'name': self.name, 'port': self.port, 'engine': LLAMA_CPP}
+        return {'name': self.name, 'port': self.port, 'engine': LLAMA_CPP,
+                'mode': 'vulkan' if self.device else 'cpu',
+                **({'device': self.device.name} if self.device else {})}
 
 
 @dataclass
@@ -519,6 +522,7 @@ class WindowsRuns:
                     old.unsettled = 'The current Windows Job did not settle. Use exact Stop or Quit LMDash.'
                     raise RuntimeError(old.unsettled) from exc
             run_id, invocation = secrets.token_hex(16), secrets.token_hex(16)
+            self._last_logs = []
             # This check is not a held port reservation. No readiness traffic
             # may be sent until the new Job independently owns its listener.
             try:
@@ -543,7 +547,6 @@ class WindowsRuns:
             self._run = run = _OwnedRun(run_id, invocation, port, name, process, hold.pop_all(), monotonic() + 120,
                                         starter, device, snapshot=snapshot, previous=previous)
             self._failure = self._previous = None
-            self._last_logs = []
         return run.view('loading')
 
     def restore(self, expected_run_id, build) -> dict:
@@ -565,8 +568,8 @@ class WindowsRuns:
         if run.starter:
             return run.view('failed', detail)
         try:
-            self._last_logs = getattr(run.process, 'log_lines', lambda: [])()
             self._settle(run)
+            self._last_logs = getattr(run.process, 'log_lines', lambda: [])()
         except (OSError, RuntimeError):
             run.unsettled = f'{detail} Job cleanup is not confirmed. Use Stop or Quit LMDash.'
             return run.view('failed', run.unsettled)
