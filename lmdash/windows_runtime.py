@@ -249,7 +249,8 @@ class WindowsSetup:
         with self._hold_model(model['path']) as (path, model_signature):
             if str(path) != model['path']:
                 raise RuntimeError('The GGUF path changed. Recheck the model.')
-            argv = (windows_cpu_argv(binary, model, options, port=options['port'], checked=checked) if device is None
+            argv = (windows_cpu_argv(binary, model, options, port=options['port'], checked=checked, diagnostics=True)
+                    if device is None
                     else windows_vulkan_argv(binary, model, options, checked=checked, device=device.token))
         source_key = sha256(repr((model['id'], model_signature, signature, device, str(binary))).encode()).hexdigest()
         review_id = sha256(repr((self._review_scope, source_key, selection, argv, str(binary.parent))).encode()).hexdigest()

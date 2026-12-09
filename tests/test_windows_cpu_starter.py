@@ -25,6 +25,7 @@ ORIGIN = f'http://127.0.0.1:{PORT}'
 HEADERS = {'X-LMDash-Request': '1', 'Origin': ORIGIN}
 FLAGS = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
          '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+LOG_FLAGS = ('--verbosity', '--no-log-prefix', '--no-log-timestamps', '--log-colors')
 
 
 class Pair:
@@ -152,7 +153,7 @@ def port_available(port):
 
 def probe(argv, cwd, *, timeout):
     assert Path(argv[0]).parent == cwd
-    return STARTER_VERSION if argv[-1] == '--version' else '\n'.join(FLAGS)
+    return STARTER_VERSION if argv[-1] == '--version' else '\n'.join((*FLAGS, *LOG_FLAGS))
 
 
 @pytest.fixture
@@ -223,6 +224,7 @@ def test_windows_cpu_starter_runs_the_reviewed_argv_and_stops_only_its_worker(se
         assert started['state'] == 'loading' and started['managed']
         argv, cwd, worker = s.launches[0]
         assert argv == preview['argv'] and str(cwd) == preview['working_directory']
+        assert not set(LOG_FLAGS).intersection(argv)
         run = ok(s.client.get('/api/status'))['run']
         assert run['state'] == 'ready' and run['run_id'] == started['run_id']
         test = {'expected_run_id': run['run_id'], 'expected_invocation_id': run['starter_invocation']}
@@ -325,6 +327,7 @@ def test_verified_engine_launches_imported_cpu_model_from_workspace(setup):
     assert str(s.assets.model_path.parent / 'Imported λ & %PATH%.gguf') in preview['argv']
     for flag in ('--no-mmproj', '--no-kv-offload', '--no-op-offload', '--offline'):
         assert flag in preview['argv']
+    assert preview['argv'][-6:] == ['--verbosity', '4', '--no-log-prefix', '--no-log-timestamps', '--log-colors', 'off']
     assert not s.launches
     run = ok(s.client.post('/api/launch', json={**request, 'review_id': preview['review_id'], 'expected_run_id': None}))
     argv, cwd, worker = s.launches[0]

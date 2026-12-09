@@ -5,12 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from lmdash.engine import STARTER_VERSION
-from test_windows_cpu_starter import FLAGS, Pair, ok, setup, workspace_request
+from test_windows_cpu_starter import FLAGS, LOG_FLAGS, Pair, ok, setup, workspace_request
 
 
 DEVICE = 'AMD Radeon RX 7900 XTX'
 DEVICES = f'Available devices:\n  Vulkan0: {DEVICE} (24560 MiB, 23120 MiB free)\n'
-LOG_FLAGS = ('--verbosity', '--no-log-prefix', '--no-log-timestamps', '--log-colors')
 GPU_FLAGS = (*FLAGS, '--fit', '--split-mode', '--list-devices', *LOG_FLAGS)
 FULL = [f'llama_prepare_model_devices: using device Vulkan0 ({DEVICE}) (0000:03:00.0) - 23120 MiB free',
         'load_tensors: offloaded 25/25 layers to GPU',

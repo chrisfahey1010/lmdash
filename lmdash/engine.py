@@ -328,7 +328,8 @@ def windows_workspace_options(options: dict, default_port: int) -> dict:
     return {key: o[key] for key in ('alias', 'context', 'gpu_layers', 'port')}
 
 
-def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
+def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, checked: LlamaCapabilities,
+                     diagnostics: bool = False) -> list[str]:
     """Build the same verified offline CPU recipe for the guide and workspace."""
     if not supports_windows_cpu_starter(checked):
         raise ValueError('The Windows starter engine did not advertise the required offline CPU-only options.')
@@ -336,13 +337,20 @@ def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, che
     if o['gpu_layers'] != '0' or o['projector'] or o['mtp']:
         raise ValueError('The verified Windows CPU engine requires CPU-only text settings.')
     _validate_model_files(model, o)
-    return _basic_argv(str(binary), model, o, checked.describe())
+    argv = _basic_argv(str(binary), model, o, checked.describe())
+    return argv + _workspace_log_argv(checked) if diagnostics else argv
 
 
 # In b12359, GGML INFO (device, layer count and model buffer) is at
 # verbosity 4; the default also adds timestamps and level prefixes.
 _WINDOWS_WORKSPACE_LOG = (('--verbosity', '4'), ('--no-log-prefix', None),
                           ('--no-log-timestamps', None), ('--log-colors', 'off'))
+
+
+def _workspace_log_argv(checked: LlamaCapabilities) -> list[str]:
+    if any(flag not in checked.flags for flag, _value in _WINDOWS_WORKSPACE_LOG):
+        raise ValueError('The pinned engine did not advertise the required workspace logging options.')
+    return [arg for flag, value in _WINDOWS_WORKSPACE_LOG for arg in (flag, value) if arg is not None]
 
 
 def supports_windows_vulkan(checked: LlamaCapabilities) -> bool:
@@ -361,11 +369,7 @@ def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: Ll
         raise ValueError('The verified Windows Vulkan engine requires full-layer, text-only settings.')
     _validate_model_files(model, o)
     argv = _basic_argv(str(binary), model, o, checked.describe(), device=device)
-    for flag, value in _WINDOWS_WORKSPACE_LOG:
-        argv.append(flag)
-        if value is not None:
-            argv.append(value)
-    return argv
+    return argv + _workspace_log_argv(checked)
 
 
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
