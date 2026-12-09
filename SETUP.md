@@ -23,6 +23,17 @@ Use only the exact setup EXE and matching SHA-256 supplied by the maintainer. Th
 
 For the qualification record and checksum command, see the [maintainer pilot checklist](docs/windows-installer-pilot.md#standard-account-windows-11-walkthrough).
 
+### Launch your own text GGUF on Windows
+
+These controls require a workspace-parity build. They are not part of the earlier starter-only beta.
+
+1. In **Model library**, choose **Add GGUF** and enter the absolute path to a compatible single-file text GGUF on local NTFS. LMDash leaves the file in place. Choose **llama.cpp** and **GPU Layers: 0 (CPU)** or **all (Vulkan)**. Set a served alias, context and free loopback port. **Save As** records these settings without running or downloading an engine.
+2. Use the workspace **Set up CPU engine** or **Set up GPU engine** action. CPU reuses the guided starter's engine but does not need the starter model. The Vulkan engine is a separate download. If several distinguishable hardware devices are verified, choose one for this session. After Quit, verify cached files again when prompted; a saved preset does not store a device token or start anything.
+3. Review **Exact launch arguments**, then choose **Launch model**. If the guided starter is running, stop it first. For a running workspace model, confirm **Switch model**. A bad replacement is refused before stopping the current model; if startup fails after the switch and the Job settles, **Restore previous configuration** retries the previous model, mode and port. If cleanup is unconfirmed, use **Stop** or tray **Quit**, not Restore.
+4. For Vulkan, Ready requires the selected device, a model buffer on that device, full-layer offload and an owned, healthy loopback listener. `all` means all model layers, not every operation or byte; VRAM must also fit the context and compute buffers. If launch fails, try a smaller GGUF or context, check the graphics driver, or choose CPU yourself. LMDash does not install drivers or silently fall back to CPU. No hardware/driver combination is qualified by a test fixture or a hosted CPU-only runner.
+
+Windows does not support arbitrary engine executables, partial layer counts, multi-GPU splitting, model shards, projectors, MTP, Strata, Maya, folder scan, or connections to an external server in this workspace. An older Windows version or missing graphics/VC runtime can block setup without affecting the installed dashboard itself.
+
 ## Terminal setup and recovery
 
 Use this section if you prefer a terminal or want to review proposed changes before applying them. The examples use `~/.local/bin/lmdash` for the [tarball release candidate](README.md#install-a-linux-release-candidate). For the `.deb`, substitute `/usr/bin/lmdash` and run from any directory. If developing from source, substitute `.venv/bin/python -B -m lmdash` and run from the same checkout serving the dashboard. Use the same profile environment as the dashboard.

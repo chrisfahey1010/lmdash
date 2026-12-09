@@ -26,6 +26,7 @@ function Journal({run}:{run:Run|null}){
 }
 export default function Monitor({services,run,statusIssue,locked,onService,onSetup,waitingPlatform,previewReason,showJournal}:{services:Service[]|undefined;run:Run|null;statusIssue:string;locked:boolean;onService:(s:Service,a:string)=>void;onSetup:(trigger:HTMLButtonElement,target?:IntegrationTarget)=>void;waitingPlatform:boolean;previewReason?:string;showJournal:boolean}){
   const stale=!!statusIssue;
+  const heading=waitingPlatform||previewReason&&showJournal?'Monitor':previewReason?'Preview monitor':'Integrations';
   const speech=services?.filter(s=>s.kind!=='Image'),image=services?.filter(s=>s.kind==='Image');
   function serviceRow(s:Service){
     const acts=s.actions.filter(a=>canControlService(s,a));
@@ -46,8 +47,8 @@ export default function Monitor({services,run,statusIssue,locked,onService,onSet
     </article>;
   }
   return <aside className="monitor" aria-label="Runtime monitor">
-    <section className="panel services" aria-label={waitingPlatform?'Monitor':previewReason?'Preview monitor':'Integrations'} tabIndex={-1}>
-      <div className="panel-top"><h2>{waitingPlatform?'Monitor':previewReason?'Preview monitor':<><Plug aria-hidden="true"/> Integrations</>}</h2></div>
+    <section className="panel services" aria-label={heading} tabIndex={-1}>
+      <div className="panel-top"><h2>{heading==='Integrations'&&<Plug aria-hidden="true"/>} {heading}</h2></div>
       <TourStop pane="monitor"/>
       <div className="service-list">
         {waitingPlatform?<p className="service-empty">Waiting for dashboard status…</p>:previewReason?<p className="service-empty">{previewReason}</p>:<>

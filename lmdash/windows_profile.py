@@ -308,13 +308,20 @@ def hold_local_file(path: str | Path) -> Iterator[Path]:
     Accepts external files without enforcing LMDash ACLs. Use the yielded path
     directly, without running it through a resolver, and finish reads in scope.
     """
+    with hold_local_file_identity(path) as (guarded, _signature):
+        yield guarded
+
+
+@contextmanager
+def hold_local_file_identity(path: str | Path) -> Iterator[tuple[Path, tuple]]:
+    """Couple the guarded literal NTFS path to the identity of its open handle."""
     _apis()
     drive, *parts = _local_parts(path)
     with ExitStack() as stack:
         parent, native = _directories(stack, drive, parts[:-1])
         handle = stack.enter_context(_open(parts[-1], parent=parent, access=_READ_DATA, share=_SHARE_READ))
-        _file_info(handle, native + '\\' + parts[-1])
-        yield Path(drive, *parts)
+        info = _file_info(handle, native + '\\' + parts[-1])
+        yield Path(drive, *parts), _identity(info)
 
 
 # The Windows GGUF reader supplies the file type and parses the guarded bytes.

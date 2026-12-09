@@ -1,9 +1,8 @@
 name: Windows source smoke
 
 on:
-  # The source-only gate must be runnable from the review branch before merge.
-  push:
-    branches: ['feat/windows-dashboard-boot', 'feat/windows-cpu-starter']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -28,6 +27,9 @@ jobs:
         run: npm.cmd --prefix web ci --no-audit --no-fund
       - name: Build production UI
         run: npm.cmd --prefix web run build
+      - name: Install Chromium for the production UI smoke
+        working-directory: web
+        run: npm.cmd exec -- playwright install chromium
       - name: Install locked Python dependencies
         run: uv sync --locked --python 3.12
       - name: Boot the real dashboard and exercise the private NTFS profile
@@ -35,10 +37,19 @@ jobs:
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
           uv run --locked python -c "import platform, sys; assert sys.platform == 'win32' and platform.machine() == 'AMD64'; print(platform.platform(), sys.version)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked python -m pytest -q -ra tests/test_windows_runtime.py tests/test_windows_profile.py tests/test_windows_process.py tests/test_windows_starter_assets.py tests/test_windows_cpu_starter.py
+          uv run --locked python -m pytest -q -ra tests/test_windows_runtime.py tests/test_windows_profile.py tests/test_windows_process.py tests/test_windows_starter_assets.py tests/test_windows_workspace_assets.py tests/test_windows_cpu_starter.py tests/test_windows_workspace_gpu.py tests/test_windows_workspace_runs.py
       - name: Download and run the pinned CPU model through the real dashboard
         env:
           LMDASH_WINDOWS_REAL_STARTER: '1'
+          LMDASH_WINDOWS_REAL_WORKSPACE: '1'
         run: |
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
-          uv run --locked python -m pytest -q -ra -s tests/test_windows_real_starter.py
+          $junit = Join-Path $env:RUNNER_TEMP 'native-windows-source.xml'
+          uv run --locked python -m pytest -q -ra -s --junitxml="$junit" tests/test_windows_real_starter.py tests/test_windows_real_workspace.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$results = Get-Content -LiteralPath $junit -Raw
+          $expected = @('test_native_pinned_cpu_download_response_stop_shutdown_and_crash', 'test_native_imported_cpu_workspace_browser_switch_restore_stop')
+          foreach ($name in $expected) {
+            $cases = @(Select-Xml -Xml $results -XPath "//testcase[@name='$name' and not(skipped or failure or error)]")
+            if ($cases.Count -ne 1) { throw "Required native Windows result missing: $name" }
+          }

@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       previous_run_id:
-        description: 'Optional earlier successful Windows installer rehearsal run ID'
+        description: 'Optional rehearsal baseline run ID (default: published v0.1.1-beta.1)'
         type: string
       previous_attempt:
         description: 'Exact attempt of that earlier run (required with previous_run_id)'
@@ -147,6 +147,30 @@ jobs:
           path: ${{ runner.temp }}/lmdash-previous
           run-id: ${{ inputs.previous_run_id }}
           github-token: ${{ github.token }}
+      - name: Fetch the pinned public beta for the default upgrade baseline
+        if: steps.previous.outputs.name == ''
+        run: |
+          $sha = 'c13586b59592ccba479fcd508d1cf78876728a2e'
+          git merge-base --is-ancestor $sha HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'The pinned beta must be an ancestor of this candidate.' }
+          $tag = 'v0.1.1-beta.1'
+          $assets = @{
+            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe' = '2582258515f47f2f45acc4bfe7fa09cf39a4eafc414624341cd7fc1957495775'
+            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.manifest.json' = '40e63f90c32cba1511378ec03133c24492c0a7b1b7e52192c542b17ddb2e6834'
+            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.sha256' = '4646c6a68ac429cd9e68a2c41b09ef4487ace704f62bda3f85efedb0d7875a50'
+          }
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\lmdash-previous"
+          foreach ($name in $assets.Keys) {
+            $file = Join-Path $dir.FullName $name
+            Invoke-WebRequest -Uri "https://github.com/chrisfahey1010/lmdash/releases/download/$tag/$name" -OutFile $file -TimeoutSec 120
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -cne $assets[$name]) {
+              throw "Published beta bytes changed: $name"
+            }
+          }
+          "LMDASH_BASELINE_SHA=$sha" >> $env:GITHUB_ENV
+          "LMDASH_BASELINE_TAG=$tag" >> $env:GITHUB_ENV
+          'LMDASH_BASELINE_RUN=47970403842' >> $env:GITHUB_ENV
+          'LMDASH_BASELINE_ATTEMPT=1' >> $env:GITHUB_ENV
       - name: Recheck frontend provenance and build the unsigned installer
         if: needs.frontend.outputs.sign != 'true'
         run: |
@@ -241,11 +265,21 @@ jobs:
           $env:LMDASH_WINDOWS_EXPECTED_REVISION = $env:COMMIT
           $env:LMDASH_WINDOWS_SETUP = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:COMMIT $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:RELEASE_TAG $signed
           $before = @(Get-Inventory)
-          if ($env:OLD_SHA) {
-            $env:LMDASH_WINDOWS_PREVIOUS_SETUP = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-previous" $env:OLD_SHA $env:OLD_RUN $env:OLD_ATTEMPT
+          $previous = "$env:RUNNER_TEMP\lmdash-previous"
+          if ($env:LMDASH_BASELINE_SHA) {
+            $env:LMDASH_WINDOWS_PREVIOUS_SETUP = Get-CheckedSetup $previous $env:LMDASH_BASELINE_SHA $env:LMDASH_BASELINE_RUN $env:LMDASH_BASELINE_ATTEMPT $env:LMDASH_BASELINE_TAG
+          } elseif ($env:OLD_SHA) {
+            $env:LMDASH_WINDOWS_PREVIOUS_SETUP = Get-CheckedSetup $previous $env:OLD_SHA $env:OLD_RUN $env:OLD_ATTEMPT
+          } else {
+            throw 'An exact previous installer is required for the Windows upgrade gate.'
           }
-          .\.venv\Scripts\python.exe -m pytest -q -ra -s tests/test_windows_builder.py tests/test_windows_launcher.py tests/test_windows_package.py
+          $env:LMDASH_WINDOWS_EXPECT_NO_VULKAN_DEVICE = '1'
+          $junit = Join-Path $env:RUNNER_TEMP 'windows-exact-installer.xml'
+          .\.venv\Scripts\python.exe -m pytest -q -ra -s --junitxml="$junit" tests/test_windows_builder.py tests/test_windows_launcher.py tests/test_windows_package.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$results = Get-Content -LiteralPath $junit -Raw
+          $exact = @(Select-Xml -Xml $results -XPath "//testcase[@name='test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu' and not(skipped or failure or error)]")
+          if ($exact.Count -ne 1) { throw 'Required exact Windows installer result missing.' }
           $null = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:COMMIT $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:RELEASE_TAG $signed
           $after = @(Get-Inventory)
           if (($before -join "`n") -cne ($after -join "`n")) { throw 'Smoke-tested asset bytes changed.' }
@@ -254,8 +288,8 @@ jobs:
           elseif ($env:RELEASE_TAG -cmatch '\Av[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*\z') { 'Unsigned — explicit beta qualification required before publication' }
           else { 'Unsigned — ineligible for public release' }
           "### Windows installer candidate — Actions only`n`nLabel: $($manifest.build_label). Commit: $env:COMMIT. Run: $env:GITHUB_RUN_ID, attempt $env:GITHUB_RUN_ATTEMPT.`n`nSigning: $signature" >> $env:GITHUB_STEP_SUMMARY
-          if ($env:OLD_SHA) { "`nTwo-source upgrade exercised from $env:OLD_SHA." >> $env:GITHUB_STEP_SUMMARY }
-          else { "`nNo previous build supplied; two-source upgrade not exercised." >> $env:GITHUB_STEP_SUMMARY }
+          $old = Get-Content -LiteralPath "$env:LMDASH_WINDOWS_PREVIOUS_SETUP.manifest.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          "`nTwo-source upgrade exercised from $($old.build_label), $($old.source_revision), run $($old.run_id), attempt $($old.run_attempt)." >> $env:GITHUB_STEP_SUMMARY
           "`n| Asset | SHA-256 |`n|---|---|" >> $env:GITHUB_STEP_SUMMARY
           $after >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

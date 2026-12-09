@@ -8,11 +8,11 @@ See [Ubuntu download and installation instructions](https://lmdash.org/) for cur
 
 Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
 
-### Windows 11 installer pilot
+### Windows 11 x64
 
-Windows is not a public download. If a maintainer gave you an exact pilot installer and checksum, see the [Windows pilot instructions](SETUP.md#windows-11-installer-pilot). The pilot targets native x64 on Intel or AMD. It installs for the current user and bundles the dashboard runtime; it does not bundle the CPU engine or model. It does not require Git, Node.js, Python, or `uv` to run. The upstream CPU engine may require Microsoft runtime DLLs not present on a clean machine; report that separately from an installer failure.
+Check the [download page](https://lmdash.org/) for the capabilities of the release actually linked there. The earlier Windows beta supports the guided CPU starter only. An approved parity candidate installs for the current user and bundles the dashboard runtime, not an inference engine, graphics driver or model. Git, Node.js, Python and `uv` are not required to use the installer.
 
-The Windows pilot runs only the pinned CPU starter. You can add other GGUFs and save basic presets, but can't launch them. The Linux instructions below describe features that are not part of the Windows pilot. See [Windows packaging and rehearsal](docs/windows-installer-pilot.md) if you are building or qualifying a candidate.
+In the parity candidate, use **Add GGUF → Inference engine: llama.cpp → GPU Layers: 0 (CPU) or all (Vulkan)**. Download or verify the selected engine in the workspace, review the exact argument array, and choose **Launch model**. Named presets retain the model, mode, alias, context and port; choosing another preset is not a launch. **Switch model** requires confirmation, and a settled failed Switch can offer **Restore previous configuration**. Use **Stop** or tray **Quit LMDash** to end the managed model. See [Windows setup](SETUP.md#windows-11-installer-pilot) for limitations and [installer qualification](docs/windows-installer-pilot.md) for evidence requirements. No specific Vulkan GPU/driver combination is claimed until the exact installer passes on physical hardware.
 
 ### Ubuntu desktop package lifecycle
 

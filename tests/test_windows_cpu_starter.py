@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from fastapi.testclient import TestClient
 import pytest
 
-from lmdash.adapters import EngineCatalog, LlamaCpp
+from lmdash.adapters import EngineCatalog
 from lmdash.api import create_app
 from lmdash.engine import STARTER_VERSION
 from lmdash.library import Library
@@ -25,6 +25,7 @@ ORIGIN = f'http://127.0.0.1:{PORT}'
 HEADERS = {'X-LMDash-Request': '1', 'Origin': ORIGIN}
 FLAGS = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
          '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+LOG_FLAGS = ('--verbosity', '--no-log-prefix', '--no-log-timestamps', '--log-colors')
 
 
 class Pair:
@@ -55,7 +56,11 @@ class Pair:
 
     @contextmanager
     def hold_engine(self):
-        yield self.verify_engine()
+        self.held += 1
+        try:
+            yield self.verify_engine()
+        finally:
+            self.held -= 1
 
     @contextmanager
     def hold_model(self):
@@ -63,12 +68,8 @@ class Pair:
 
     @contextmanager
     def hold_pair(self):
-        self.held += 1
-        try:
-            with self.hold_engine() as engine, self.hold_model() as model:
-                yield engine, model
-        finally:
-            self.held -= 1
+        with self.hold_engine() as engine, self.hold_model() as model:
+            yield engine, model
 
     def guard_shutdown(self, guard):
         self.guarded = True
@@ -152,7 +153,7 @@ def port_available(port):
 
 def probe(argv, cwd, *, timeout):
     assert Path(argv[0]).parent == cwd
-    return STARTER_VERSION if argv[-1] == '--version' else '\n'.join(FLAGS)
+    return STARTER_VERSION if argv[-1] == '--version' else '\n'.join((*FLAGS, *LOG_FLAGS))
 
 
 @pytest.fixture
@@ -168,15 +169,23 @@ def setup(tmp_path):
     launches = []
 
     def launch(argv, cwd):
-        assert assets.held == 1  # Guard the engine/model before the child can run.
+        selected = assets if argv[0] == str(assets.engine_path) else config.gpu
+        assert selected.held >= 1  # Guard the selected engine before the child can run.
         worker = Worker(int(argv[argv.index('--port') + 1]))
         launches.append((list(argv), cwd, worker))
         return worker
 
-    config = WindowsSetup(library, assets, port, probe=probe)
+    @contextmanager
+    def hold_model(path):
+        from lmdash.engine import file_signature
+
+        with _portable_local_file(path) as file:
+            yield file, tuple(file_signature(file))
+
+    config = WindowsSetup(library, assets, port, probe=probe, hold_model=hold_model)
     runs = WindowsRuns(assets, launch=launch, port_available=port_available)
     backend = SimpleNamespace(setup=config, runs=runs, library=library, capabilities=CAPABILITIES,
-                              root=None, engines=EngineCatalog(LlamaCpp(library, None, basic=True)))
+                              root=None, engines=EngineCatalog(config))
     with TestClient(create_app(backend=backend, port=PORT, setup=config), base_url=ORIGIN,
                     headers=HEADERS) as client:
         try:
@@ -215,6 +224,7 @@ def test_windows_cpu_starter_runs_the_reviewed_argv_and_stops_only_its_worker(se
         assert started['state'] == 'loading' and started['managed']
         argv, cwd, worker = s.launches[0]
         assert argv == preview['argv'] and str(cwd) == preview['working_directory']
+        assert not set(LOG_FLAGS).intersection(argv)
         run = ok(s.client.get('/api/status'))['run']
         assert run['state'] == 'ready' and run['run_id'] == started['run_id']
         test = {'expected_run_id': run['run_id'], 'expected_invocation_id': run['starter_invocation']}
@@ -290,15 +300,92 @@ def test_live_probe_flags_are_required_before_engine_is_verified(setup):
     assert not ok(setup.client.get('/api/setup/status'))['starter']['engine_verified']
 
 
-def test_imported_gguf_cannot_use_starter_authority_or_workspace_launch(setup):
+def test_imported_gguf_cannot_use_starter_authority(setup):
     s = setup
     prepare(s)
     model = s.library.add(str(_gguf(s.assets.model_path.parent / 'Imported λ.gguf')))
-    for starter in (False, True):
-        for route in ('preview', 'launch'):
-            response = s.client.post(f'/api/{route}', json={'model_id': model['id'], 'options': {}, 'starter': starter})
-            assert response.status_code == 409, response.text
+    for route in ('preview', 'launch'):
+        response = s.client.post(f'/api/{route}', json={'model_id': model['id'], 'options': {}, 'starter': True})
+        assert response.status_code == 409, response.text
     assert not s.launches
+
+
+def workspace_request(s, *, filename='Imported λ & %PATH%.gguf'):
+    model = s.library.add(str(_gguf(s.assets.model_path.parent / filename)))
+    return {'model_id': model['id'], 'engine': 'llama.cpp',
+            'options': {'alias': 'Imported model', 'context': 2048,
+                        'gpu_layers': '0', 'port': s.port}}
+
+
+def test_verified_engine_launches_imported_cpu_model_from_workspace(setup):
+    s = setup
+    status = ok(s.client.post('/api/setup/starter/engine', json={}))
+    assert status['starter']['engine_verified'] and status['starter']['launch'] is None
+    request = workspace_request(s)
+    preview = ok(s.client.post('/api/preview', json=request))
+    assert preview['command_format'] == 'argv' and 'command' not in preview
+    assert str(s.assets.model_path.parent / 'Imported λ & %PATH%.gguf') in preview['argv']
+    for flag in ('--no-mmproj', '--no-kv-offload', '--no-op-offload', '--offline'):
+        assert flag in preview['argv']
+    assert preview['argv'][-6:] == ['--verbosity', '4', '--no-log-prefix', '--no-log-timestamps', '--log-colors', 'off']
+    assert not s.launches
+    run = ok(s.client.post('/api/launch', json={**request, 'review_id': preview['review_id'], 'expected_run_id': None}))
+    argv, cwd, worker = s.launches[0]
+    assert argv == preview['argv'] and str(cwd) == preview['working_directory']
+    assert worker.alive() and not run.get('starter', False)
+    assert ok(s.client.get('/api/status'))['run']['state'] == 'ready'
+    ok(s.client.post('/api/stop', json={'expected_run_id': run['run_id']}))
+    assert not worker.alive()
+
+
+@pytest.mark.parametrize('change', ['missing', 'empty', 'options', 'model', 'engine', 'port'])
+def test_workspace_rejects_stale_review_and_foreign_port(setup, change):
+    s = setup
+    ok(s.client.post('/api/setup/starter/engine', json={}))
+    request = workspace_request(s)
+    preview = ok(s.client.post('/api/preview', json=request))
+    candidate = {**request, 'review_id': preview['review_id']}
+    foreign = None
+    if change == 'missing':
+        del candidate['review_id']
+    elif change == 'empty':
+        candidate['review_id'] = ''
+    elif change == 'options':
+        candidate['options']['context'] = 4096
+    elif change == 'model':
+        file = Path(preview['argv'][2])
+        file.write_bytes(file.read_bytes() + b'changed')
+    elif change == 'engine':
+        s.assets.engine_path.write_bytes(b'changed')
+    else:
+        foreign = Worker(s.port)
+    try:
+        assert s.client.post('/api/launch', json=candidate).status_code in (409, 422)
+        assert not s.launches
+        if foreign:
+            assert foreign.accepts == 0
+    finally:
+        if foreign:
+            foreign.stop()
+
+
+def test_workspace_preset_and_passive_check_do_not_execute_or_download(setup):
+    s = setup
+    def unexpected(*args, **kwargs):
+        pytest.fail('Passive path executed the engine')
+    s.config.probe = unexpected
+    request = workspace_request(s)
+    assert ok(s.client.get('/api/setup/status'))['workspace']['cpu']['state'] == 'unchecked'
+    ok(s.client.post('/api/setup/recheck', json={}))
+    ok(s.client.get('/api/library'))
+    assert s.client.post('/api/preview', json=request).status_code == 409
+    saved = ok(s.client.post('/api/presets/' + request['model_id'], json={'name': 'Workspace', 'options': request['options']}))
+    assert {key: saved['preset']['options'][key] for key in request['options']} == request['options']
+    for key in ('device', 'projector', 'mtp', 'cache_k', 'extra_args'):
+        options = {**request['options'], key: False}
+        assert s.client.post('/api/presets/' + request['model_id'], json={'name': 'Rejected', 'options': options}).status_code == 422
+    assert s.client.post('/api/setup/engine', json={'candidate_id': 'not-linux'}).status_code == 409
+    assert s.client.post('/api/library/not-present/strata-check', json={}).status_code == 409
 
 
 def test_listener_replaced_on_exact_port_before_readiness_is_not_contacted(setup):

@@ -2,6 +2,9 @@
 .engine-choice select{width:100%;min-width:0}
 .engine-choice [id]:empty{display:none}
 .engine-setup button{justify-self:start;max-width:100%}
+.launch[aria-disabled=true]{cursor:not-allowed;color:#66726a;background:#eef1eb;border-color:#d5dbd3}
+.command.literal-arguments{min-width:0;overflow-wrap:anywhere}
+.literal-arguments pre{max-height:15rem;overflow:auto}
 .library-foot .strata-onboarding{font-size:.73rem;color:var(--muted);overflow-wrap:anywhere}
 .no-model .open-library{align-self:center;margin-top:.45rem}
 @media(min-width:1180px){.no-model .open-library{display:none}}

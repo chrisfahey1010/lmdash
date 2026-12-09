@@ -1,5 +1,6 @@
-"""Opt-in, pinned Windows CPU starter assets. Never executes the engine."""
+"""Opt-in Windows CPU starter assets and shared native engine-cache guards."""
 
+from abc import ABC, abstractmethod
 from contextlib import ExitStack, contextmanager
 import ctypes as C
 from ctypes import wintypes as W
@@ -28,8 +29,9 @@ ENGINE = WINDOWS_ENGINE = replace(
 ENGINE_DIR = f'llama-{ENGINE.revision}-win-cpu-x64'
 ENGINE_BIN = 'llama-server.exe'
 
-# Exact sizes and SHA-256 values of all 52 flat entries in the verified release ZIP.
-_ZIP_MEMBERS = {
+# All 52 flat entries in the verified CPU ZIP, also present byte-for-byte in
+# the b12359 Vulkan ZIP. The two stores never share installed files.
+_B12359_COMMON_MEMBERS = {
     'ggml-base.dll': (832000, '20e4986ec6fd88eb61630433ff172e08885f8fecfbd0c1960a5d55c8854019e3'),
     'ggml-cpu-alderlake.dll': (1459200, 'f4bd2a5bd4c99669a5efcbc0edf5326c6f51cf556c3301ae5c8fc2994b913440'),
     'ggml-cpu-cannonlake.dll': (1692160, 'b6a69981682c6e9dfb5fefcfc3677b9e17c112c3c33fc9d59405daa618e63304'),
@@ -86,10 +88,12 @@ _ZIP_MEMBERS = {
 
 # llama-server's PE imports and the dynamically selected CPU backends. The
 # other tool launchers and their DLLs (including RPC) are checked but not saved.
-_INSTALLED_ZIP_NAMES = frozenset(name for name in _ZIP_MEMBERS if name.startswith('ggml-cpu-')) | {
+_B12359_SERVER_NAMES = frozenset(name for name in _B12359_COMMON_MEMBERS if name.startswith('ggml-cpu-')) | {
     ENGINE_BIN, 'ggml-base.dll', 'ggml.dll', 'libomp.dll', 'llama-common.dll',
     'llama-server-impl.dll', 'llama.dll', 'mtmd.dll', 'LICENSE-LLVM-OpenMP',
 }
+_ZIP_MEMBERS = _B12359_COMMON_MEMBERS
+_INSTALLED_ZIP_NAMES = _B12359_SERVER_NAMES
 
 # The ZIP only ships the LLVM OpenMP license. Also retain the exact upstream
 # MIT license from ENGINE.source_revision, without fetching another asset.
@@ -140,32 +144,40 @@ def _hash_copy(read, size, digest, budget, write=None):
     return verified
 
 
+def _cpu_zip_metadata(entry):
+    return entry.external_attr == 0x20 and entry.create_system == 0 and _known_zip_extra(entry.extra)
+
+
 def _extract_engine(payload, create_file, budget):
+    _extract_reviewed_zip(payload, create_file, budget, _ZIP_MEMBERS, _INSTALLED_ZIP_NAMES, _cpu_zip_metadata)
+
+
+def _extract_reviewed_zip(payload, create_file, budget, members, installed_names, metadata_ok):
     with ZipFile(payload, 'r') as archive:
         entries = archive.infolist()
-        if archive.comment or len(entries) != len(_ZIP_MEMBERS):
+        if archive.comment or len(entries) != len(members):
             raise shared._Rejected('The engine archive did not match the reviewed file list.')
         seen = set()
         for entry in entries:
             budget.check()
             name = entry.orig_filename
-            expected = _ZIP_MEMBERS.get(name)
+            expected = members.get(name)
             if (expected is None or entry.filename != name or name.casefold() in seen
-                    or entry.file_size != expected[0] or entry.external_attr != 0x20 or entry.create_system != 0
-                    or entry.compress_type != ZIP_DEFLATED or entry.flag_bits or entry.comment
-                    or not _known_zip_extra(entry.extra)):
+                    or entry.file_size != expected[0] or not metadata_ok(entry)
+                    or entry.compress_type != ZIP_DEFLATED or entry.flag_bits or entry.comment):
                 raise shared._Rejected('The engine archive contained an unreviewed file, size or metadata.')
             seen.add(name.casefold())
         for entry in entries:
             budget.check()
             name = entry.orig_filename
+            size, digest = members[name]
             with archive.open(entry) as source:
-                if name in _INSTALLED_ZIP_NAMES:
+                if name in installed_names:
                     with create_file(name) as out:
-                        verified = _hash_copy(source.read, *_ZIP_MEMBERS[name], budget, out.write)
+                        verified = _hash_copy(source.read, size, digest, budget, out.write)
                         if not verified:
                             raise shared._Rejected('An engine archive file failed its SHA-256 check.')
-                elif not _hash_copy(source.read, *_ZIP_MEMBERS[name], budget):
+                elif not _hash_copy(source.read, size, digest, budget):
                     raise shared._Rejected('An engine archive file failed its SHA-256 check.')
         budget.check()
         with create_file('LICENSE') as out:
@@ -311,7 +323,7 @@ class _Stage:
         _delete(self.directory.handle)
 
 
-class WindowsStarterAssets(shared.StarterAssets):
+class _WindowsAssetStore(shared.StarterAssets, ABC):
     """Pinned asset store within the native, private dashboard profile.
 
     The dashboard profile lock serializes cooperating processes. Held handles
@@ -319,7 +331,22 @@ class WindowsStarterAssets(shared.StarterAssets):
     as with the profile, this isn't a security boundary against the same user.
     """
 
-    _unsupported = 'This CPU starter requires native Windows x64 on Intel or AMD.'
+    _engine_dir: str
+
+    @staticmethod
+    @abstractmethod
+    def _engine_files() -> dict[str, tuple[int, str]]:
+        """Return the installed inventory in stable signature order."""
+
+    @staticmethod
+    @abstractmethod
+    def _rejected_engine() -> shared.RejectedCachedAsset:
+        """Report confirmed cache rejection without disclosing a path."""
+
+    @staticmethod
+    @abstractmethod
+    def _extract_zip(payload, create_file, budget):
+        """Validate all ZIP members and stage the reviewed server runtime."""
 
     def __init__(self, data, *, chunks=None):
         super().__init__(data, chunks=chunks)
@@ -359,20 +386,9 @@ class WindowsStarterAssets(shared.StarterAssets):
         return bool(query(kernel.GetCurrentProcess(), C.byref(process), C.byref(native))
                     and process.value == 0 and native.value == 0x8664)  # UNKNOWN (not emulated), AMD64
 
-    @staticmethod
-    def _assets():
-        return ENGINE, MODEL
-
     @property
     def engine_path(self) -> Path:
-        return self.root / ENGINE_DIR / ENGINE_BIN
-
-    @property
-    def model_path(self) -> Path:
-        return self.root / MODEL.filename
-
-    def _target_name(self, asset_id):
-        return ENGINE_DIR if asset_id == ENGINE.id else MODEL.filename
+        return self.root / self._engine_dir / ENGINE_BIN
 
     @contextmanager
     def _root(self, *, create=False):
@@ -380,7 +396,7 @@ class WindowsStarterAssets(shared.StarterAssets):
         drive, *parts = ntfs._local_parts(self.root)
         profile = self.root.parent.parent
         if len(parts) < 3 or profile.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(profile):
-            raise UnsafeProfile('Starter storage must be inside a private LMDash profile outside the app directory.')
+            raise UnsafeProfile('Asset storage must be inside a private LMDash profile outside the app directory.')
         profile_parts, data_name, root_name = parts[:-2], parts[-2], parts[-1]
         sid = ntfs._user_sid()
         with ExitStack() as stack:
@@ -405,37 +421,123 @@ class WindowsStarterAssets(shared.StarterAssets):
         if budget is not None:
             budget.check()
         if (info.size_high << 32 | info.size_low) != expected[0]:
-            raise shared._Rejected('An existing starter file does not match the pinned download.')
+            raise shared._Rejected('An existing file does not match the pinned download.')
         if budget is not None:
             valid = _hash_copy(_NativeFile(handle).read, expected[0], expected[1], budget)
             unchanged = identity == ntfs._identity(directory.check(handle, name))
             budget.check()
             if not valid or not unchanged:
-                raise shared._Rejected('An existing starter file failed its SHA-256 check.')
+                raise shared._Rejected('An existing file failed its SHA-256 check.')
         return identity
 
     def _engine_signature(self, stack, root, budget):
         try:
-            directory = root.directory(stack, ENGINE_DIR)
+            directory = root.directory(stack, self._engine_dir)
         except (NotADirectoryError, UnsafeProfile):
             if budget is not None:
                 budget.check()
-            raise shared.RejectedCachedAsset(ENGINE.id) from None
+            raise self._rejected_engine() from None
         try:
-            expected = {name: _ZIP_MEMBERS[name] for name in sorted(_INSTALLED_ZIP_NAMES)}
+            expected = self._engine_files()
             expected['LICENSE'] = _MIT_LICENSE_ID
             remaining = set(expected)
             for name in _directory_names(directory, budget):
                 if name not in remaining:
-                    raise shared._Rejected('The starter engine directory contains an unreviewed entry.')
+                    raise shared._Rejected('The engine directory contains an unreviewed entry.')
                 remaining.remove(name)
             if remaining:
-                raise shared._Rejected('The starter engine directory is missing a reviewed file.')
+                raise shared._Rejected('The engine directory is missing a reviewed file.')
             return tuple(self._signature(stack, directory, name, spec, budget) for name, spec in expected.items())
         except (FileNotFoundError, UnsafeProfile, shared._Rejected):
             if budget is not None:
                 budget.check()
-            raise shared.RejectedCachedAsset(ENGINE.id) from None
+            raise self._rejected_engine() from None
+
+    def engine_signature(self, budget=None) -> tuple:
+        with ExitStack() as stack:
+            return self._engine_signature(stack, stack.enter_context(self._root()), budget)
+
+    @contextmanager
+    def hold_engine(self, budget=None):
+        """Rehash and yield the engine signature; hold the EXE, DLLs and directories."""
+        with ExitStack() as stack:
+            yield self._engine_signature(stack, stack.enter_context(self._root()),
+                                         budget or shared._Budget(monotonic() + 10, Event()))
+
+    def _job_root(self):
+        return self._root(create=True)
+
+    def _reuse(self, signature, root, asset, budget):
+        with ExitStack() as stack:
+            try:
+                signature(stack, root, budget)
+            except FileNotFoundError:
+                return False
+            self._progress(asset.size)
+            return True
+
+    @staticmethod
+    def _stage_name():
+        return f'.lmdash-download-{secrets.token_hex(16)}'
+
+    def _install_engine(self, root, asset, budget):
+        if not self._reuse(self._engine_signature, root, asset, budget):
+            self._install_zip(root, self._stage_name(), self._engine_dir, asset, budget)
+
+    def _install_zip(self, root, temporary, name, asset, budget):
+        # The compressed ZIP is capped at its pinned size. Only the extracted
+        # reviewed runtime is staged on NTFS; published directories are complete.
+        with io.BytesIO() as payload:
+            self._download_into(payload.write, asset, budget)
+            budget.check()
+            payload.seek(0)
+            with ExitStack() as stack, ntfs._private_descriptor(root.sid, directory=True) as acl:
+                directory = root.directory(stack, temporary, disposition=ntfs._CREATE, descriptor=acl,
+                                           access=ntfs._DELETE, share=0)
+                stage = _Stage(directory)
+                published = False
+                try:
+                    try:
+                        self._extract_zip(payload, stage.file, budget)
+                    except BadZipFile as exc:
+                        raise shared._Rejected('The pinned Windows engine archive could not be read.') from exc
+                    with self._lock:
+                        budget.check()
+                        _rename_sibling(directory.handle, name)
+                    published = True
+                finally:
+                    if not published:
+                        stage.discard()
+
+
+class WindowsStarterAssets(_WindowsAssetStore):
+    """Pinned Windows CPU starter engine and model."""
+
+    _unsupported = 'This CPU starter requires native Windows x64 on Intel or AMD.'
+    _engine_dir = ENGINE_DIR
+
+    @staticmethod
+    def _assets():
+        return ENGINE, MODEL
+
+    @staticmethod
+    def _engine_files():
+        return {name: _ZIP_MEMBERS[name] for name in sorted(_INSTALLED_ZIP_NAMES)}
+
+    @staticmethod
+    def _rejected_engine():
+        return shared.RejectedCachedAsset(ENGINE.id)
+
+    @staticmethod
+    def _extract_zip(payload, create_file, budget):
+        _extract_engine(payload, create_file, budget)
+
+    @property
+    def model_path(self) -> Path:
+        return self.root / MODEL.filename
+
+    def _target_name(self, asset_id):
+        return ENGINE_DIR if asset_id == ENGINE.id else MODEL.filename
 
     def _model_signature(self, stack, root, budget):
         try:
@@ -445,20 +547,9 @@ class WindowsStarterAssets(shared.StarterAssets):
                 budget.check()
             raise shared.RejectedCachedAsset(MODEL.id) from None
 
-    def engine_signature(self, budget=None) -> tuple:
-        with ExitStack() as stack:
-            return self._engine_signature(stack, stack.enter_context(self._root()), budget)
-
     def model_signature(self, budget=None) -> tuple:
         with ExitStack() as stack:
             return self._model_signature(stack, stack.enter_context(self._root()), budget)
-
-    @contextmanager
-    def hold_engine(self, budget=None):
-        """Rehash and yield the engine signature; hold the EXE, DLLs and directories."""
-        with ExitStack() as stack:
-            yield self._engine_signature(stack, stack.enter_context(self._root()),
-                                         budget or shared._Budget(monotonic() + 10, Event()))
 
     @contextmanager
     def hold_model(self, budget=None):
@@ -478,51 +569,11 @@ class WindowsStarterAssets(shared.StarterAssets):
             raise ValueError('Choose a built-in CPU starter asset ID.')
         return super().recovery_location(asset_id)
 
-    def _job_root(self):
-        return self._root(create=True)
-
     def _install(self, root, asset, budget):
-        engine = asset.id == ENGINE.id
-        signature = self._engine_signature if engine else self._model_signature
-        name = self._target_name(asset.id)
-        with ExitStack() as stack:
-            try:
-                signature(stack, root, budget)
-            except FileNotFoundError:
-                pass
-            else:
-                self._progress(asset.size)
-                return
-        stage = f'.lmdash-download-{secrets.token_hex(16)}'
-        if engine:
-            self._install_zip(root, stage, name, asset, budget)
-        else:
-            self._install_model(root, stage, name, asset, budget)
-
-    def _install_zip(self, root, temporary, name, asset, budget):
-        # The compressed ZIP is capped at the pinned ~25 MB. Only the extracted
-        # reviewed runtime is staged on NTFS; published directories are complete.
-        with io.BytesIO() as payload:
-            self._download_into(payload.write, asset, budget)
-            budget.check()
-            payload.seek(0)
-            with ExitStack() as stack, ntfs._private_descriptor(root.sid, directory=True) as acl:
-                directory = root.directory(stack, temporary, disposition=ntfs._CREATE, descriptor=acl,
-                                           access=ntfs._DELETE, share=0)
-                stage = _Stage(directory)
-                published = False
-                try:
-                    try:
-                        _extract_engine(payload, stage.file, budget)
-                    except BadZipFile as exc:
-                        raise shared._Rejected('The pinned Windows engine archive could not be read.') from exc
-                    with self._lock:
-                        budget.check()
-                        _rename_sibling(directory.handle, name)
-                    published = True
-                finally:
-                    if not published:
-                        stage.discard()
+        if asset.id == ENGINE.id:
+            self._install_engine(root, asset, budget)
+        elif not self._reuse(self._model_signature, root, asset, budget):
+            self._install_model(root, self._stage_name(), MODEL.filename, asset, budget)
 
     def _install_model(self, root, temporary, name, asset, budget):
         with ntfs._private_descriptor(root.sid) as acl, root.child(

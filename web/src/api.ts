@@ -15,9 +15,11 @@ export function catalogEntries(data:Library|null):ModelEntry[]{
   return data?.model_entries??data?.models.map(model=>({id:model.id,name:model.name,targets:{[model.engine??'llama.cpp']:[model.id]}}))??[];
 }
 export function includesTarget(entry:ModelEntry,id:string|null|undefined){return !!id&&engineIds.some(engine=>entry.targets[engine]?.includes(id));}
-export type PreviousRun = {name:string;port:number;engine?:EngineId};
+type RunMode = 'cpu'|'vulkan';
+export type PreviousRun = {name:string;port:number;engine?:EngineId;mode?:RunMode;device?:string};
 export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null;starter_port?:number};
-export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:true;starter_invocation?:string};
+export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:boolean;starter_invocation?:string;mode?:RunMode;device?:string;full_offload?:boolean};
+export const runModeLabel=(mode:RunMode)=>mode==='cpu'?'CPU':'GPU (Vulkan)';
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string;action_token?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
 type Capability = {available:false;reason:'windows_boot_only';detail:string}|{available:true;reason:null;detail:null};
@@ -30,6 +32,12 @@ export function modelLaunchIssue(capabilities?:Capabilities){
   return launch?.available===false?launch.detail:'';
 }
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
+export type WorkspaceDevice = {id:string;name:string};
+type WorkspaceAssetState = 'missing'|'unchecked'|'verified'|'unsupported';
+export type Workspace = {
+  cpu:{asset:StarterAsset;state:WorkspaceAssetState};
+  gpu?:{asset:StarterAsset;state:WorkspaceAssetState|'no_device'|'select_device'|'failed';detail?:string|null;devices?:WorkspaceDevice[];selected?:WorkspaceDevice|null};
+};
 export type StarterLaunch = {model_id:string;engine:'llama.cpp';options:Record<string,never>;starter:true;starter_port?:number};
 export type ReviewedStarterLaunch = StarterLaunch & {starter_port:number};
 export type Starter = {engine:StarterAsset;model:StarterAsset;engine_downloaded:boolean;model_downloaded:boolean;engine_verified:boolean;model_id:string|null;blocked_engine:boolean;launch:StarterLaunch|null};
@@ -54,10 +62,11 @@ export type SetupStatus = {
   capabilities?:Capabilities;
   manual_command?:string|null;
   starter?:Starter|null;
+  workspace?:Workspace;
   install_kind:'source'|'bundle'|'deb';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
-export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;capabilities?:Capabilities;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;capabilities?:Capabilities;workspace?:Workspace;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · no working systemd user manager.';
@@ -83,6 +92,11 @@ const mayaOptionKeys=['profile','context','kv','reasoning_effort','max_output_to
 export function sameMayaOverrides(a:MayaOverrides,b:MayaOverrides){return mayaOptionKeys.every(key=>a[key]===b[key]);}
 export type Preset = {id:string; name:string; options:Options};
 export type Preview = {argv:string[];command:string};
+export type WindowsPreview = {command_format:'argv';argv:string[];working_directory:string;review_id:string};
+export type WindowsOptions = Pick<Options,'alias'|'context'|'port'>&{gpu_layers:'0'|'all'};
+export function windowsOptions({alias,context,port,gpu_layers}:Options):WindowsOptions{
+  return {alias,context,port,gpu_layers:gpu_layers==='all'?'all':'0'};
+}
 export type StrataPreview = Preview & {engine:'strata';port:number;model_name:string;settings:{context:number|null;kv:string|null;parallel:number|null;drafting:string|null;vram_reserve_mib:number|null;conversation_cache_mib:number|null}};
 export type MayaPreview = Preview & {engine:'maya';port:number;model_name:string;settings:MayaSettings;working_directory:string};
 export const presetPath=(id:string,preset?:string)=>'/presets/'+encodeURIComponent(id)+(preset?'/'+encodeURIComponent(preset):'');

@@ -4,8 +4,11 @@ This is a maintainer checklist, not an install guide. Merging, pushing the
 release tag, creating a draft, publishing the draft, changing release settings,
 and deploying the site are separate decisions. GitHub Actions has read-only
 repository permissions; it never creates a tag or release. Do not change DNS or
-rebuild or restart the installed workstation checkout. Windows is optional;
-an unqualified Windows build does not block the Ubuntu release.
+rebuild or restart the installed workstation checkout. **Shared workspace
+changes default to a paired Ubuntu/Windows release.** Both primary installers
+must qualify from the same reviewed commit and tag. If either fails, retain
+both existing download links. An independently approved, clearly labeled
+platform-only hotfix does not establish workspace parity.
 
 ## 1. Identify and retain the exact candidate
 
@@ -19,7 +22,7 @@ an unqualified Windows build does not block the Ubuntu release.
    build: those are labeled `-ci.RUN.ATTEMPT`. The same tag triggers the
    independent Windows builder on the same commit. Before tagging, review both
    workflows on the integrated revision and decide whether to
-   [sign and qualify Windows](#5-optionally-sign-and-qualify-windows-11-x64)
+   [sign and qualify Windows](#5-sign-and-qualify-windows-11-x64)
    or use the explicit [unsigned Windows beta](#6-optional-unsigned-windows-beta) procedure.
    Keep the two workflows' run IDs separate.
 3. Identify the successful **Linux release candidate** tag-push run. Record its
@@ -110,6 +113,78 @@ Compare `retained.sha256` with the attempt's job summary before proceeding.
   Open/serve from an unrelated directory, and uninstall with retained data.
   Without that pass, omit its three files from the release and the site record.
 
+### Paired workspace qualification
+
+Keep the two builders independent. Before selecting publication files, retain
+the exact successful tag-push **run-attempt JSON**, **artifact metadata JSON**
+and **original Actions artifact ZIP** for each platform. Use the exact
+`/actions/runs/RUN_ID/attempts/RUN_ATTEMPT` endpoint, not the latest run view.
+For each artifact use the procedure in section 5: from the authenticated run's
+artifact listing select one unexpired entry by the exact attempt-specific
+name, save that entry intact, then download its ZIP by numeric artifact ID and
+verify the `sha256:` digest. For Linux use the `artifact` name from section 1;
+that ZIP contains all six CI files even when the tarball is not promoted.
+Keep the existing Windows Authenticode qualification or the separately
+approved unsigned-beta qualification. Do not recreate a ZIP, rebuild an
+installer, or use an artifact from another run or attempt.
+
+Retain the canonical `provenance.json` from the locked frontend build for the
+reviewed commit: take it from the tag run's Windows staging artifact
+`lmdash-windows-web-ci.WINDOWS_RUN_ID.WINDOWS_RUN_ATTEMPT` (substitute the
+numeric IDs, not a CI dispatch). For each exact installer, hash the installed
+manifest and every `web/dist/` file (not the exported sidecar or the stage).
+Compare these hashes with the exported manifest and the canonical build. The
+guard compares the recorded installed-byte hashes against both; it does not
+install the candidates or infer this evidence from matching manifest labels.
+
+On each clean graphical desktop, use the exact hash-verified download and
+production UI to run the separate CPU starter and both imported text GGUFs in
+CPU mode. On physical GPU hardware, switch from CPU to **GPU Layers: all**,
+then switch again to the second imported GGUF and obtain a real completion
+from each. Record full-layer offload, model GPU buffer allocation and GPU
+memory or compute activity attributable to the owned engine PID for each run.
+Record Switch, failed Switch/Restore, Stop and port/process/GPU cleanup; on
+Windows also record Vulkan/runtime DLL provenance, tray Quit, preset readback,
+relaunch and upgrade from a different retained beta. Name the OS build, actual
+tested hardware, backend and driver. Hosted CI, Wine, a parser fixture, a
+successful health response, CPU fallback and skipped checks do not qualify.
+
+Save the reviewed private JSON `PAIRED_RECORD` only from executed evidence:
+
+- Top level: numeric `schema_version: 1`, `kind: "paired-workspace-release"`,
+  exact `tag` and `source_revision`, `frontend_provenance_sha256` of the
+  canonical JSON file, and `platforms` with `ubuntu24.04-amd64` and
+  `windows11-x64` entries.
+- Each platform: numeric `run_id`, `run_attempt`, `artifact_id`; the Actions
+  `artifact_digest` including its `sha256:` prefix; `sha256` keyed by the
+  three publication filenames (installer, checksum, manifest);
+  `installed_manifest_sha256` and `installed_ui` (map raw installed byte
+  hashes by `web/dist/...` path on both platforms); and `modes` containing
+  exactly `starter`, `workspace_cpu` and `workspace_gpu`.
+- Each mode: `kind` matching the mode key, `result: "passed"`, `source`
+  (`"clean-desktop"` for starter and workspace CPU, `"physical-gpu-desktop"`
+  for workspace GPU), `gpu_layers` (string `"0"` for the CPU modes, `"all"` for
+  GPU), and the exact `tag`, `source_revision`, numeric `run_id`, `run_attempt`,
+  `artifact_digest` and `installer_sha256` observed for that proof. Include
+  `engine_build`, `engine_sha256` of the actual llama.cpp binary, `tester`,
+  `os_build`, `evidence` identifying the retained walkthrough and logs, and
+  `models`, an array of one starter model or both imported models as applicable.
+- Each model: `sha256` of the GGUF, numeric `context`, `result: "passed"`,
+  `completion: true`, and `evidence` identifying the real result. Use the
+  same two distinct imports for each workspace mode and both platforms;
+  neither can be the starter. GPU mode also requires `backend` (`vulkan` on
+  Windows; `vulkan`, `cuda`, `hip`, `rocm` or `sycl` on Ubuntu), `device` and
+  `driver`. Both GPU model entries require positive integer `offloaded_layers`
+  equal to `total_layers`, positive integer `model_buffer_bytes`,
+  `owned_process_activity: true` and `gpu_evidence` referencing redacted
+  startup and PID-attributed activity. Except for `artifact_digest`, all
+  SHA-256 fields use bare lowercase hex.
+
+Review the raw records and authenticated Actions metadata before using the
+guard. It checks coherence and exact retained bytes, not whether an authored
+record is truthful or a device really executed inference. Retain this evidence
+privately; it is not a release asset.
+
 ## 3. Prepare a draft; publish only after separate approval
 
 Write release notes with the tag and full commit, changes, Ubuntu 24.04 amd64
@@ -120,16 +195,17 @@ rollback path: stop the managed model, **Quit LMDash**, use the package manager
 with the verified target package, and reopen. Removal retains profile data.
 Do not claim unverified rollback or platform support.
 
-The default **publication** inventory contains just the `.deb`, its checksum,
-and its manifest. It is not the six-file CI inventory. Initialize both
-optional selections to empty:
+For shared workspace changes, the **publication** inventory must contain both
+primary installers, their checksums and manifests. The tarball remains
+separately optional. Initialize selections before applying the gates below:
 
 ```bash
 windows_optional=()
 linux_optional=()
+pair_args=()
 ```
 
-Only after the separate no-admin guest pass, replace that list with the output
+Only after the separate no-admin guest pass, set `linux_optional` as shown
 below. `TARBALL_RECORD` is the absolute path to the reviewed guest JSON record:
 `tag`, `source_revision`, numeric `run_id` and `run_attempt`, `guest` identifying
 the Ubuntu guest, `evidence` describing the tested steps and results, and `sha256`
@@ -137,16 +213,44 @@ mapping the three exact tarball filenames to their SHA-256 values. The record
 must describe an actual executed qualification.
 
 ```bash
-linux_optional=(--tarball-record "$TARBALL_RECORD" \
-  --qualified-dir "$QUALIFIED_DIR" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT")
+linux_optional=(--tarball-record "$TARBALL_RECORD")
 ```
 
-Include Windows only after [its independent qualification](#5-optionally-sign-and-qualify-windows-11-x64).
-Then include its verified x64 requirements, limitations, publisher and hashes
-in the notes. Select the exact draft inventory from the approved options:
+Complete [Windows qualification](#5-sign-and-qualify-windows-11-x64) and set
+`windows_optional` as shown there. The name of the array preserves the
+independent release procedure; Windows is required when `--paired-release`
+is set. Include its verified x64 requirements, limitations, signing status and
+hashes in the notes. Describe only the tested workspace and GPU capabilities
+of the versions being linked.
+
+**Shared workspace release:** set `pair_args` with the reviewed record and the
+exact evidence saved above (absolute paths). Pass the same array unchanged to
+inventory selection and every draft and signed-out readback, which also
+requires the approved numeric release ID via `--expect-id`. Leave the array
+empty only for a separately approved, labeled platform-only release; never
+drop the paired flag to work around missing evidence. The legacy inventory
+starts with the Ubuntu primary package; this does not add a Windows-only
+publication path.
 
 ```bash
-publication_inventory() { "${guard[@]}" assets "${identity[@]}" "${linux_optional[@]}" "${windows_optional[@]}"; }
+pair_args=(--paired-release --paired-record "$PAIRED_RECORD"
+  --frontend-provenance "$FRONTEND_PROVENANCE"
+  --qualified-dir "$QUALIFIED_DIR" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT"
+  --linux-run-json "$EVIDENCE_DIR/run-attempt.json"
+  --linux-artifact-json "$EVIDENCE_DIR/linux-artifact.json" --linux-artifact-zip "$EVIDENCE_DIR/linux-artifact.zip"
+  --windows-artifact-json "$EVIDENCE_DIR/windows-artifact.json" --windows-artifact-zip "$EVIDENCE_DIR/windows-artifact.zip")
+```
+
+Select the exact draft inventory from the approved options:
+
+```bash
+publication_inventory() {
+  local tarball=("${linux_optional[@]}")
+  if ((${#tarball[@]} && ${#pair_args[@]} == 0)); then
+    tarball+=(--qualified-dir "$QUALIFIED_DIR" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT")
+  fi
+  "${guard[@]}" assets "${identity[@]}" "${pair_args[@]}" "${tarball[@]}" "${windows_optional[@]}"
+}
 verify_retained() {
   sha256sum --check --strict -- "$EVIDENCE_DIR/retained.sha256"
   if ((${#windows_optional[@]})); then sha256sum --check --strict -- "$EVIDENCE_DIR/windows-retained.sha256"; fi
@@ -175,8 +279,10 @@ bytes, with no clobber or wildcard attachment:
 
 ```bash
 release_check() {
+  local tarball=()
+  if ((${#pair_args[@]})); then tarball=("${linux_optional[@]}"); fi
   "${guard[@]}" release "${identity[@]}" --repo "$repo" --state "$1" \
-    --json "$2" "${@:3}" "${windows_optional[@]}" --assets "${publish_assets[@]}"
+    --json "$2" "${@:3}" "${pair_args[@]}" "${tarball[@]}" "${windows_optional[@]}" --assets "${publish_assets[@]}"
 }
 fetch_draft() { gh api --hostname github.com "repos/$repo/releases/$draft_id"; }
 compare_draft_bytes() {
@@ -245,20 +351,21 @@ left `null`. Verify the exact Cloudflare production commit and the public
 `/#install` anchor before changing README or SETUP from the working homepage URL
 to that fragment. Never populate the record just to make the anchor live.
 
-Only after the signed-out release checks pass, update the corresponding site
-record from the public release just verified. Include the Ubuntu no-admin path
-only after its separate pass. If Windows is not qualified, leave the site on
-its last independently verified Windows version (or no Windows link). Use a
-new approved tag for a later Windows release, not a published asset replacement.
+For a paired release, advance both site records in **one reviewed site change**
+only after both signed-out installer and sidecar sets match the qualified files.
+Do not attach workspace or GPU claims to starter-only links. If either side
+is blocked before deployment, do not advance either pointer. Include the
+Ubuntu no-admin path only after its separate pass. An approved platform-only
+hotfix advances only its matching record and is not a parity milestone.
 Run `npm test` at desktop and mobile sizes and check the preview links against
-signed-out downloads. Publish only with approval through existing Cloudflare
-Git integration. Verify the exact production commit and live CTA, download and
-hash the `.deb`, then repeat the public URL through a real model response and
-Stop in a fresh Ubuntu guest without a terminal or preinstalled starter assets.
-If verification fails, restore the last verified site record or the explicit
-source-only state through the approved site workflow.
+signed-out downloads. Deploy only with approval through existing Cloudflare
+Git integration. Verify the exact production commit; click both live download
+buttons signed out, hash the downloads, then repeat the installed GPU workspace
+smoke on the qualified desktops. If either public path fails, restore only
+that platform's previous verified pointer (or disable it) and mark the paired
+milestone incomplete. Fix via a new reviewed tag, never by replacing assets.
 
-## 5. Optionally sign and qualify Windows 11 x64
+## 5. Sign and qualify Windows 11 x64
 
 ### Rehearse first; provision signing only after approval
 
@@ -360,7 +467,7 @@ engine/model, then **Start → Test → Stop → Quit → reopen**. Require a re
 response, cleanup and preset readback without staging developer prerequisites
 or assets. Rehearse a true upgrade from a different retained setup, uninstall
 with data retention, and unknown-listener refusal without probing. If any gate
-is blocked, omit Windows rather than slipping the qualified Ubuntu release.
+is blocked, hold the paired release and leave both public pointers unchanged.
 
 Save a reviewed JSON `WINDOWS_RECORD` outside the asset directory. Use numeric
 `schema_version: 1`, `run_id`, `run_attempt`; exact `tag`, `source_revision`,
@@ -415,7 +522,9 @@ both the draft and published prerelease notes:
 Copy the warning itself without the Markdown blockquote marker. Append
 `--allow-unsigned-windows-beta` to `windows_optional` for the `assets` check
 and both `release` readbacks. This flag does not skip the three exact files,
-manifest, tag-run, or qualification checks. Publish only on approval, and
-download all three files signed out to compare to the retained bytes before
-activating the site's unsigned beta record. Repeat the clean Windows flow with
-the real site button and remove only the Windows pointer if it fails.
+manifest, tag-run, or qualification checks. For a paired release it changes
+signing only; both platforms still need the starter and both workspace modes.
+Publish only on approval. Download all three files signed out and compare them
+to the retained bytes before activating the site's unsigned beta record.
+Repeat the clean Windows flow with the real site button and roll back only the
+Windows pointer if it fails.

@@ -252,14 +252,15 @@ def test_boot_serves_built_ui_and_windows_status_without_probing(tmp_path):
         setup = dashboard.json('/api/setup/status')
         assert state['capabilities'] == setup['capabilities']
         assert setup['capabilities']['platform'] == 'windows'
-        for key in ('model_launch', 'observe', 'integrations', 'scan', 'telemetry'):
+        for key in ('observe', 'integrations', 'scan', 'telemetry'):
             feature = setup['capabilities'][key]
             assert feature['available'] is False and feature['reason'] == 'windows_boot_only' and feature['detail']
-        for key in ('starter', 'presets'):
+        for key in ('starter', 'presets', 'model_launch'):
             assert setup['capabilities'][key] == {'available': True, 'reason': None, 'detail': None}
         assert not state['services'] and state['run']['state'] == 'idle'
         assert not setup['legacy'] and setup['engine']['state'] == 'not_configured'
         assert not setup['starter']['engine_downloaded'] and not setup['starter']['model_downloaded']
+        assert setup['workspace']['cpu']['state'] == 'missing'
         assert dashboard.json('/api/setup/starter/job') is None
         assert dashboard.json('/api/library')['models'] == []
         assert dashboard.json('/api/setup/test-connection', {'port': foreign}, status=409)['reason'] == 'windows_boot_only'
@@ -307,7 +308,7 @@ def test_catalog_and_basic_preset_persist_without_an_engine(tmp_path):
         preset = dashboard.json(path, {'name': 'Private 空', 'options': options})['preset']
         assert {k: preset['options'][k] for k in options} == options
         assert dashboard.json('/api/setup/recheck', {})['model']['state'] == 'available'
-        invalid = ({'context': True}, {'gpu_layers': 'all'}, {'port': port}, {'mtp': True})
+        invalid = ({'context': True}, {'gpu_layers': '1'}, {'port': port}, {'mtp': True})
         for override in invalid:
             dashboard.json(path, {'name': 'Invalid', 'options': {**options, **override}}, status=422)
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -329,12 +330,6 @@ def test_unsupported_api_never_dispatches_or_probes(tmp_path):
         identity = '0' * 32
         # Valid bodies for each otherwise operational Linux route.
         blocked = {
-            'model_launch': [('/preview', {'model_id': identity, 'options': {}}),
-                             ('/launch', {'model_id': identity, 'options': {}, 'expected_run_id': identity}),
-                             ('/restore', {'expected_run_id': identity}),
-                             ('/library/not-present/strata-check', {}), ('/logs', None),
-                             ('/setup/engine', {'candidate_id': 'configured'})],
-
             'observe': [('/setup/test-connection', {'port': foreign}), ('/setup/connect', {'port': foreign})],
             'integrations': [('/setup/integrations/comfyui/test', {'port': foreign}),
                              ('/setup/integrations/comfyui/connect', {'port': foreign}), ('/services/comfyui/start', {})],
@@ -342,6 +337,10 @@ def test_unsupported_api_never_dispatches_or_probes(tmp_path):
         }
         caps = dash.json('/api/status')['capabilities']
         original = (profile / 'config.toml').read_bytes()
+        assert dash.json('/api/setup/engine', {'candidate_id': 'configured'}, status=409)['reason'] == 'windows_boot_only'
+        assert dash.json('/api/library/not-present/strata-check', {}, status=409)['reason'] == 'windows_boot_only'
+        assert dash.json('/api/logs') == {'lines': []}
+        dash.json('/api/restore', {'expected_run_id': identity}, status=409)
         for feature, routes in blocked.items():
             issue = {key: caps[feature][key] for key in ('detail', 'reason')}
             for path, body in routes:

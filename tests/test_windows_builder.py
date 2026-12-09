@@ -129,6 +129,15 @@ def test_pilot_identity_uses_run_label_and_bounded_chronology():
     assert tool.build_identity('0.1.0', SHA, PILOT, pilot_sequence='20')['installer_version'] == '0.1.0.20'
 
 
+def test_workspace_candidate_can_upgrade_the_published_starter_only_beta():
+    import tomllib
+
+    version = tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    candidate = builder().build_identity(version, SHA, PILOT)['installer_version']
+    # The archived v0.1.1-beta.1 tag manifest uses the release sequence range.
+    assert tuple(map(int, candidate.split('.'))) > (0, 1, 1, 32778)
+
+
 @pytest.mark.parametrize('change,match', [
     ({'GITHUB_SHA': '8' * 40}, 'Git HEAD'), ({'RUNNER_ARCH': 'ARM64'}, 'x64'),
     ({'GITHUB_RUN_ATTEMPT': '01'}, 'run attempt'), ({'GITHUB_RUN_NUMBER': '0'}, 'run number'),

@@ -4,9 +4,12 @@ import json
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
 from .engine import EngineConfirmation, build_argv, capabilities
+
+if TYPE_CHECKING:
+    from .windows_vulkan import VulkanDevice
 
 LLAMA_CPP = 'llama.cpp'
 _CHECK_REQUIRED = 'Check engine compatibility in Help → Setup before previewing or launching.'
@@ -69,6 +72,10 @@ class LaunchSpec:
     settings: dict | None = None
     cwd: Path | None = None
     before_claim: Callable[[], None] | None = None
+    review_id: str | None = None
+    hold: Callable[[], ContextManager[None]] | None = None
+    device: 'VulkanDevice | None' = None
+    source_key: str | None = None
 
 
 class Engine(Protocol):
