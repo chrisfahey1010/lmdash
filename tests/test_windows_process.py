@@ -697,6 +697,35 @@ def test_startup_snapshot_includes_placement_conflicts_and_allocation_errors():
     assert output.snapshot(startup=True) == messages
 
 
+def test_b12359_startup_capture_proves_offload_and_keeps_driver_failures():
+    from lmdash.windows_vulkan import VulkanDevice, hardware_offload
+
+    device = VulkanDevice('Vulkan0', 'Radeon RX 7900 XTX (RADV NAVI31)', 24576)
+    # Placement lines captured from the checksum-verified Ubuntu b12359
+    # Vulkan binary on an RX 7900 XTX; not native Windows qualification.
+    actual = [
+        'llama_prepare_model_devices: using device Vulkan0 (Radeon RX 7900 XTX (RADV NAVI31)) (0000:03:00.0) - 22611 MiB free',
+        'load_tensors: offloaded 31/31 layers to GPU',
+        'load_tensors:      Vulkan0 model buffer size =    98.87 MiB',
+    ]
+    output = win._RunOutput(None, None)
+    for line in actual:
+        output._record((line + '\r').encode())
+    assert hardware_offload(output.snapshot(startup=True), device) == 'full'
+    output._record(b'ggml_vulkan: device lost on Vulkan0')
+    assert hardware_offload(output.snapshot(startup=True), device) == 'invalid'
+
+
+def test_b12359_vulkan_exception_is_retained_without_freeform_payload():
+    from lmdash.windows_vulkan import VulkanDevice, hardware_offload
+
+    output = win._RunOutput(None, None)
+    output._record(b'  what():  vk::Device::allocateMemory: ErrorOutOfDeviceMemory')
+    output._record(b'  what():  request error with PRIVATE-PROMPT and VK_ERROR_DEVICE_LOST')
+    assert output.snapshot() == ['Vulkan startup error: ErrorOutOfDeviceMemory']
+    assert hardware_offload(output.snapshot(startup=True), VulkanDevice('Vulkan0', 'Radeon test', 4096)) == 'invalid'
+
+
 def test_stop_timeout_keeps_authority_for_retry(monkeypatch):
     process, api = _fixture_identity()
     stopped, closed = [], []

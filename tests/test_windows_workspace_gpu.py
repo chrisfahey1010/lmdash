@@ -10,7 +10,8 @@ from test_windows_cpu_starter import FLAGS, Pair, ok, setup, workspace_request
 
 DEVICE = 'AMD Radeon RX 7900 XTX'
 DEVICES = f'Available devices:\n  Vulkan0: {DEVICE} (24560 MiB, 23120 MiB free)\n'
-GPU_FLAGS = (*FLAGS, '--fit', '--split-mode', '--list-devices')
+LOG_FLAGS = ('--verbosity', '--no-log-prefix', '--no-log-timestamps', '--log-colors')
+GPU_FLAGS = (*FLAGS, '--fit', '--split-mode', '--list-devices', *LOG_FLAGS)
 FULL = [f'llama_prepare_model_devices: using device Vulkan0 ({DEVICE}) (0000:03:00.0) - 23120 MiB free',
         'load_tensors: offloaded 25/25 layers to GPU',
         'load_tensors:      Vulkan0 model buffer size =  342.00 MiB']
@@ -26,6 +27,7 @@ def gpu(setup, tmp_path):
     s.config.gpu = s.gpu_assets
     s.runs.gpu = s.gpu_assets
     s.device_output = DEVICES
+    s.gpu_flags = GPU_FLAGS
     base_probe = s.config.probe
 
     def probe(argv, cwd, *, timeout):
@@ -35,7 +37,7 @@ def gpu(setup, tmp_path):
             if isinstance(s.device_output, Exception):
                 raise s.device_output
             return s.device_output
-        return STARTER_VERSION if argv[-1] == '--version' else '\n'.join(GPU_FLAGS)
+        return STARTER_VERSION if argv[-1] == '--version' else '\n'.join(s.gpu_flags)
 
     s.config.probe = probe
     return s
@@ -66,9 +68,9 @@ def test_gpu_all_previews_and_launches_verified_vulkan_argv(gpu):
     argv = preview['argv']
     assert argv[0] == str(s.gpu_assets.engine_path)
     for flag, value in {'-ngl': 'all', '--fit': 'off', '--device': 'Vulkan0', '--split-mode': 'none',
-                        '--host': '127.0.0.1'}.items():
+                        '--host': '127.0.0.1', '--verbosity': '4', '--log-colors': 'off'}.items():
         assert argv[argv.index(flag) + 1] == value
-    assert {'--no-mmproj', '--offline'} <= set(argv)
+    assert {'--no-mmproj', '--offline', '--no-log-prefix', '--no-log-timestamps'} <= set(argv)
     assert not {'--no-kv-offload', '--no-op-offload', 'none'} & set(argv[:argv.index('--split-mode')])
     assert not s.launches
     run = ok(s.client.post('/api/launch', json={**request, 'review_id': preview['review_id']}))
@@ -80,6 +82,14 @@ def test_gpu_all_previews_and_launches_verified_vulkan_argv(gpu):
     assert ready['state'] == 'ready' and ready['full_offload'] is True
     ok(s.client.post('/api/stop', json={'expected_run_id': run['run_id']}))
     assert not worker.alive() and s.gpu_assets.held == 0
+
+
+@pytest.mark.parametrize('missing', LOG_FLAGS)
+def test_gpu_verification_requires_the_b12359_startup_log_contract(gpu, missing):
+    gpu.gpu_flags = tuple(flag for flag in GPU_FLAGS if flag != missing)
+    assert verify(gpu)['state'] == 'failed'
+    assert gpu.client.post('/api/preview', json=gpu_request(gpu)).status_code == 409
+    assert not gpu.launches
 
 
 @pytest.mark.parametrize('reported', [

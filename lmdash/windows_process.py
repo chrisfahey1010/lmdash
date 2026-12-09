@@ -453,6 +453,9 @@ _LOG_DIAGNOSTIC = re.compile(
     r"(?: \([0-9. ]+ ms per token, +[0-9.]+ tokens per second\))?)"
 )
 _MODEL_LOADED = re.compile(r"srv +[A-Za-z_]+: model loaded")
+_VULKAN_EXCEPTION = re.compile(
+    r" *what\(\): +vk::[A-Za-z0-9_:]+: (Error(?:OutOfDeviceMemory|OutOfHostMemory|DeviceLost|InitializationFailed))"
+)
 
 
 class _RunOutput:
@@ -500,7 +503,10 @@ class _RunOutput:
         line = raw.decode("utf-8", errors="replace").rstrip("\r")
         if not line.isprintable():
             return
-        evidence = _STARTUP_DIAGNOSTIC.fullmatch(line) is not None
+        error = _VULKAN_EXCEPTION.fullmatch(line)
+        if error:
+            line = f"Vulkan startup error: {error[1]}"
+        evidence = error is not None or _STARTUP_DIAGNOSTIC.fullmatch(line) is not None
         if not evidence and not _LOG_DIAGNOSTIC.fullmatch(line):
             return
         with self._lock:

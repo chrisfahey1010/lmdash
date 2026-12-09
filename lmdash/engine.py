@@ -339,9 +339,16 @@ def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, che
     return _basic_argv(str(binary), model, o, checked.describe())
 
 
+# In b12359, GGML INFO (device, layer count and model buffer) is at
+# verbosity 4; the default also adds timestamps and level prefixes.
+_WINDOWS_WORKSPACE_LOG = (('--verbosity', '4'), ('--no-log-prefix', None),
+                          ('--no-log-timestamps', None), ('--log-colors', 'off'))
+
+
 def supports_windows_vulkan(checked: LlamaCapabilities) -> bool:
     flags = set(checked.flags)
     return (checked.version == STARTER_VERSION and {'-ngl', '--fit', '--device', '--split-mode', '--list-devices'} <= flags
+            and all(flag in flags for flag, _value in _WINDOWS_WORKSPACE_LOG)
             and all(not flag.required or not flags.isdisjoint(flag.names)
                     for flag in _basic_flags(pinned=True, cpu=False, text_only=True)))
 
@@ -353,7 +360,12 @@ def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: Ll
     if o['gpu_layers'] != 'all' or o['projector'] or o['mtp']:
         raise ValueError('The verified Windows Vulkan engine requires full-layer, text-only settings.')
     _validate_model_files(model, o)
-    return _basic_argv(str(binary), model, o, checked.describe(), device=device)
+    argv = _basic_argv(str(binary), model, o, checked.describe(), device=device)
+    for flag, value in _WINDOWS_WORKSPACE_LOG:
+        argv.append(flag)
+        if value is not None:
+            argv.append(value)
+    return argv
 
 
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,

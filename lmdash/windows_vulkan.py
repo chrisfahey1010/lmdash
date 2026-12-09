@@ -56,7 +56,7 @@ def hardware_offload(lines: list[str], device: VulkanDevice) -> str:
     layer_counts = []
     buffers = []
     for line in lines:
-        if _FATAL.search(line):
+        if line.startswith('Vulkan startup error: ') or _FATAL.search(line):
             return 'invalid'
         line = line.strip()
         if match := _USING.fullmatch(line):
