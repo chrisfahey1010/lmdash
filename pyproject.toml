@@ -1,6 +1,6 @@
 [project]
 name = "lmdash"
-version = "0.1.1"
+version = "0.1.2"
 description = "A local-first model and speech-service console"
 requires-python = ">=3.11,<3.15"
 dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.34,<1"]
