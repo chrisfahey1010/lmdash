@@ -122,9 +122,10 @@ def test_native_imported_cpu_workspace_browser_switch_restore_stop(tmp_path):
         # Windows can retain TIME_WAIT after a completed request. Do not
         # bypass the bind check or contact anything while waiting for release.
         poll(lambda: port_available(second_port), bool, 270)
-        restored = dash.json('/api/restore', {'expected_run_id': failed['run_id']}, timeout=50)
-        assert restored['run_id'] not in (second['run_id'], failed['run_id']) and restored['port'] == second_port
+        subprocess.run(['node', str(ROOT / 'web/tests/actual-windows-workspace.mjs'), dash.origin,
+                        '--restore', str(second_port), failed['run_id']], cwd=ROOT, env=_environment(), check=True, timeout=120)
         current = wait_ready(dash, second_port)
+        assert current['run_id'] not in (second['run_id'], failed['run_id']) and current['mode'] == 'cpu'
         real_completion(dash, current)
         stop_and_track(dash, current)
         assert accepted == []

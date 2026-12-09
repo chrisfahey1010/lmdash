@@ -41,7 +41,7 @@ async function workspaceFixture(page:Page){
       f.run={...idle,managed:true,state:'ready',run_id:`windows-${++serial}`,name:data.options.alias,port:data.options.port,configuration:{model_id:data.model_id,preset_id:data.preset_id,options:data.options},...{mode:gpu?'vulkan':'cpu',device:gpu?w.workspace.gpu.selected?.name:undefined,full_offload:gpu}};
       if(w.failNext&&old.managed){
         w.failNext=false;restoreRun=old;
-        f.run={...f.run,state:'failed',detail:'Replacement did not load.',previous:{name:old.name!,port:old.port!,engine:'llama.cpp',mode:'vulkan',device:w.workspace.gpu.selected?.name}};
+        f.run={...f.run,managed:false,state:'failed',detail:'Replacement did not load.',...{full_offload:false},previous:{name:old.name!,port:old.port!,engine:'llama.cpp',mode:'vulkan',device:w.workspace.gpu.selected?.name}};
       }
       return send(f.run);
     }
@@ -188,6 +188,13 @@ test('Windows Vulkan download and cancellation are independent of the CPU starte
 
 test('Windows confirms CPU/Vulkan switches, restores a settled GPU run, and stops by exact ID',async({page})=>{
   const {f,w}=await workspaceFixture(page);
+  // Keep the Dashboard's 2.5s background status poll out of this lifecycle
+  // sequence. The separate held-status test exercises the real poll race.
+  await page.addInitScript(()=>{
+    const browser:Window=window;
+    const set=browser.setTimeout.bind(browser);
+    browser.setTimeout=(handler,delay,...args)=>set(handler,delay===2500?60_000:delay,...args);
+  });
   f.models.push({...large});
   await page.goto('/');await addModel(page);
   const e=editor(page),mode=e.getByLabel('GPU Layers'), runtime=page.getByRole('region',{name:'Active runtime'});
@@ -210,6 +217,7 @@ test('Windows confirms CPU/Vulkan switches, restores a settled GPU run, and stop
   await switchModel.click();await confirm.click();
   await expect(runtime).toContainText('Replacement did not load.');
   await expect(runtime).not.toContainText('Full layer offload');
+  await expect(runtime.getByRole('button',{name:'Stop model'})).toHaveCount(0);
   await page.getByRole('button',{name:'Restore previous configuration',exact:true}).click();
   const restore=page.getByRole('dialog',{name:'Restore previous configuration?'});
   await expect(restore).toContainText(device.name);

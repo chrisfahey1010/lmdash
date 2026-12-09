@@ -28,7 +28,11 @@ function savedFlag(key:string){try{return localStorage.getItem(key)==='1';}catch
 type EngineChoice={engine:EngineId;targets?:Partial<Record<EngineId,string>>};
 const tabs=[{id:'library',name:'Library',Icon:Folder},{id:'configure',name:'Configure',Icon:SlidersHorizontal},{id:'monitor',name:'Monitor',Icon:Activity}] as const;
 function sameRun(before:Run,now:Run){return before.run_id===now.run_id&&before.managed===now.managed;}
-function recoverable(run:Run|null){return run?.managed&&run.run_id&&run.state==='failed'?run.previous:undefined;}
+function recoverable(run:Run|null,windows:boolean){
+  // Windows only publishes a previous snapshot after the failed Job settles;
+  // its failure token remains valid for Restore but does not grant Stop.
+  return run?.run_id&&run.state==='failed'&&(windows?!run.managed:run.managed)?run.previous:undefined;
+}
 function windowsReviewIssue(target:LaunchTarget,status:Status|null,stale:boolean){
   const request=target.request;
   if(!('windowsReview' in request))return '';
@@ -321,7 +325,7 @@ export default function Dashboard(){
   // The guided starter has its own opt-in preview, not the draft editor's automatic one.
   const guidedStarter=activeSetup&&!!setupData?.starter?.model_id&&setupData.starter.model_id===model?.id;
   const engineChoice=entry&&<EngineSelector entry={entry} engine={engineId} profiles={profiles} target={target} locked={locked} windows={windows} onEngine={chooseEngine} onProfile={id=>chooseEngine('strata',id)}/>;
-  const previous=connected&&!controlIssue?recoverable(run):undefined;
+  const previous=connected&&!controlIssue?recoverable(run,windows):undefined;
   const restoreIssue=windows&&previous&&status.data?windowsRestoreIssue(previous,status.data):'';
   const switchRequest=action?.kind==='switch'&&'windowsReview' in action.target.request?action.target.request:null;
   function confirm(){
@@ -342,7 +346,7 @@ export default function Dashboard(){
       if(a.kind==='restore'){
         const issue=launchSupervisorIssue(s.supervisor);
         if(issue)throw new Error(issue);
-        const saved=recoverable(s.run);
+        const saved=recoverable(s.run,windows);
         if(!sameRun(a.run,s.run)||!saved||saved.name!==a.previous.name||saved.port!==a.previous.port||saved.engine!==a.previous.engine||saved.mode!==a.previous.mode||saved.device!==a.previous.device)throw new Error(RUN_CHANGED);
         if(windows){
           const problem=windowsRestoreIssue(saved,s);
