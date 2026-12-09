@@ -146,6 +146,9 @@ class WindowsSetup:
             raise RuntimeError('The pinned Vulkan engine is unavailable on this runtime.')
         return self.gpu
 
+    def asset_stores(self) -> tuple:
+        return (self.assets,) if self.gpu is None else (self.assets, self.gpu)
+
     @contextmanager
     def _reserve_gpu(self):
         if not self._gpu_lock.acquire(blocking=False):
@@ -723,21 +726,23 @@ def assemble_windows(profile, port: int, *, installed: bool = False):
     from .windows_process import engine_launch_supported, launch, port_available, probe
     from .windows_profile import hold_local_file_identity, open_local_gguf
     from .windows_starter_assets import WindowsStarterAssets
+    from .windows_workspace_assets import WindowsVulkanAssets
 
     settings = _settings(profile, port)
     library = Library(settings.data / 'library.sqlite3', None, basic=True, default_port=settings.inference_port,
                       check_catalog=profile.check_catalog, open_local_file=open_local_gguf)
     assets = WindowsStarterAssets(settings.data)
+    gpu = WindowsVulkanAssets(settings.data)
     capabilities = CAPABILITIES
     unsupported_frozen = getattr(sys, 'frozen', False) and (not installed or not engine_launch_supported())
     supported = sys.platform != 'win32' or not (unsupported_frozen or not assets.supported())
     if not supported:
         issue = _unavailable('Managed llama.cpp requires a supported, native Windows x64 dashboard.')
         capabilities = {**CAPABILITIES, 'starter': issue, 'model_launch': issue}
-    runs = WindowsRuns(assets, launch=launch, port_available=port_available)
+    runs = WindowsRuns(assets, launch=launch, port_available=port_available, gpu=gpu)
     setup = WindowsSetup(library, assets, settings.inference_port, probe=probe, hold_model=hold_local_file_identity,
                          log_event=profile.log_launcher_event if installed else None, installed=installed,
-                         runtime_supported=supported)
+                         runtime_supported=supported, gpu=gpu)
     return settings, SimpleNamespace(
         capabilities=capabilities, root=None, library=library,
         setup=setup, runs=runs, engines=EngineCatalog(setup),
@@ -760,7 +765,7 @@ def _serve(build_app, root: str | Path | None, port: int) -> None:
             raise OSError(f'Cannot bind 127.0.0.1:{port}. Quit the other dashboard or choose a different --port.') from exc
         with open_profile(root) as profile:
             settings, backend = assemble_windows(profile, port)
-            runs, assets = backend.runs, backend.setup.assets
+            runs, stores = backend.runs, backend.setup.asset_stores()
             app, _ = build_app(settings, backend=backend)
             original_lifespan = app.router.lifespan_context
 
@@ -772,7 +777,7 @@ def _serve(build_app, root: str | Path | None, port: int) -> None:
                     finally:
                         # Complete Job shutdown before Uvicorn replays a console
                         # signal; SIGBREAK's restored default can exit the process.
-                        await run_in_threadpool(_finish_run, runs, assets)
+                        await run_in_threadpool(_finish_run, runs, *stores)
 
             app.router.lifespan_context = lifespan
             log_config = deepcopy(LOGGING_CONFIG)
@@ -790,12 +795,13 @@ def _serve(build_app, root: str | Path | None, port: int) -> None:
             try:
                 server.run(sockets=[listener])
             finally:
-                _finish_run(runs, assets)
+                _finish_run(runs, *stores)
 
 
-def _finish_run(runs, assets) -> None:
-    assets.begin_shutdown()
-    try:
+def _finish_run(runs, *stores) -> None:
+    runs.begin_shutdown()
+    with ExitStack() as cleanup:
+        for assets in stores:
+            cleanup.callback(assets.close)
+            assets.begin_shutdown()
         runs.close()
-    finally:
-        assets.close()

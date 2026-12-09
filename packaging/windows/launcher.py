@@ -153,17 +153,18 @@ def serve_installed(profile, ui, listener, ready, stopping, *, server=serve_sock
     from lmdash.windows_runtime import _finish_run, assemble_windows
 
     settings, backend = assemble_windows(profile, PORT, installed=True)
-    runs, assets = backend.runs, backend.setup.assets
+    runs, stores = backend.runs, backend.setup.asset_stores()
 
     def close_admission():
         runs.begin_shutdown()
-        assets.begin_shutdown()
+        for assets in stores:
+            assets.begin_shutdown()
 
     try:
         app = create_app(backend=backend, port=settings.port, static_dir=ui, setup=backend.setup)
         server(app, listener, ready, stopping, close_admission)
     finally:
-        _finish_run(runs, assets)
+        _finish_run(runs, *stores)
 
 
 def show_tray_startup_error(message):

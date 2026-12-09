@@ -404,7 +404,11 @@ def test_assembled_installed_api_serves_ui_and_shuts_down(launcher, tmp_path):
     def serve(app, listener, ready, stopping, close):
         with TestClient(app, base_url=launcher.URL) as client:
             assert client.get('/api/health').json() == {'app': 'lmdash', 'status': 'ok'}
-            assert client.get('/api/setup/status').json()['install_kind'] == 'bundle'
+            setup = client.get('/api/setup/status').json()
+            assert setup['install_kind'] == 'bundle'
+            assert setup['workspace']['gpu']['state'] == 'missing'
+            assert client.get('/api/setup/workspace/gpu/job').status_code == 200
+            assert client.get('/api/setup/workspace/gpu/job').json() is None
             assert client.get('/').text == '<h1>Installed assets</h1>'
             close()
 
