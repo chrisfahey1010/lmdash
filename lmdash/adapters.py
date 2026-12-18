@@ -23,7 +23,7 @@ def _llama_incompatibility(architecture, engine):
     return None
 
 
-def _checkpoint(model):
+def _checkpoint(model, guarded):
     weights = model.get('weights') or model.get('shards') or ([model['path']] if model.get('path') else [])
 
     def paths(values):
@@ -32,7 +32,9 @@ def _checkpoint(model):
             path = Path(value)
             if not path.is_absolute() or path.suffix.casefold() != '.gguf':
                 raise ValueError('Not a local GGUF path')
-            result.append(str(path.resolve()))
+            # Windows library paths are already canonicalized under held NTFS
+            # handles. Never follow a replacement junction while projecting rows.
+            result.append(str(path if guarded else path.resolve()))
         return tuple(result)
 
     try:
@@ -41,22 +43,22 @@ def _checkpoint(model):
         return None
 
 
-def model_entries(models, engines):
+def model_entries(models, engines, *, guarded=False):
     """Project physical checkpoint builds into a model-first catalog; keep source IDs."""
     entries = {}
     for model in models:
         engine = model.get('engine', LLAMA_CPP)
         source = model['id']
-        checkpoint = _checkpoint(model)
+        checkpoint = _checkpoint(model, guarded)
         key = 'weights:' + hashlib.sha256(json.dumps(checkpoint).encode()).hexdigest() if checkpoint else source
         row = entries.setdefault(key, {'id': key, 'name': model.get('name', source), 'targets': {}})
         row['targets'].setdefault(engine, []).append(source)
-        if checkpoint and not checkpoint[1] and len(checkpoint[0]) == 1:
+        if checkpoint and not checkpoint[1] and len(checkpoint[0]) == 1 and (not guarded or engine == LLAMA_CPP):
             # Keep the logical suffix for snapshots symlinked to hash-only blobs.
             path = checkpoint[0][0]
             if Path(path).suffix.casefold() != '.gguf':
                 path = (model.get('weights') or [model.get('path')])[0]
-            if path and model.get('available') and Path(path).is_file():
+            if path and model.get('available') and (guarded or Path(path).is_file()):
                 row.setdefault('gguf_path', path)
         if reason := _llama_incompatibility(model.get('architecture'), engines.get(LLAMA_CPP, {})):
             row.setdefault('incompatible', {})[LLAMA_CPP] = reason
@@ -76,6 +78,15 @@ class LaunchSpec:
     hold: Callable[[], ContextManager[None]] | None = None
     device: 'VulkanDevice | None' = None
     source_key: str | None = None
+    # Object identity, never an ID or command supplied by a browser.
+    policy: 'PreparedPolicy | None' = None
+
+
+class PreparedPolicy(Protocol):
+    id: str
+
+    def launch(self, spec: LaunchSpec): ...
+    def ready(self, spec: LaunchSpec, connected: Callable) -> bool: ...
 
 
 class Engine(Protocol):

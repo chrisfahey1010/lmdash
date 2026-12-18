@@ -121,7 +121,8 @@ class ProbeResult:
         return self.reason is ProbeReason.MODELS_LISTED
 
 
-def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> ProbeResult:
+def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind,
+                 connected: Callable[[socket.socket], None] | None = None) -> ProbeResult:
     """Fetch only GET /v1/models for an explicitly selected running server.
 
     Only RUNNING_SERVER allows a TCP connection. The caller must classify the
@@ -133,7 +134,7 @@ def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> Probe
     The total probe deadline is one second. The response is limited to 64 KiB
     of body and 80 KiB on the wire. Validate UTF-8 JSON by shape, not media type.
     """
-    result, model_ids = _probe_json(endpoint, listener, '/v1/models', _model_ids)
+    result, model_ids = _probe_json(endpoint, listener, '/v1/models', _model_ids, connected=connected)
     if result is not None:
         return result
     assert model_ids is not None
@@ -142,18 +143,19 @@ def probe_models(endpoint: LoopbackEndpoint, *, listener: ListenerKind) -> Probe
 
 
 def probe_metadata(endpoint: LoopbackEndpoint, *, listener: ListenerKind, path: str,
-                   valid: Callable[[object], bool]) -> ProbeResult:
+                   valid: Callable[[object], bool], connected: Callable[[socket.socket], None] | None = None) -> ProbeResult:
     """Verify a fixed adapter's read-only HTTP contract without retaining its data."""
     def validate(body: bytes) -> tuple[str, ...]:
         if not valid(_decode_json(body)):
             raise ValueError('Unexpected metadata shape')
         return ()
 
-    result, _ = _probe_json(endpoint, listener, path, validate)
+    result, _ = _probe_json(endpoint, listener, path, validate, connected=connected)
     return result if result is not None else ProbeResult(ProbeState.REACHABLE, ProbeReason.METADATA_VERIFIED)
 
 
-def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[str, object]:
+def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str,
+                             connected: Callable[[socket.socket], None] | None = None) -> dict[str, object]:
     """Read fixed engine metadata after the caller has verified the listener."""
     def parse(body: bytes) -> dict[str, object]:
         value = _decode_json(body)
@@ -161,7 +163,7 @@ def read_running_server_json(endpoint: LoopbackEndpoint, *, path: str) -> dict[s
             raise ValueError('Expected a JSON object')
         return value
 
-    _, value = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, path, parse, timeout=0.65)
+    _, value = _probe_json(endpoint, ListenerKind.RUNNING_SERVER, path, parse, timeout=0.65, connected=connected)
     return value if value is not None else {}
 
 

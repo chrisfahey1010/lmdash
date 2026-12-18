@@ -28,6 +28,7 @@ def assemble(settings: Settings, *, deb=False):
     from .setup_dashboard import SetupDashboard
     from .strata import Strata
     from .supervisor import Supervisor
+    from .telemetry import ram_info
 
     settings.initialize()
     for path in (settings.data, settings.state):
@@ -69,7 +70,7 @@ def assemble(settings: Settings, *, deb=False):
         setup=setup,
         services=setup.service_rows,
         control=setup.service_control,
-        gpu=gpu_info,
+        gpu=gpu_info, ram=ram_info,
     )
 
 

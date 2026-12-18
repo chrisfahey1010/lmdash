@@ -508,17 +508,26 @@ class Settings:
 
 
 def merge_config(settings: Settings, raw: bytes | None, updates: dict[str, str | int]) -> bytes:
+    result = merge_scalars(settings, raw, updates)
+    Settings.parse(ProfilePaths(settings.config_path, settings.data, settings.state), result)
+    return result
+
+
+def merge_scalars(settings: Settings, raw: bytes | None, updates: dict[str, str | int | None], *,
+                  local_keys: tuple[str, ...] = ()) -> bytes:
     """Patch plain scalar keys, leaving unrelated TOML bytes untouched or refusing."""
     original = raw.decode('utf-8') if raw is not None else (
         '' if settings.legacy else f'version = {CONFIG_VERSION}\n')
     cfg = tomllib.loads(original)
     merged = original
     added = []
-    allowed = {'model_root', 'llama_binary', 'observe_llm_port', *(f'{s}_port' for s in PUBLIC_SERVICES)}
+    allowed = {*local_keys, 'model_root', 'llama_binary', 'observe_llm_port', *(f'{s}_port' for s in PUBLIC_SERVICES)}
     if updates.keys() - allowed:
         raise ValueError('Unsupported setup setting.')
     for key, value in updates.items():
         if key in cfg and cfg[key] == value:
+            continue
+        if value is None and key not in cfg:
             continue
         new_value = json.dumps(value, ensure_ascii=False)
         if key not in cfg:
@@ -531,22 +540,20 @@ def merge_config(settings: Settings, raw: bytes | None, updates: dict[str, str |
         ))
         if len(match) != 1:
             raise ValueError('Setup cannot safely edit this configuration layout.')
-        a, b = match[0].span(2)
-        merged = merged[:a] + new_value + merged[b:]
+        a, b = match[0].span(0 if value is None else 2)
+        merged = merged[:a] + ('' if value is None else new_value) + merged[b:]
     merged = ''.join(added) + merged
     # Compare semantic values as well as preserving untouched bytes. Normalizing
     # non-finite floats allows an unrelated TOML nan to survive the comparison.
     def parse_float(value):
         return value if value.lstrip('-+') in {'inf', 'nan'} else float(value)
 
-    if tomllib.loads(merged, parse_float=parse_float) != {
-        **tomllib.loads(original, parse_float=parse_float), **updates,
-    }:
+    expected = {**tomllib.loads(original, parse_float=parse_float), **updates}
+    if tomllib.loads(merged, parse_float=parse_float) != {k: v for k, v in expected.items() if v is not None}:
         raise ValueError('Setup cannot safely edit this configuration layout.')
     result = merged.encode('utf-8')
     if len(result) > MAX_CONFIG_BYTES:
         raise ValueError('Merged configuration exceeds the supported size.')
-    Settings.parse(ProfilePaths(settings.config_path, settings.data, settings.state), result)
     return result
 
 

@@ -50,28 +50,40 @@ _BUFFER = re.compile(r'load_tensors: +(?P<backend>Vulkan[0-9]{1,3}) model buffer
 _FATAL = re.compile(r'(?:(?:ggml_vulkan|Vulkan).*?(?:device lost|device fault)|VK_ERROR_|ErrorOutOf(?:Device|Host)Memory|failed to (?:load model|allocate (?:model|Vulkan|device|compute)))', re.I)
 
 
-def hardware_offload(lines: list[str], device: VulkanDevice) -> str:
+@dataclass(frozen=True)
+class Placement:
+    state: str
+    placed: int | None = None
+    total: int | None = None
+
+
+def hardware_offload(lines: list[str], device: VulkanDevice, requested: str = 'all') -> Placement:
     """Inspect startup-only output. Never infer offload from a health reply."""
     used = []
     layer_counts = []
     buffers = []
     for line in lines:
         if line.startswith('Vulkan startup error: ') or _FATAL.search(line):
-            return 'invalid'
+            return Placement('invalid')
         line = line.strip()
         if match := _USING.fullmatch(line):
             token, name, _device_id = match.groups()
             used.append((token, name))
         elif match := _LAYERS.fullmatch(line):
             placed, total = map(int, match.groups())
-            layer_counts.append(0 < placed == total)
+            layer_counts.append((placed, total))
         elif match := _BUFFER.fullmatch(line):
             buffers.append(match['backend'] == device.token and float(match['mib']) > 0)
     if (any(pair != (device.token, device.name) for pair in used)
-            or not all(layer_counts) or not all(buffers)):
-        return 'invalid'
-    return 'full' if used and layer_counts and buffers else 'pending'
+            or len(set(layer_counts)) > 1 or not all(buffers)):
+        return Placement('invalid')
+    if not layer_counts:
+        return Placement('pending')
+    placed, total = layer_counts[0]
+    if not 0 < placed <= total or (placed != total if requested == 'all' else str(placed) != requested):
+        return Placement('invalid', placed, total)
+    return Placement('verified' if used and buffers else 'pending', placed, total)
 
 
-GPU_FAILURE = ('Vulkan full-layer offload could not be verified. Try a smaller text GGUF, reduce context, '
+GPU_FAILURE = ('Vulkan placement could not be verified. Try fewer layers, a smaller GGUF, reduce context, '
                'check your Vulkan graphics driver, or explicitly choose CPU.')

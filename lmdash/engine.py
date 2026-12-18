@@ -16,15 +16,21 @@ def _version_line(output: str) -> str:
     return next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
 
 
-def _help_options(output: str) -> tuple[set[str], bool]:
+def _help_options(output: str, *, pinned: bool) -> tuple[set[str], bool]:
     flags, mtp_type = set(), False
+    # A wrapped comma-separated type list can continue on an indented line.
+    output = re.sub(r',\r?\n[ \t]+(?=[a-z])', ',', output)
     for line in output.splitlines():
-        # Only recognize declarations, not flags casually mentioned in help prose.
-        if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)\b', line.lstrip()):
+        # b12359 starts every declaration at column zero. Its wrapped help
+        # descriptions can themselves begin with a flag at column 40.
+        if not pinned:
+            line = line.lstrip()
+        if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)(?=\s|$)', line):
             names = re.findall(r'-[\w-]+', declaration[1])
             flags.update(names)
             if '--spec-type' in names:
-                mtp_type = bool(re.search(r'(?<![\w-])draft-mtp(?![\w-])', line))
+                choices = line[declaration.end():].strip().split()
+                mtp_type = bool(choices and 'draft-mtp' in choices[0].split(','))
     return flags, mtp_type and '--spec-draft-n-max' in flags
 
 
@@ -44,8 +50,9 @@ class LlamaCapabilities(NamedTuple):
 
 
 def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabilities:
-    flags, mtp = _help_options(help_output)
-    return LlamaCapabilities(_version_line(version_output), tuple(sorted(flags)), mtp)
+    version = _version_line(version_output)
+    flags, mtp = _help_options(help_output, pinned=version == STARTER_VERSION)
+    return LlamaCapabilities(version, tuple(sorted(flags)), mtp)
 
 
 def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -177,11 +184,20 @@ class UnsupportedLlamaFeature(ValueError):
     """The executable could be probed but does not advertise a required option."""
 
 
+def validate_model_options(model, o):
+    if o['mtp'] and model.get('mtp') != 'present':
+        raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
+    effort = o.get('reasoning_effort')
+    if effort is not None and effort not in (model.get('reasoning_effort') or {}).get('levels', []):
+        raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
+    if o['projector'] and o['projector'] not in model.get('projectors', []):
+        raise ValueError('Select an available projector listed for this model.')
+
+
 def _model_options(model, o, caps, *, basic):
     """File-specific opt-ins; preserve the legacy order and validation."""
+    validate_model_options(model, o)
     if o['mtp']:
-        if model.get('mtp') != 'present':
-            raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
         if not caps['mtp']:
             message = 'This llama-server build does not advertise draft-mtp with --spec-draft-n-max.'
             if basic:
@@ -194,8 +210,6 @@ def _model_options(model, o, caps, *, basic):
     if o.get('reasoning_budget') is not None:
         yield 'reasoning budget', '--reasoning-budget', o['reasoning_budget']
     if (effort := o.get('reasoning_effort')) is not None:
-        if effort not in (model.get('reasoning_effort') or {}).get('levels', []):
-            raise ValueError('This reasoning effort is not confirmed by the model’s chat template.')
         yield 'reasoning effort', '--reasoning-effort', effort
 
 
@@ -241,7 +255,27 @@ def supports_basic_cpu_launch(caps: LlamaCapabilities) -> bool:
     return bool(caps.version) and all(not item.required or not flags.isdisjoint(item.names) for item in policy)
 
 
-def _basic_argv(executable, model, o, caps, *, device: str | None = None):
+_OVERRIDES = (
+    ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),
+    ('cache_v', 'value cache type', '-ctv', '--cache-type-v'),
+    ('reasoning', 'thinking mode', '--reasoning'),
+    ('temperature', 'temperature', '--temp'),
+    ('top_k', 'top K', '--top-k'),
+    ('top_p', 'top P', '--top-p'),
+    ('min_p', 'min P', '--min-p'),
+    ('repeat_penalty', 'repeat penalty', '--repeat-penalty'),
+)
+
+
+def windows_features(checked: LlamaCapabilities) -> dict[str, bool]:
+    flags = set(checked.flags)
+    result = {key: not flags.isdisjoint(names) for key, _, *names in _OVERRIDES}
+    return dict(result, mtp=checked.mtp, reasoning_effort='--reasoning-effort' in flags,
+                reasoning_budget='--reasoning-budget' in flags, projector='--mmproj' in flags and not flags.isdisjoint(('--mmproj-device', '-mmdev')),
+                flash_attention=not flags.isdisjoint(('--flash-attn', '-fa')))
+
+
+def _basic_argv(executable, model, o, caps, *, device: str | None = None, windows=False):
     argv, flags = [executable], set(caps['flags'])
     pinned = caps.get('version') == STARTER_VERSION
 
@@ -270,20 +304,15 @@ def _basic_argv(executable, model, o, caps, *, device: str | None = None):
         add('selected Vulkan device', device, '--device')
         add('disable multi-GPU splitting', 'none', '--split-mode')
 
-    for key, label, *names in (
-        ('cache_k', 'key cache type', '-ctk', '--cache-type-k'),
-        ('cache_v', 'value cache type', '-ctv', '--cache-type-v'),
-        ('reasoning', 'thinking mode', '--reasoning'),
-        ('temperature', 'temperature', '--temp'),
-        ('top_k', 'top K', '--top-k'),
-        ('top_p', 'top P', '--top-p'),
-        ('min_p', 'min P', '--min-p'),
-        ('repeat_penalty', 'repeat penalty', '--repeat-penalty'),
-    ):
+    if windows and o['cache_v'] not in (None, 'f32', 'f16', 'bf16'):
+        add('Flash Attention for quantized value cache', 'on', '--flash-attn', '-fa')
+    for key, label, *names in _OVERRIDES:
         if o[key] is not None:
             add(label, o[key], *names)
     for label, flag, value in _model_options(model, o, caps, basic=True):
         add(label, value, flag)
+    if windows and o['projector']:
+        add('vision projector placement', device or 'none', '--mmproj-device', '-mmdev')
     return argv
 
 
@@ -321,11 +350,24 @@ def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: L
                                            'gpu_layers': '0'}, port=port, checked=checked)
 
 
-def windows_workspace_options(options: dict, default_port: int) -> dict:
-    if options.keys() - {'alias', 'context', 'port', 'gpu_layers'} or options.get('gpu_layers') not in ('0', 'all'):
-        raise ValueError('Windows workspace options support alias, context, port and GPU layers 0 (CPU) or all (Vulkan).')
+def windows_placement(layers: str) -> str:
+    if layers == '0':
+        return 'cpu'
+    if layers == 'all':
+        return 'full'
+    if isinstance(layers, str) and re.fullmatch(r'[1-9][0-9]{0,3}', layers):
+        return 'custom'
+    raise ValueError('GPU layers must be 0, all or a whole number from 1 to 9999 without leading zeros.')
+
+
+def windows_workspace_options(options: dict, default_port: int, *, model: dict) -> dict:
     o = validate_options(options, basic=True, default_port=default_port)
-    return {key: o[key] for key in ('alias', 'context', 'gpu_layers', 'port')}
+    if o['port'] < 1024:
+        raise ValueError('Windows inference port must be from 1024 to 65535.')
+    placement = windows_placement(o['gpu_layers'])
+    if placement == 'custom' and (blocks := model.get('block_count')) and int(o['gpu_layers']) > blocks + 1:
+        raise ValueError(f'This GGUF has at most {blocks + 1} offloadable layers. Reduce GPU layers.')
+    return o
 
 
 def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, checked: LlamaCapabilities,
@@ -334,10 +376,10 @@ def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, che
     if not supports_windows_cpu_starter(checked):
         raise ValueError('The Windows starter engine did not advertise the required offline CPU-only options.')
     o = validate_options(options, basic=True, default_port=port)
-    if o['gpu_layers'] != '0' or o['projector'] or o['mtp']:
-        raise ValueError('The verified Windows CPU engine requires CPU-only text settings.')
+    if windows_placement(o['gpu_layers']) != 'cpu':
+        raise ValueError('The verified Windows CPU engine requires CPU-only settings.')
     _validate_model_files(model, o)
-    argv = _basic_argv(str(binary), model, o, checked.describe())
+    argv = _basic_argv(str(binary), model, o, checked.describe(), windows=True)
     return argv + _workspace_log_argv(checked) if diagnostics else argv
 
 
@@ -365,10 +407,10 @@ def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: Ll
     if not supports_windows_vulkan(checked) or not re.fullmatch(r'Vulkan[0-9]{1,3}', device):
         raise ValueError('The verified Windows Vulkan engine or its selected device is unavailable.')
     o = validate_options(options, basic=True)
-    if o['gpu_layers'] != 'all' or o['projector'] or o['mtp']:
-        raise ValueError('The verified Windows Vulkan engine requires full-layer, text-only settings.')
+    if windows_placement(o['gpu_layers']) == 'cpu':
+        raise ValueError('The verified Windows Vulkan engine requires positive GPU layers.')
     _validate_model_files(model, o)
-    argv = _basic_argv(str(binary), model, o, checked.describe(), device=device)
+    argv = _basic_argv(str(binary), model, o, checked.describe(), device=device, windows=True)
     return argv + _workspace_log_argv(checked)
 
 

@@ -21,9 +21,10 @@ const windowsCpuCapabilities={...windowsCapabilities,starter:{available:true,rea
 const windowsCwd='C:\\LMDash Profil λ & 空\\Engine';
 const windowsArgv=[`${windowsCwd}\\llama-server.exe`,'-m',`C:\\LMDash Profil λ & 空\\${starterManifest.model.filename}`,...starterArgv.slice(3)];
 
-async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null,windows=false,windowsCpu=false}:{legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null;windows?:boolean;windowsCpu?:boolean}={}) {
+async function setupFixture(page:Page, {legacy=false,engine=false,model=false,root=null,windows=false,windowsCpu=false,connections=false}:{connections?:boolean;legacy?:boolean;engine?:boolean;model?:boolean;root?:string|null;windows?:boolean;windowsCpu?:boolean}={}) {
   windows ||= windowsCpu;
-  const capabilities=windowsCpu?windowsCpuCapabilities:windowsCapabilities;
+  const available={available:true,reason:null,detail:null} as const;
+  const capabilities=connections?{...(windowsCpu?windowsCpuCapabilities:windowsCapabilities),observe:available,integrations:available,model_launch:windowsCpu?available:windowsCapabilities.model_launch}:windowsCpu?windowsCpuCapabilities:windowsCapabilities;
   const dashboard=await fixture(page);
   const setup:SetupStatus={version:1,legacy,install_kind:'source',engine:{state:'not_configured',reason:'no_engine',candidates:[]},model:{state:'not_configured',reason:'no_model'},supervisor:{available:true,reason:null},observation:null};
   const setupBody=()=>{
@@ -50,7 +51,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
     if(url.origin!==new URL(test.info().project.use.baseURL!).origin){requests.push(`Network: ${url.origin}`);return route.abort();}
     if(url.pathname==='/api/setup/status'&&request.method()==='GET')return route.fulfill({json:setupBody()});
     if(url.pathname==='/api/setup/starter/job'&&request.method()==='GET')return route.fulfill({json:job});
-    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,...(windows?{capabilities}:{supervisor:setup.supervisor,observation:setup.observation})}});
+    if(url.pathname==='/api/status')return route.fulfill({json:{run:dashboard.run,services_status:servicesBusy?'busy':'ready',services:servicesBusy?[]:[...dashboard.services.filter(s=>!integrations.has(s.id)),...integrations.values()],gpu:null,...(windows?{capabilities,...(connections?{observation:setup.observation}:{})}:{supervisor:setup.supervisor,observation:setup.observation})}});
     if(['POST /api/preview','POST /api/launch'].includes(`${request.method()} ${url.pathname}`)&&request.postDataJSON().starter===true){
       const body:StarterLaunch=request.postDataJSON();
       const port=body.starter_port??8222;
@@ -246,7 +247,7 @@ test('Windows preview setup leads to Add GGUF without offering unsupported workf
   await expect(page.getByRole('region',{name:'Model library'})).toBeFocused();
   await tour.getByRole('button',{name:'Next'}).press('Enter');
   await expect(page.getByRole('region',{name:'Launch configuration'})).toBeFocused();
-  await expect(tour).toContainText('Step 2 of 3: Preset configuration');
+  await expect(tour).toContainText('Step 2 of 3: Launch workspace');
   await tour.getByRole('button',{name:'Next'}).press('Enter');
   await expect(page.getByRole('region',{name:'Preview monitor'})).toBeFocused();
   await tour.getByRole('button',{name:'Finish tour'}).press('Enter');
@@ -1779,4 +1780,113 @@ test('can dismiss and replay the tour when browser storage is blocked',async({pa
   await expect(tour).toHaveCount(0);
   await replay(page);
   await expect(tour).toContainText('Step 1 of 3: Model library');
+});
+
+
+test('Windows connects and rechecks an external model server without Stop',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  await page.goto('/');await open(page);
+  await guide(page).getByRole('button',{name:'Connect a running server'}).click({timeout:2000});
+  await guide(page).getByLabel('Local server port').fill('11434');
+  await guide(page).getByRole('button',{name:'Test connection'}).click();
+  await guide(page).getByRole('button',{name:'Connect (observe-only)'}).click();
+  const runtime=page.getByRole('region',{name:'Running server connection'});
+  await expect(runtime.getByText('fixture/chat')).toBeVisible();
+  f.setup.observation={port:11434,state:'skipped',reason:'endpoint_configured_not_checked',verified:false,model_ids:[]};
+  await expect(runtime).toContainText('Saved connection is not verified');
+  await expect(guide(page).getByText('fixture/chat')).toHaveCount(0,{timeout:1200});
+  await expect(guide(page)).toContainText('Recheck this saved connection');
+  f.setProbe({port:11434,state:'reachable',reason:'no_models',verified:false,model_ids:[]});
+  await guide(page).getByRole('button',{name:'Recheck connection'}).click();
+  await expect(runtime).toContainText('did not list any models');
+  await expect(page.getByRole('button',{name:'Stop model'})).toHaveCount(0);
+});
+
+
+test('Windows removes only the saved connection and never stops ComfyUI',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  f.integrations.set('comfyui',{id:'comfyui',name:'ComfyUI',kind:'Image',port:8188,mode:'observed',state:'running',label:'Running',detail:'Last check',actions:[],url:'http://127.0.0.1:8188/'});
+  await page.route('**/api/setup/integrations/comfyui/disconnect',route=>{
+    expect(route.request().postDataJSON()).toEqual({port:8188});
+    f.integrations.delete('comfyui');return route.fulfill({json:{disconnected:8188}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Recheck connection for ComfyUI'}).click();
+  await page.getByRole('button',{name:'Disconnect ComfyUI'}).click({timeout:2000});
+  await expect(page.getByText('No integrations connected.')).toBeVisible();
+  expect(f.requests.filter(p=>p.includes('/api/services/'))).toEqual([]);
+});
+
+
+test('Windows never treats a busy readback as proof of disconnection',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  f.integrations.set('comfyui',{id:'comfyui',name:'ComfyUI',kind:'Image',port:8188,mode:'observed',state:'running',label:'Running',detail:'Last check',actions:[]});
+  await page.route('**/api/setup/integrations/comfyui/disconnect',route=>{
+    f.setServicesBusy(true);return route.fulfill({json:{disconnected:8188}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Recheck connection for ComfyUI'}).click();
+  await page.getByRole('button',{name:'Disconnect ComfyUI'}).click();
+  await expect(page.getByText('Integration status is busy.',{exact:false}).first()).toBeVisible();
+  f.setServicesBusy(false);
+  await expect(page.getByRole('button',{name:'Disconnect ComfyUI'})).toBeEnabled();
+  await expect(page.getByText('Disconnected. The service was not stopped.')).toHaveCount(0);
+});
+
+test('Windows checks saved server port after Connect before claiming success',async({page})=>{
+  await setupFixture(page,{windowsCpu:true,connections:true});
+  await page.route('**/api/setup/connect',route=>route.fulfill({json:{port:11434,state:'reachable',reason:'ok',verified:true,model_ids:['fixture']}}));
+  await page.goto('/');await open(page);
+  const guidePanel=guide(page);
+  await guidePanel.getByRole('button',{name:'Connect a running server'}).click();
+  await guidePanel.getByLabel('Local server port').fill('11434');
+  await guidePanel.getByRole('button',{name:'Test connection'}).click();
+  await guidePanel.getByRole('button',{name:'Connect (observe-only)'}).click();
+  await expect(guidePanel).toContainText('Could not verify the saved connection.',{timeout:1800});
+  await expect(guidePanel.getByText(/Saved \(observe-only\)/)).toHaveCount(0);
+});
+
+test('Windows observation remains usable without a managed launcher',async({page})=>{
+  const f=await setupFixture(page,{windows:true,connections:true});
+  await page.goto('/');await open(page);
+  await expect(guide(page).getByRole('button',{name:'Run a model on this computer'})).toHaveCount(0,{timeout:1500});
+  await guide(page).getByRole('button',{name:'Connect a running server'}).click();
+  await guide(page).getByLabel('Local server port').fill('11434');
+  await guide(page).getByRole('button',{name:'Test connection'}).click();
+  await expect(guide(page).getByText('fixture/chat')).toBeVisible();
+  await guide(page).getByRole('button',{name:'Set up the model library'}).click();
+  await expect(guide(page)).toContainText(windowsCapabilities.model_launch.detail);
+  await expect(guide(page).getByRole('button',{name:'Add a GGUF you already have'})).toBeVisible();
+  expect(f.setupPosts.map(p=>p.path)).toEqual(['/api/setup/test-connection']);
+});
+
+test('Windows integration readback with a replaced listener keeps the port but withdraws success',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  const good:IntegrationRow={id:'comfyui',port:8188,name:'ComfyUI',kind:'Image',state:'running',label:'Running',detail:'Last check',mode:'observed',actions:[]};
+  f.setIntegrationCheck(()=>good);
+  await page.route('**/api/setup/integrations/comfyui/connect',route=>{
+    f.integrations.set('comfyui',{...good,state:'unknown',label:'Not checked',detail:'Listener changed.'});
+    return route.fulfill({json:good});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Set up integrations'}).click();
+  const panel=page.getByRole('region',{name:'Optional integrations'});
+  await panel.getByRole('button',{name:'Test connection'}).click();
+  await panel.getByRole('button',{name:'Connect (observe-only)'}).click();
+  await expect(panel.getByRole('button',{name:'Disconnect ComfyUI'})).toBeVisible();
+  await expect(panel.getByRole('status')).toContainText('Recheck this saved connection',{timeout:1500});
+  await expect(page.getByRole('link',{name:/Open ComfyUI/})).toHaveCount(0);
+});
+
+
+test('Windows identifies unqualified prepared engines in Setup without registration actions',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  f.setup.diagnostics={cpu:'missing',vulkan:'missing',inference_port:8080,folder_configured:false,available_models:0,
+    next:'Add GGUF.',blocked_engines:{strata:'Strata profile isolation needs verification.',maya:'No qualified Maya Inkling 2 Mini runner.'}};
+  await page.goto('/');await open(page);await local(page);
+  await guide(page).getByText('Other inference engines').click({timeout:2200});
+  await expect(guide(page)).toContainText('Strata profile isolation needs verification.');
+  await expect(guide(page)).toContainText('No qualified Maya Inkling 2 Mini runner.');
+  await expect(guide(page).getByRole('button',{name:/Strata|Maya/})).toHaveCount(0);
+  expect(f.setupPosts).toEqual([]);
 });

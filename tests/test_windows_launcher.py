@@ -398,7 +398,8 @@ def test_assembled_installed_api_serves_ui_and_shuts_down(launcher, tmp_path):
     (ui / 'index.html').write_text('<h1>Installed assets</h1>', encoding='utf-8')
     events = []
     profile = SimpleNamespace(paths=ProfilePaths(tmp_path / 'config.toml', tmp_path / 'data', tmp_path / 'state'),
-                              read_config=lambda: None, publish_config=lambda raw: events.append(tomllib.loads(raw.decode())),
+                              read_config=lambda: SimpleNamespace(raw=b'version = 1\n') if events else None,
+                              publish_config=lambda raw: events.append(tomllib.loads(raw.decode())),
                               check_catalog=lambda: None, log_launcher_event=events.append)
 
     def serve(app, listener, ready, stopping, close):

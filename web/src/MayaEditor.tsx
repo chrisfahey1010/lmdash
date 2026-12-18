@@ -2,9 +2,9 @@ import {useEffect,useId,useState,type ReactNode} from 'react';
 import {Layers3,Save,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,sameMayaOverrides,type Engine,type MayaModel,type MayaOptions,type MayaOverrides,type MayaPreset,type MayaPreview,type MayaSettings,type Run} from './api';
 import {Alert,Modal} from './components';
-import ExactCommand from './ExactCommand';
+import ExactCommand,{ExactArguments} from './ExactCommand';
 import LaunchBar from './LaunchBar';
-import {previewMaya,runtimeIssue,type LaunchRequest} from './launch';
+import {previewMaya,runtimeIssue,windowsRunKey,type LaunchRequest} from './launch';
 
 const profiles={plain:'Plain',dspark:'DSpark'} as const;
 const choices={kv:['fp8','fp8-global','f16'],reasoning_effort:['none','minimal','low','medium','high','xhigh','max']} as const;
@@ -49,24 +49,24 @@ function validate(fields:Fields,settings:MayaSettings|undefined):{overrides:Maya
 function lastPreset(modelId:string){try{return localStorage.getItem(`lmdash.maya-preset:${modelId}`);}catch{return null;}}
 function rememberPreset(modelId:string,id:string){try{localStorage.setItem(`lmdash.maya-preset:${modelId}`,id);}catch{/* storage can be disabled */}}
 
-type Result={model:MayaModel;request:string}&({preview:MayaPreview;error?:never}|{error:string;preview?:never});
-function useMayaPreview(model:MayaModel,request:string,delay:number){
+type Result={model:MayaModel;request:string;version?:number}&({preview:MayaPreview;error?:never}|{error:string;preview?:never});
+function useMayaPreview(model:MayaModel,request:string,version:number|undefined,delay:number){
   const [result,setResult]=useState<Result>();
   useEffect(()=>{
     if(!request)return;
     const ctrl=new AbortController();
     const timer=setTimeout(()=>{
-      previewMaya(model.id,JSON.parse(request) as MayaOptions,ctrl.signal).then(preview=>{
-        if(!ctrl.signal.aborted)setResult({model,request,preview});
-      }).catch(e=>{if(!ctrl.signal.aborted)setResult({model,request,error:errorText(e)});});
+      previewMaya(model.id,JSON.parse(request) as MayaOptions,ctrl.signal,version!==undefined).then(preview=>{
+        if(!ctrl.signal.aborted)setResult({model,request,version,preview});
+      }).catch(e=>{if(!ctrl.signal.aborted)setResult({model,request,version,error:errorText(e)});});
     },delay);
     return()=>{clearTimeout(timer);ctrl.abort();};
-  },[model,request,delay]);
-  return request&&result?.model===model&&result.request===request?result:undefined;
+  },[model,request,delay,version]);
+  return request&&result?.model===model&&result.request===request&&result.version===version?result:undefined;
 }
 
-type Props={model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
-export default function MayaEditor({model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={windowsReviewVersion?:number;model:MayaModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:MayaDraft;onDraft:(draft:MayaDraft)=>void;engineChoice:ReactNode};
+export default function MayaEditor({windowsReviewVersion,model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [initialRun]=useState(()=>run?.managed&&run.engine==='maya'&&run.configuration?.model_id===model.id?run.configuration:undefined);
   const [draft,setDraft]=useState<MayaDraft|null>(rememberedDraft??null);
@@ -94,12 +94,12 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,obse
   const {overrides,error:validation}=validate(fields,settings);
   const localIssue=issue||(!settings?`The ${profiles[profile]} decode profile is unavailable. Choose another profile or refresh the library.`:validation);
   const options:MayaOptions|null=draft&&model.revision&&!localIssue?{revision:model.revision,...overrides}:null;
-  const current=useMayaPreview(model,options?JSON.stringify(options):'',Object.keys(overrides).length?200:0);
+  const current=useMayaPreview(model,options?JSON.stringify(options):'',windowsReviewVersion,Object.keys(overrides).length?200:0);
   const preview=current?.preview;
   const previewIssue=localIssue||current?.error;
   const base=presets?.find(p=>p.id===draft?.presetId),presetId=base?.id??'';
   const dirty=!!validation||!sameMayaOverrides(overrides,base?.options??{});
-  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'maya',observedPort):'');
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'maya',observedPort,windowsReviewVersion!==undefined):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='maya'&&run.state!=='failed'&&configuration?.model_id===model.id&&!!options
     &&configuration.options.revision===options.revision&&run.port===preview?.port&&presetId===(configuration.preset_id??'')
@@ -177,10 +177,14 @@ export default function MayaEditor({model,modelName,engine,libraryError,run,obse
           <div><dt>API endpoint</dt><dd>{`http://127.0.0.1:${preview.port}/v1`}</dd></div>
         </dl>}
       </div>
-      <ExactCommand command={preview?.command??''} issue={previewIssue}/>
+      {windowsReviewVersion===undefined?<ExactCommand command={preview?.command??''} issue={previewIssue}/>:
+        preview?.command_format==='argv'?<ExactArguments args={preview}/>:previewIssue?<Alert>{previewIssue}</Alert>:<p>Validating launch arguments…</p>}
     </div>
     <LaunchBar run={run} port={preview?.port??''} block={block} disabled={disableFields||!preview} unchanged={unchanged} onLaunch={()=>{
-      if(preview&&options)onLaunch({engine:'maya',model_id:model.id,name:model.name,options,preset_id:presetId||null,preview});
+      if(!preview||!options)return;
+      const target={engine:'maya' as const,model_id:model.id,name:model.name,options,preset_id:presetId||null};
+      if(preview.command_format==='argv')onLaunch({...target,preview,windowsReview:{preview,presetName:base?.name,engineKey:options.revision,runKey:windowsRunKey(run)}});
+      else if(windowsReviewVersion===undefined)onLaunch({...target,preview});
     }}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={()=>{if(!saving){setSaveAs(false);setSaveError('');}}}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these overrides for <strong>{model.name}</strong>. The native configuration stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||previewIssue)&&<Alert>{saveError||previewIssue}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={()=>setSaveAs(false)}>Cancel</button><button className="preset-save" disabled={saveBlocked||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}
   </>;

@@ -42,11 +42,17 @@ runpy.run_module('lmdash', run_name='__main__')
 
 
 @contextmanager
-def source_dashboard(profile, port):
+def source_dashboard(profile, port, *, trace=None):
     assert (ROOT / 'web/dist/index.html').is_file(), 'Build the production UI first.'
     log = profile.parent / 'real-windows-runner.log'
+    bootstrap = _SOURCE_WITH_SHUTDOWN_TRIGGER
+    if trace is not None:
+        helper = ROOT / 'tests/windows_submission.py'
+        bootstrap = ("import runpy, pathlib; from lmdash.windows_process import _api; "
+                     f"runpy.run_path({str(helper)!r})['trace_submissions'](_api(), pathlib.Path({str(trace)!r}))\n"
+                     + bootstrap)
     with log.open('wb') as output, subprocess.Popen(
-        [sys.executable, '-c', _SOURCE_WITH_SHUTDOWN_TRIGGER, 'serve', '--profile', str(profile), '--port', str(port)],
+        [sys.executable, '-c', bootstrap, 'serve', '--profile', str(profile), '--port', str(port)],
         cwd=ROOT, env=_environment(), stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
     ) as process:
         dash = Dashboard(port)
@@ -123,10 +129,17 @@ def test_native_pinned_cpu_download_response_stop_shutdown_and_crash(tmp_path):
         launch = dash.json('/api/setup/starter/model', {}, timeout=25)['starter']['launch']
         assert launch is not None
         port = _private_port()
+        # The fixed starter rejects overrides independently of the tensor check
+        # for the same pinned GGUF imported into the normal workspace.
+        dash.json('/api/preview', {**launch, 'options': {'mtp': True}}, status=422)
+        rejected = dash.json('/api/preview', {'model_id': launch['model_id'], 'engine': 'llama.cpp', 'options': {
+            'alias': 'No drafting', 'context': 2048, 'gpu_layers': '0', 'port': port, 'mtp': True}}, status=422)
+        assert 'MTP' in rejected['detail']
         request = {**launch, 'starter_port': port}
         preview = dash.json('/api/preview', request)
         argv = preview['argv']
         assert preview['command_format'] == 'argv' and 'command' not in preview
+        assert '--spec-type' not in argv and '--spec-draft-n-max' not in argv
         assert Path(argv[0]).parent == Path(preview['working_directory'])
         expected = {'--host': '127.0.0.1', '--port': str(port), '--alias': initial['model']['filename'].removesuffix('.gguf')}
         assert {flag: argv[argv.index(flag) + 1] for flag in expected} == expected

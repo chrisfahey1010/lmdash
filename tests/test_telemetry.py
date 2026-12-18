@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from lmdash import api
+from lmdash import api, telemetry
 from lmdash.telemetry import ram_info
 
 
@@ -12,7 +12,7 @@ def status_client():
     backend = SimpleNamespace(
         runs=SimpleNamespace(status=lambda: {"state": "idle"}),
         services=lambda: [],
-        gpu=lambda: None,
+        gpu=lambda: None, ram=lambda: telemetry.ram_info(),
     )
     app = api.create_app(backend=backend, port=7878)
     with TestClient(app, base_url="http://localhost:7878") as client:
@@ -29,7 +29,7 @@ def test_status_reports_available_ram_not_free_or_swap(status_client, tmp_path, 
         "SwapFree:       32768 kB\n",
         encoding="ascii",
     )
-    monkeypatch.setattr(api, "ram_info", lambda: ram_info(meminfo))
+    monkeypatch.setattr(telemetry, "ram_info", lambda: ram_info(meminfo))
 
     response = status_client.get("/api/status")
 
@@ -43,7 +43,7 @@ def test_status_reports_available_ram_not_free_or_swap(status_client, tmp_path, 
 
 def test_status_reports_null_if_meminfo_is_unreadable(status_client, tmp_path, monkeypatch):
     missing_meminfo = tmp_path / "meminfo"
-    monkeypatch.setattr(api, "ram_info", lambda: ram_info(missing_meminfo))
+    monkeypatch.setattr(telemetry, "ram_info", lambda: ram_info(missing_meminfo))
 
     response = status_client.get("/api/status")
 

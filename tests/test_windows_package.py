@@ -398,7 +398,7 @@ def audit_engine_modules(port, directory, system):
     paths = modules(rows[0].pid, directory, system)
     assert listeners_on(port) == rows
     local = {name for name, path, _ in paths if path.parent == directory}
-    expected = {'llama-server.exe', 'llama-server-impl.dll', 'ggml.dll', 'ggml-base.dll', 'llama.dll', 'libomp.dll'}
+    expected = {'llama-server.exe', 'llama-server-impl.dll', 'ggml.dll', 'ggml-base.dll', 'llama.dll', 'libomp.dll', 'mtmd.dll'}
     assert expected <= local, (ascii(str(directory)), ascii(paths))
     assert any(name.startswith('ggml-cpu-') for name in local), ascii(paths)
     vc = {'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'}
@@ -553,12 +553,14 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             dash = lab.ready(child)
             assert setup_asset(dash)['state'] == 'verified'
             workspace = import_request(dash, imported[0], alias='Installed CPU', port=_private_port())
+            workspace['options'].update(temperature=0, top_k=22, cache_k='f16')
             workspace_presets = f"/api/presets/{workspace['model_id']}"
             gpu_options = {**workspace['options'], 'gpu_layers': 'all'}
             saved_gpu = dash.json(workspace_presets, {'name': 'Retained Vulkan preset', 'options': gpu_options})['preset']
             before, started = review_start(dash, workspace)
             running = wait_ready(dash, workspace['options']['port'])
             assert running['run_id'] == started['run_id'] and running['mode'] == 'cpu'
+            assert running['configuration']['options']['top_k'] == 22 and '--temp' in before['argv']
             audit_engine_modules(running['port'], Path(before['working_directory']), lab.system)
             real_completion(dash, running)
             next_model = import_request(dash, imported[1], alias='Installed CPU second', port=_private_port())
@@ -606,6 +608,40 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
                   f"{old[1]['source_revision']} -> {expected[1]['source_revision']}")
         else:
             print('Two-source upgrade not exercised: no prior installer was provided.')
+    finally:
+        current = registration()
+        if current and current[0] == lab.install:
+            lab.remove()
+
+
+def test_fresh_candidate_profile_and_served_ui(tmp_path):
+    # Run after the two-source upgrade: a fresh profile and installation path,
+    # not a fresh Windows account. Never reset the persistent downgrade floor.
+    setup = Path(os.environ['LMDASH_WINDOWS_SETUP']).resolve(strict=True)
+    expected = manifest_for(setup)
+    lab = settle_upgrade_context(Rehearsal(tmp_path.resolve(strict=True)))
+    try:
+        lab.apply(setup)
+        lab.check_registered()
+        ui = lab.check_payload(expected)
+        assert not lab.profile.exists()
+        with lab.launch() as child:
+            dash = lab.ready(child)
+            lab.check_served(ui, child)
+            assert not dash.json('/api/library')['models']
+            assert dash.json('/api/status')['run']['state'] == 'idle'
+            assert dash.json('/api/setup/status')['workspace']['cpu']['state'] == 'missing'
+            model = dash.json('/api/library/add', {'path': str(_gguf(tmp_path / 'Fresh λ.gguf'))})['model']
+            route = '/api/presets/' + model['id']
+            options = dict(alias='Fresh λ', context=2048, gpu_layers='3', temperature=0, top_k=22)
+            saved = dash.json(route, {'name': 'Fresh custom', 'options': options})['preset']
+            assert all(saved['options'][key] == value for key, value in options.items())
+            lab.quit(child)
+        with lab.launch() as child:
+            dash = lab.ready(child)
+            assert saved in dash.json(route)['presets']
+            assert dash.json('/api/status')['run']['state'] == 'idle'
+            lab.quit(child)
     finally:
         current = registration()
         if current and current[0] == lab.install:

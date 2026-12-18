@@ -12,6 +12,12 @@ datas.extend([
 ])
 datas += copy_metadata('opentelemetry-api')
 
+excluded = {
+    'lmdash.__main__', 'lmdash._legacy_higgs', 'lmdash._listener_metadata', 'lmdash.install_user',
+    'lmdash.locks', 'lmdash.package_desktop', 'lmdash.runs', 'lmdash.services',
+    'lmdash.setup', 'lmdash.setup_dashboard', 'lmdash.supervisor',
+    'lmdash.telemetry', 'fcntl',
+}
 analysis = Analysis(
     [str(Path(SPECPATH) / 'launcher.py')],
     pathex=[str(root)],
@@ -25,13 +31,18 @@ analysis = Analysis(
         'anyio._backends._asyncio',
         'opentelemetry.context.contextvars_context',
     ],
-    excludes=[
-        'lmdash.__main__', 'lmdash._legacy_higgs', 'lmdash._listener_metadata', 'lmdash.install_user',
-        'lmdash.locks', 'lmdash.package_desktop', 'lmdash.runs', 'lmdash.services',
-        'lmdash.setup', 'lmdash.setup_dashboard', 'lmdash.supervisor',
-        'pip', 'pkg_resources', 'setuptools', 'pytest', 'tkinter',
-    ],
+    excludes=[*excluded, 'pip', 'pkg_resources', 'setuptools', 'pytest', 'tkinter'],
 )
+# Verify the resolved module graph, not only the configured exclusions.
+modules = {name for name, _, _ in analysis.pure}
+required = {
+    'lmdash.integration_metadata', 'lmdash.windows_runtime', 'lmdash.windows_profile', 'lmdash.windows_tray',
+    'lmdash.windows_process', 'lmdash.windows_vulkan', 'lmdash.windows_starter_assets', 'lmdash.windows_workspace_assets',
+    'lmdash.windows_telemetry', 'lmdash.windows_observation', 'lmdash.windows_services',
+    'lmdash.windows_maya', 'lmdash.windows_strata',
+}
+if required - modules or excluded & modules:
+    raise ValueError(f'Unexpected frozen modules: missing {sorted(required - modules)}, forbidden {sorted(excluded & modules)}')
 pyz = PYZ(analysis.pure)
 exe = EXE(
     pyz, analysis.scripts, [],

@@ -12,7 +12,7 @@ on:
         type: boolean
         default: false
       previous_run_id:
-        description: 'Optional rehearsal baseline run ID (default: published v0.1.1-beta.1)'
+        description: 'Optional rehearsal baseline run ID (default: pinned prior beta)'
         type: string
       previous_attempt:
         description: 'Exact attempt of that earlier run (required with previous_run_id)'
@@ -150,15 +150,31 @@ jobs:
       - name: Fetch the pinned public beta for the default upgrade baseline
         if: steps.previous.outputs.name == ''
         run: |
-          $sha = 'c13586b59592ccba479fcd508d1cf78876728a2e'
+          # Same-version branch pilots sort below published tags. Keep the
+          # starter-era baseline only for these lower-sequence rehearsals.
+          $version = .\.venv\Scripts\python.exe -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:GITHUB_REF_TYPE -ceq 'tag' -or [version]$version -gt [version]'0.1.2') {
+            $sha = '4cd573c4b00cf59e1b0ecbbfbdc5a41c241afaab'
+            $tag = 'v0.1.2-beta.1'
+            $run = '48245344689'
+            $assets = @{
+              'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe' = 'f8019d9943529e9d6a4dc0f0f6d36cc7b8535a1edb970ab6c88b7bca2747f11c'
+              'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe.manifest.json' = '6866694ff8f123cdcc72036a89533daa610bb1b341bb79cd9594d5a3b1889482'
+              'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe.sha256' = '8c171dbff4db4c09e5d5320331e9862f848230661126acf627e60bc1fb405331'
+            }
+          } else {
+            $run = '47970403842'
+            $sha = 'c13586b59592ccba479fcd508d1cf78876728a2e'
+            $tag = 'v0.1.1-beta.1'
+            $assets = @{
+              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe' = '2582258515f47f2f45acc4bfe7fa09cf39a4eafc414624341cd7fc1957495775'
+              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.manifest.json' = '40e63f90c32cba1511378ec03133c24492c0a7b1b7e52192c542b17ddb2e6834'
+              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.sha256' = '4646c6a68ac429cd9e68a2c41b09ef4487ace704f62bda3f85efedb0d7875a50'
+            }
+          }
           git merge-base --is-ancestor $sha HEAD
           if ($LASTEXITCODE -ne 0) { throw 'The pinned beta must be an ancestor of this candidate.' }
-          $tag = 'v0.1.1-beta.1'
-          $assets = @{
-            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe' = '2582258515f47f2f45acc4bfe7fa09cf39a4eafc414624341cd7fc1957495775'
-            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.manifest.json' = '40e63f90c32cba1511378ec03133c24492c0a7b1b7e52192c542b17ddb2e6834'
-            'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.sha256' = '4646c6a68ac429cd9e68a2c41b09ef4487ace704f62bda3f85efedb0d7875a50'
-          }
           $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\lmdash-previous"
           foreach ($name in $assets.Keys) {
             $file = Join-Path $dir.FullName $name
@@ -169,7 +185,7 @@ jobs:
           }
           "LMDASH_BASELINE_SHA=$sha" >> $env:GITHUB_ENV
           "LMDASH_BASELINE_TAG=$tag" >> $env:GITHUB_ENV
-          'LMDASH_BASELINE_RUN=47970403842' >> $env:GITHUB_ENV
+          "LMDASH_BASELINE_RUN=$run" >> $env:GITHUB_ENV
           'LMDASH_BASELINE_ATTEMPT=1' >> $env:GITHUB_ENV
       - name: Recheck frontend provenance and build the unsigned installer
         if: needs.frontend.outputs.sign != 'true'
@@ -275,11 +291,24 @@ jobs:
           }
           $env:LMDASH_WINDOWS_EXPECT_NO_VULKAN_DEVICE = '1'
           $junit = Join-Path $env:RUNNER_TEMP 'windows-exact-installer.xml'
-          .\.venv\Scripts\python.exe -m pytest -q -ra -s --junitxml="$junit" tests/test_windows_builder.py tests/test_windows_launcher.py tests/test_windows_package.py
+          .\.venv\Scripts\python.exe -m pytest -q -ra -s --junitxml="$junit" tests/test_windows_builder.py tests/test_windows_launcher.py tests/test_windows_package.py tests/test_windows_workspace_gpu.py tests/test_windows_telemetry.py tests/test_windows_observation.py tests/test_windows_integrations.py tests/test_windows_strata.py tests/test_windows_maya.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           [xml]$results = Get-Content -LiteralPath $junit -Raw
-          $exact = @(Select-Xml -Xml $results -XPath "//testcase[@name='test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu' and not(skipped or failure or error)]")
-          if ($exact.Count -ne 1) { throw 'Required exact Windows installer result missing.' }
+          $required = @(
+            'test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu',
+            'test_fresh_candidate_profile_and_served_ui',
+            'test_windows_frozen_workspace_inventory',
+            'test_all_workspace_overrides_and_reset_match_basic_adapter',
+            'test_native_memory',
+            'test_native_identified_python_service_checks_both_socket_ends',
+            'test_native_portable_job_stop_and_quit',
+            'test_native_strata_private_snapshot',
+            'test_windows_maya_blocked_before_dispatch'
+          )
+          foreach ($name in $required) {
+            $exact = @(Select-Xml -Xml $results -XPath "//testcase[@name='$name' and not(skipped or failure or error)]")
+            if ($exact.Count -ne 1) { throw "Required Windows installer result missing: $name" }
+          }
           $null = Get-CheckedSetup "$env:RUNNER_TEMP\lmdash-windows" $env:COMMIT $env:GITHUB_RUN_ID $env:GITHUB_RUN_ATTEMPT $env:RELEASE_TAG $signed
           $after = @(Get-Inventory)
           if (($before -join "`n") -cne ($after -join "`n")) { throw 'Smoke-tested asset bytes changed.' }

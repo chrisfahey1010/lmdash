@@ -22,3 +22,7 @@
   .common-fields .unit-input span{right:.55rem}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+
+@media(max-width:480px){
+  .field-grid.common-fields{grid-template-columns:minmax(0,1fr)}
+}

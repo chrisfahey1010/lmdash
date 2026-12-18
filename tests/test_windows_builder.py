@@ -311,6 +311,50 @@ def test_installer_is_app_only_with_shared_package_gate_and_scoped_replacement()
     ]
 
 
+def test_native_workflows_require_advanced_results():
+    workflows = ROOT / '.github/workflows'
+    source = (workflows / 'windows-source-smoke.yml').read_text(encoding='utf-8')
+    release = (workflows / 'release-windows.yml').read_text(encoding='utf-8')
+    for job in (source, release):
+        assert 'tests/test_windows_workspace_gpu.py' in job
+        assert "'test_all_workspace_overrides_and_reset_match_basic_adapter'" in job
+        assert 'not(skipped or failure or error)' in job
+    for name in ('test_windows_workspace_browser_submission', 'test_workspace_trace_binds_native_submission_to_listener',
+                 'test_native_imported_cpu_workspace_browser_switch_restore_stop'):
+        assert f"'{name}'" in source
+    for name in ('test_windows_frozen_workspace_inventory', 'test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu',
+                 'test_fresh_candidate_profile_and_served_ui'):
+        assert f"'{name}'" in release
+    assert 'v0.1.2-beta.1' in release and '4cd573c4b00cf59e1b0ecbbfbdc5a41c241afaab' in release
+
+
+def test_windows_frozen_workspace_inventory(monkeypatch):
+    # Execute the real spec against a controlled Analysis result, without installing PyInstaller.
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    recipe = ROOT / 'packaging/windows/LMDash.spec'
+    modules = {f'lmdash.{p.stem}' for p in (ROOT / 'lmdash').glob('windows_*.py')}
+    modules.add('lmdash.integration_metadata')
+    monkeypatch.setitem(sys.modules, 'PyInstaller.utils.hooks', SimpleNamespace(copy_metadata=lambda name: []))
+
+    def freeze(names):
+        def analysis(*args, **kwargs):
+            assert not modules.intersection(kwargs['excludes'])
+            return SimpleNamespace(pure=[(name, '', 'PYMODULE') for name in names], scripts=[], binaries=[], datas=[])
+        runpy.run_path(str(recipe), init_globals=dict(SPECPATH=str(recipe.parent), Analysis=analysis,
+                        PYZ=list, EXE=lambda *a, **k: None, COLLECT=lambda *a, **k: None))
+
+    freeze(modules)
+    for name in modules:
+        with pytest.raises(ValueError, match='frozen'):
+            freeze(modules - {name})
+    for name in ('lmdash.supervisor', 'lmdash.runs', 'lmdash.services', 'fcntl'):
+        with pytest.raises(ValueError, match='frozen'):
+            freeze(modules | {name})
+
+
 def test_freeze_recipe_builds_one_directory_without_optional_runtimes():
     recipe = ROOT / 'packaging/windows/LMDash.spec'
     assert recipe.is_file(), 'PyInstaller recipe missing'

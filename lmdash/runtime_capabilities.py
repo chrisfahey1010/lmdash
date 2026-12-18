@@ -8,7 +8,7 @@ StarterAssetId = Literal['llama-cpu', 'qwen-cpu']
 
 class Feature(TypedDict):
     available: bool
-    reason: Literal['windows_boot_only'] | None
+    reason: Literal['native_runtime_required', 'linux_only', 'observe_only'] | None
     detail: str | None
 
 

@@ -36,6 +36,32 @@ def _child(tmp_path, code):
     return str(PYTHON), "-I", str(script)
 
 
+def test_workspace_trace_binds_native_submission_to_listener(tmp_path):
+    from windows_submission import trace_submissions, assert_submitted
+
+    argv = [r'C:\Lab λ\llama-server.exe', '-m', r'C:\Models\test file.gguf', '--port', '12567']
+    cwd = r'C:\Lab λ'
+    receipt = {'argv': argv, 'working_directory': cwd}
+    trace = tmp_path / 'private.jsonl'
+    info = win._ProcessInfo()
+
+    def create(image, command, *args):
+        command.value = ''  # CreateProcessW may overwrite the command buffer.
+        info.pid = 42
+        return 1
+
+    api = SimpleNamespace(CreateProcessW=create)
+    trace_submissions(api, trace)
+    buffer = C.create_unicode_buffer(subprocess.list2cmdline(argv))
+    assert api.CreateProcessW(argv[0], buffer, None, None, True, 0, None, cwd, None, C.byref(info)) == 1
+    assert_submitted(trace, receipt, 42)
+    for wrong in ({'argv': argv[:-1]}, {'working_directory': r'C:\Other'}):
+        with pytest.raises(AssertionError):
+            assert_submitted(trace, receipt | wrong, 42)
+    with pytest.raises(AssertionError):
+        assert_submitted(trace, receipt, 43)
+
+
 def test_command_has_explicit_image_and_literal_crt_argv():
     argv = (r"C:\engine 雪\llama-server.exe", "", "a b", "A&B|<>^!%PATH%$HOME", 'a"b', "end \\")
     image, command, cwd = win._command(argv, Path(r"C:\engine 雪"))
@@ -191,7 +217,8 @@ raise SystemExit(7)
     try:
         _eventually(lambda: child.exit_code() == 7)
         child.stop()
-        assert child.startup_lines() == child.log_lines() == [
+        assert child.startup_lines() == [*child.log_lines(), 'Incomplete startup evidence']
+        assert child.log_lines() == [
             "ggml_vulkan: Found 1 Vulkan devices:",
             "llama_prepare_model_devices: using device Vulkan0 (Fixture \ufffd) (unknown id) - 4096 MiB free",
             "load_tensors: offloaded 9/9 layers to GPU",
@@ -564,7 +591,7 @@ def test_launch_drains_high_output_and_keeps_private_text_out(monkeypatch):
         child = win.launch((r"C:\engine\a.exe",), Path(r"C:\engine"))
         try:
             writer.sendall(first)
-            _eventually(lambda: child.startup_lines() == vulkan)
+            _eventually(lambda: child.startup_lines() == [*vulkan, 'Model loaded'])
             writer.sendall(b"srv   log_server_r: request: PRIVATE-PROMPT\ncontinuation PRIVATE-PROMPT\n"
                            b'srv  operator(): got exception: {"message":"PRIVATE-PROMPT"}\n')
             writer.sendall(b"x" * (32 * 1024) + vulkan[2].encode() + b"\n")
@@ -581,7 +608,7 @@ def test_launch_drains_high_output_and_keeps_private_text_out(monkeypatch):
             tail = child.log_lines()
             assert tail[-1] == final and 1 < len(tail) <= 200
             assert vulkan[2] not in tail
-            assert child.startup_lines() == vulkan
+            assert child.startup_lines() == [*vulkan, 'Model loaded']
             tail.clear()
             assert child.log_lines()[-1] == final
         finally:
@@ -711,9 +738,9 @@ def test_b12359_startup_capture_proves_offload_and_keeps_driver_failures():
     output = win._RunOutput(None, None)
     for line in actual:
         output._record((line + '\r').encode())
-    assert hardware_offload(output.snapshot(startup=True), device) == 'full'
+    assert hardware_offload(output.snapshot(startup=True), device).state == 'verified'
     output._record(b'ggml_vulkan: device lost on Vulkan0')
-    assert hardware_offload(output.snapshot(startup=True), device) == 'invalid'
+    assert hardware_offload(output.snapshot(startup=True), device).state == 'invalid'
 
 
 def test_b12359_vulkan_exception_is_retained_without_freeform_payload():
@@ -723,7 +750,7 @@ def test_b12359_vulkan_exception_is_retained_without_freeform_payload():
     output._record(b'  what():  vk::Device::allocateMemory: ErrorOutOfDeviceMemory')
     output._record(b'  what():  request error with PRIVATE-PROMPT and VK_ERROR_DEVICE_LOST')
     assert output.snapshot() == ['Vulkan startup error: ErrorOutOfDeviceMemory']
-    assert hardware_offload(output.snapshot(startup=True), VulkanDevice('Vulkan0', 'Radeon test', 4096)) == 'invalid'
+    assert hardware_offload(output.snapshot(startup=True), VulkanDevice('Vulkan0', 'Radeon test', 4096)).state == 'invalid'
 
 
 def test_stop_timeout_keeps_authority_for_retry(monkeypatch):
@@ -787,3 +814,43 @@ def test_native_probe_timeout_cleans_up_job(tmp_path):
     with pytest.raises(TimeoutError):
         win.probe(argv, PYTHON.parent, timeout=0.1)
     assert time.monotonic() - start < 10
+
+@pytest.mark.parametrize('message', ['speculative decoding not supported by this context',
+                                     'failed to initialize speculative decoding context: PRIVATE',
+                                     'failed to create MTP context'])
+def test_speculation_failure_is_retained_without_raw_message(message):
+    output = win._RunOutput(None, None)
+    output._record(('srv    load_model: ' + message).encode())
+    output._record(b'srv    main: model loaded')
+    output._record(b'srv    load_model: failed to create MTP context')
+    assert output.snapshot(startup=True) == ['MTP startup error', 'Model loaded']
+    assert 'PRIVATE' not in str(output.snapshot())
+
+def test_truncated_placement_evidence_cannot_hide_an_mtp_failure():
+    output = win._RunOutput(None, None)
+    for _ in range(win._STARTUP_LINES):
+        output._record(b'ggml_vulkan: loaded')
+    output._record(b'srv    load_model: failed to create MTP context')
+    assert 'Incomplete startup evidence' in output.snapshot(startup=True)
+
+
+def test_loader_diagnostic_drops_raw_exception_and_late_text():
+    output = win._RunOutput(None, None)
+    output._record(b'llama_model_load_from_file_impl: error loading model: PRIVATE TEXT')
+    output._record(b'srv  server_run_i: model loaded')
+    output._record(b'ggml_vulkan: PRIVATE TEXT')
+    assert 'PRIVATE' not in str(output.snapshot()) and 'error loading model' in str(output.snapshot())
+
+
+def test_windows_startup_never_keeps_paths_or_freeform_backend_errors():
+    output = win._RunOutput(None, None)
+    for message in (b'load_backend: loaded CPU backend from PRIVATE',
+                    b'load_backend: loaded Vulkan backend from PRIVATE',
+                    b"srv    load_model: loading model 'PRIVATE'",
+                    b"srv    load_model: failed to load model, 'PRIVATE'",
+                    b'ggml_vulkan: VK_ERROR_DEVICE_LOST: PRIVATE'):
+        output._record(message)
+    for startup in (False, True):
+        lines = output.snapshot(startup=startup)
+        assert 'PRIVATE' not in str(lines)
+        assert 'failed to load model' in str(lines) and 'VK_ERROR_DEVICE_LOST' in str(lines)

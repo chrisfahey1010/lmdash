@@ -180,6 +180,41 @@ Save the reviewed private JSON `PAIRED_RECORD` only from executed evidence:
   startup and PID-attributed activity. Except for `artifact_digest`, all
   SHA-256 fields use bare lowercase hex.
 
+### Advanced workspace evidence
+
+Each platform needs a separate `advanced` object alongside `modes`. Do not
+add a fourth mode, replace a full run with Custom, or reuse source-smoke
+results. Both inventory selection and release readback check this section.
+A missing, skipped, failed or mismatched case blocks the pair.
+
+Use exactly `workspace_cpu` and `workspace_gpu` as keys. For each, record
+the matching mode’s `kind`, `source`, `result`, `tester`, `os_build`, `tag`,
+`source_revision`, `run_id`, `run_attempt`, `artifact_digest`, `installer_sha256`,
+`engine_build` and `engine_sha256`. For GPU also match `backend`, `device` and
+`driver`. Add `screenshot` (a private reference to the expanded, redacted
+workspace), `model_sha256` (one of the two imports, the same across all four
+walkthroughs), and `mtp_sha256`, `projector_sha256`, `effort_sha256` from the
+[reviewed fixture table](docs/windows-parity.md#e--qualification). Rehash
+local bytes before testing. A substitute requires review and a pin change.
+
+The final field is `cases`. Each entry requires `result: "passed"`,
+`completion: true`, `cleanup: true`, a nonblank `evidence` reference to the
+actual positive run and negative controls, and exactly the facts below.
+Flags must be JSON `true`; counts are integers, not strings or booleans.
+Cases inherit one identity; do not nest overrides. Retain the full logs
+privately, not raw prompts or personal screenshots in Git.
+
+| Case | Required additional fields and observations |
+|---|---|
+| `preset` | `restart`, `upgrade`, `save_without_switch`: read back the ID and all options; only confirmed Switch changes the run. |
+| `settings` | `argv`, `effective_settings`: compare literal invocation, caches, actual context and observable sampling and limits. |
+| `recovery` | `restore`, `foreign_untouched`: stale review, replaced file/device, occupied port, failed replacement and settled Restore. |
+| `mtp` | Positive `draft_tokens`, `off_draft_tokens: 0`, `no_tensor_denied`, `unverified_denied`. Check the guided starter separately. |
+| `effort` | `default_applied`, `client_override`: compare template behavior with omitted and explicit request effort. |
+| `vision` | `distinct_images`, `detached_rejected`: interpret two different inline images; repeat without the projector and check text still works. |
+| `mtp_vision` | Positive `draft_tokens` and `image_correct` in the same run. |
+| `custom` (GPU only) | `requested_layers` (1–9999) equals `offloaded_layers`, strictly below `total_layers` from this import’s full proof. Positive `model_buffer_bytes`, `owned_process_activity`, `runtime_label` and nonblank `gpu_evidence` for the selected device, startup and PID. |
+
 Review the raw records and authenticated Actions metadata before using the
 guard. It checks coherence and exact retained bytes, not whether an authored
 record is truthful or a device really executed inference. Retain this evidence
@@ -366,6 +401,8 @@ that platform's previous verified pointer (or disable it) and mark the paired
 milestone incomplete. Fix via a new reviewed tag, never by replacing assets.
 
 ## 5. Sign and qualify Windows 11 x64
+
+The [Windows parity record](docs/windows-parity.md) describes a source preview, not qualification of any installer. Require separate native evidence for each new claim against the exact installed bytes, including the [additional pilot checks](docs/windows-installer-pilot.md#source-changes-are-not-installer-results). Fixture or hosted results do not substitute for desktop tests. Keep the paired starter, imported CPU and full GPU requirements; a Custom layer result cannot replace full offload.
 
 ### Rehearse first; provision signing only after approval
 

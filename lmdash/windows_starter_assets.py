@@ -491,23 +491,72 @@ class _WindowsAssetStore(shared.StarterAssets, ABC):
             self._download_into(payload.write, asset, budget)
             budget.check()
             payload.seek(0)
-            with ExitStack() as stack, ntfs._private_descriptor(root.sid, directory=True) as acl:
-                directory = root.directory(stack, temporary, disposition=ntfs._CREATE, descriptor=acl,
-                                           access=ntfs._DELETE, share=0)
-                stage = _Stage(directory)
-                published = False
+            with self._stage_engine(root, temporary, name, budget) as stage:
                 try:
-                    try:
-                        self._extract_zip(payload, stage.file, budget)
-                    except BadZipFile as exc:
-                        raise shared._Rejected('The pinned Windows engine archive could not be read.') from exc
-                    with self._lock:
-                        budget.check()
-                        _rename_sibling(directory.handle, name)
-                    published = True
-                finally:
-                    if not published:
-                        stage.discard()
+                    self._extract_zip(payload, stage.file, budget)
+                except BadZipFile as exc:
+                    raise shared._Rejected('The pinned Windows engine archive could not be read.') from exc
+
+    @contextmanager
+    def _stage_engine(self, root, temporary, name, budget):
+        with ExitStack() as stack, ntfs._private_descriptor(root.sid, directory=True) as acl:
+            directory = root.directory(stack, temporary, disposition=ntfs._CREATE, descriptor=acl,
+                                       access=ntfs._DELETE, share=0)
+            stage = _Stage(directory)
+            published = False
+            try:
+                yield stage
+                with self._lock:
+                    budget.check()
+                    if self._shutting_down:
+                        raise RuntimeError('LMDash is quitting.')
+                    _rename_sibling(directory.handle, name)
+                published = True
+            finally:
+                if not published:
+                    stage.discard()
+
+    def local_engine(self, path, review_id):
+        """Import only pinned bytes; never execute or load DLLs from the supplied path."""
+        files = self._engine_files()
+        budget = shared._Budget(monotonic() + 30, Event())
+        with ExitStack() as held:
+            source = held.enter_context(ntfs.hold_local_directory(path))
+            identities = []
+            for name, (size, digest) in files.items():
+                try:
+                    file = held.enter_context(ntfs.hold_local_file(source / name))
+                    info = file.stat()
+                    with file.open('rb') as stream:
+                        if not _hash_copy(stream.read, size, digest, budget):
+                            raise ValueError(f'{name} does not match {self._engine_dir}.')
+                except OSError as exc:
+                    raise ValueError(f'Cannot verify {name}. Choose an extracted {self._engine_dir} folder.') from exc
+                identities.append((name, digest, info.st_dev, info.st_ino, info.st_mtime_ns))
+            key = sha256(repr((str(source), str(self.engine_path), identities)).encode()).hexdigest()
+            if review_id is not None:
+                if review_id != key:
+                    raise RuntimeError('The installation changed. Review it again.')
+                with self._lock:
+                    if self._shutting_down or self._job and self._job['state'] in ('downloading', 'cancelling'):
+                        raise RuntimeError('Engine cache is busy. Retry after the download finishes.')
+                try:
+                    # Replaying an approved import is a no-op only for an intact cache.
+                    self.verify_engine(budget)
+                except FileNotFoundError:
+                    self._copy_local_engine(source, files, budget)
+                    self.verify_engine(budget)
+            return {'directory': str(source), 'build': self._engine_dir, 'files': list(files), 'review_id': key}
+
+    def _copy_local_engine(self, source, files, budget):
+        with self._root(create=True) as root:
+            with self._stage_engine(root, self._stage_name(), self._engine_dir, budget) as stage:
+                for name, (size, digest) in files.items():
+                    with (source / name).open('rb') as stream, stage.file(name) as out:
+                        if not _hash_copy(stream.read, size, digest, budget, out.write):
+                            raise RuntimeError('Installation changed during import.')
+                with stage.file('LICENSE') as out:
+                    out.write(_MIT_LICENSE)
 
 
 class WindowsStarterAssets(_WindowsAssetStore):

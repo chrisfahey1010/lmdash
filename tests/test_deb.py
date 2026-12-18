@@ -238,6 +238,8 @@ def test_deb_contains_only_release_files_and_locked_runtime(builder, tmp_path, m
         'lmdash/_legacy_higgs.py', 'lmdash/windows_profile.py', 'lmdash/windows_runtime.py',
         'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py', 'lmdash/windows_tray.py',
         'lmdash/windows_vulkan.py', 'lmdash/windows_workspace_assets.py',
+        'lmdash/windows_maya.py', 'lmdash/windows_strata.py',
+        'lmdash/windows_observation.py', 'lmdash/windows_telemetry.py', 'lmdash/windows_services.py',
     }
     release |= {'bootstrap.py', 'web/dist/index.html', 'web/dist/mark.svg',
                 'web/dist/assets/index-abcDEF01.js', 'web/dist/assets/index-abcDEF02.css'}

@@ -9,10 +9,10 @@ const integrations={
 export type IntegrationId=keyof typeof integrations;
 export type IntegrationTarget={id:IntegrationId;port:number};
 export function isIntegrationId(id:string):id is IntegrationId{return Object.hasOwn(integrations,id);}
-type Props={target?:IntegrationTarget;services:Service[];statusIssue:string;refreshStatus:()=>Promise<Service[]>;onClose:()=>void};
-type Request='test'|'connect';
+type Props={windows:boolean;target?:IntegrationTarget;services:Service[];statusIssue:string;refreshStatus:()=>Promise<Service[]>;onClose:()=>void};
+type Request='test'|'connect'|'disconnect';
 
-export default function OptionalIntegrations({target,services,statusIssue,refreshStatus,onClose}:Props){
+export default function OptionalIntegrations({windows,target,services,statusIssue,refreshStatus,onClose}:Props){
   const title=useRef<HTMLHeadingElement>(null),active=useRef(false);
   const [id,setId]=useState(target?.id??'comfyui');
   const [entered,setEntered]=useState(target?String(target.port):undefined),[busy,setBusy]=useState<Request|null>(null);
@@ -24,6 +24,7 @@ export default function OptionalIntegrations({target,services,statusIssue,refres
   const replacementIssue=current?.mode==='managed'?'This integration is already managed. See its status in Integrations.':
     current&&current.mode===undefined?'An existing legacy integration cannot be replaced with an observe-only connection. See its status in Integrations.':'';
   const canConnect=valid&&testedPort===port&&!alreadySaved&&!saved&&!replacementIssue;
+  const staleCheck=windows&&(saved||alreadySaved&&testedPort===port)&&(!alreadySaved||current?.state!=='running');
   useLayoutEffect(()=>{
     active.current=true;title.current?.focus();
     return()=>{active.current=false;};
@@ -33,14 +34,26 @@ export default function OptionalIntegrations({target,services,statusIssue,refres
     if(busy||statusIssue||!valid||(action==='connect'&&!canConnect))return;
     setEntered(value);setBusy(action);clearResult();
     try{
+      if(action==='disconnect'){
+        if(!windows||!alreadySaved)return;
+        await api(`/setup/integrations/${id}/disconnect`,{port});
+        if(!active.current)return;
+        const rows=await refreshStatus();
+        if(active.current){
+          if(rows.some(r=>r.id===id&&r.port===port))throw new Error('Disconnect not confirmed.');
+          setResult('Disconnected. The service was not stopped.');
+        }
+        return;
+      }
       const row=await api<Service>(`/setup/integrations/${id}/${action}`,{port});
       if(!active.current)return;
+      if(windows&&(row.id!==id||row.port!==port))throw new Error('Unexpected integration or port.');
       const reachable=row.id===id&&(row.port===undefined||row.port===port)&&row.state==='running'&&row.mode==='observed';
       if(action==='connect'&&reachable){
         const updated=await refreshStatus();
         if(!active.current)return;
         if(!updated.some(row=>row.id===id&&row.port===port&&row.mode==='observed'))throw new Error('Could not verify the saved connection.');
-        setSaved(true);setResult('Connected (observe-only).');
+        setSaved(true);setResult(windows?'Saved (observe-only) · Last check succeeded.':'Connected (observe-only).');
       }else{
         if(action==='test'&&alreadySaved)await refreshStatus();
         if(!active.current)return;
@@ -66,9 +79,10 @@ export default function OptionalIntegrations({target,services,statusIssue,refres
       <div className="setup-actions">
         <button aria-disabled={!!busy||!!statusIssue||!valid}>Test connection</button>
         <button className="primary" type="button" aria-disabled={!!busy||!!statusIssue||!canConnect} onClick={()=>void request('connect')}>Connect (observe-only)</button>
+        {windows&&alreadySaved&&<button type="button" disabled={!!busy||!!statusIssue} onClick={()=>void request('disconnect')}>Disconnect {service.name}</button>}
         <button type="button" aria-disabled={!!busy} onClick={()=>{if(!busy)onClose();}}>{saved||alreadySaved||replacementIssue?'Done':'Skip integrations'}</button>
       </div>
     </form>
-    <p className="setup-result" role="status">{busy==='test'?'Checking read-only service information…':busy==='connect'?'Checking and saving the port…':statusIssue?[statusIssue,replacementIssue].filter(Boolean).join(' '):result||replacementIssue}</p>
+    <p className="setup-result" role="status">{busy==='disconnect'?'Removing saved port…':busy==='test'?'Checking read-only service information…':busy==='connect'?'Checking and saving the port…':statusIssue?[statusIssue,replacementIssue].filter(Boolean).join(' '):staleCheck?'Recheck this saved connection. The current listener is unverified.':result||replacementIssue}</p>
   </section>;
 }
