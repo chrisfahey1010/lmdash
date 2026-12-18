@@ -8,12 +8,12 @@ export const stops=[
 export type WorkspacePane=typeof stops[number]['pane'];
 const previewCopy={
   library:stops[0],
-  configure:{title:'Preset configuration',detail:'Select a GGUF and save its alias, context length, and port. This preview does not launch models.'},
+  configure:{title:'Launch workspace',detail:'Select a GGUF and save a launch preset. This preview does not launch models.'},
   monitor:{title:'Preview monitor',detail:'Runtime monitoring is not available in this Windows preview.'},
 };
 const windowsCopy={
   library:stops[0],
-  configure:{title:'Launch preview',detail:'Choose CPU or Vulkan, verify the matching engine, and review the exact argument list before launching.'},
+  configure:{title:'Launch workspace',detail:'Set GPU layers under Advanced settings, verify the matching engine, and review the exact argument list before launching.'},
   monitor:{title:'Runtime & logs',detail:'See the managed run above and read its output here. Stop from the active runtime panel.'},
 };
 type TourMode='linux'|'windows-preview'|'windows-workspace';

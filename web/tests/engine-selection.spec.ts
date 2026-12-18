@@ -1,5 +1,5 @@
 import {test,expect} from '@playwright/test';
-import {fixture,small} from './fixture';
+import {active,fixture,small,windowsCapabilities} from './fixture';
 
 const available={available:true,version:'test'};
 
@@ -76,4 +76,111 @@ test('indexes the same native GGUF for a llama.cpp trial without changing the mo
   expect(f.posts.filter(p=>p.url==='/launch')).toEqual([]);
   await page.getByRole('button',{name:'Launch model'}).click();
   await expect.poll(()=>f.posts.find(p=>p.url==='/launch')?.data).toMatchObject({engine:'llama.cpp',model_id:'added'});
+});
+
+
+test('Windows reviews only advertised engines, preserves profile drafts and refuses stale Switch',async({page})=>{
+  const f=await fixture(page);
+  f.run={...active,engine:'llama.cpp'};
+  const profiles=['first','second'].map(profile=>({id:`strata:${profile}`,engine:'strata',profile,revision:profile,name:small.name,available:true}));
+  const entry={id:'exact',name:small.name,targets:{'llama.cpp':[small.id],strata:profiles.map(p=>p.id)}};
+  const capabilities={...windowsCapabilities,model_launch:{available:true,reason:null,detail:null}};
+  await page.route('**/api/status',r=>r.fulfill({json:{capabilities,run:f.run,services:[],gpu:null}}));
+  await page.route('**/api/library',r=>r.fulfill({json:{root:null,engine:f.engine,engines:{'llama.cpp':f.engine,strata:available},models:[small,...profiles],model_entries:[entry]}}));
+  let generation=1;
+  await page.route('**/api/preview',r=>{
+    const {model_id,options}=r.request().postDataJSON();
+    const argv=['C:\\control\\runner.exe','serve','--profile',model_id];
+    return r.fulfill({json:{argv,working_directory:'C:\\control',command_format:'argv',engine:'strata',port:8222,model_name:small.name,
+      settings:{context:8192,kv:'fp16',...options},review_id:`${generation}:${options.revision}:${options.context}`}});
+  });
+  await page.goto('/');
+  const e=page.getByRole('region',{name:'Launch configuration'}),engine=e.getByLabel('Inference engine');
+  await expect(engine.locator('option')).toHaveText(['llama.cpp','Strata']);
+  await e.getByLabel('Context length').fill('4096');
+  await engine.selectOption('strata');
+  await e.getByLabel('Context length').fill('32000');
+  await e.getByLabel('Strata profile').selectOption('strata:second');
+  await expect(e.getByLabel('Context length')).toHaveValue('');
+  await engine.selectOption('llama.cpp');
+  await expect(e.getByLabel('Context length')).toHaveValue('4096');
+  await engine.selectOption('strata');
+  await e.getByLabel('Strata profile').selectOption('strata:first');
+  await expect(e.getByLabel('Context length')).toHaveValue('32000');
+  await expect(e.getByRole('button',{name:'Copy arguments'})).toBeVisible();
+  await expect(e.getByRole('button',{name:'Copy command'})).toHaveCount(0);
+  const open=e.getByRole('button',{name:'Switch model'}),dialog=page.getByRole('dialog');
+  await open.click();
+  await expect(dialog.locator('pre')).toContainText('strata:first');
+  await expect(engine).toBeDisabled();
+  generation++;
+  await dialog.getByRole('button',{name:/switch/i}).click();
+  await expect(page.getByText(/Windows launch review changed/).first()).toBeVisible();
+  expect(f.posts).toEqual([]);
+  await open.click();
+  await dialog.getByRole('button',{name:/switch/i}).click();
+  await expect.poll(()=>f.posts.map(p=>p.data)).toEqual([{model_id:'strata:first',engine:'strata',options:{revision:'first',context:32000},
+    review_id:'2:first:32000',preset_id:null,expected_run_id:active.run_id}]);
+});
+
+
+test('Windows verifies a supported Strata installation only on request, without a GGUF trial',async({page})=>{
+  const f=await fixture(page);
+  const capabilities={...windowsCapabilities,model_launch:{available:true,reason:null,detail:null}};
+  const entry={id:'exact',name:small.name,targets:{'llama.cpp':[small.id]},gguf_path:small.path};
+  const requests:unknown[]=[];
+  await page.route('**/api/status',r=>r.fulfill({json:{capabilities,run:f.run,services:[],gpu:null}}));
+  await page.route('**/api/library',r=>r.fulfill({json:{root:null,engine:f.engine,engines:{'llama.cpp':f.engine,
+    strata:{available:!!requests.length,version:null,can_verify:true}},models:[small],model_entries:[entry]}}));
+  await page.route('**/api/setup/workspace/strata/verify',r=>{
+    requests.push(r.request().postDataJSON());return r.fulfill({json:{capabilities}});
+  });
+  await page.goto('/');
+  await page.getByLabel('Inference engine').selectOption('strata');
+  expect(requests).toEqual([]);
+  await page.getByRole('button',{name:'Verify Strata'}).click({timeout:2000});
+  await expect.poll(()=>requests).toEqual([{}]);
+  await expect(page.getByText(/No prepared Strata profile/)).toBeVisible();
+  await expect(page.getByRole('button',{name:'Check with Strata'})).toHaveCount(0);
+  expect(f.posts.filter(p=>p.url!=='/preview')).toEqual([]);
+});
+
+
+test('Windows can explicitly import approved profiles into an empty library',async({page})=>{
+  const f=await fixture(page);
+  const capabilities={...windowsCapabilities,model_launch:{available:true,reason:null,detail:null}};
+  const requests:string[]=[];
+  await page.route('**/api/status',r=>r.fulfill({json:{capabilities,run:f.run,services:[],gpu:null}}));
+  await page.route('**/api/library',r=>r.fulfill({json:{root:null,engine:f.engine,engines:{'llama.cpp':f.engine,
+    strata:{available:!!requests.length,version:null,can_verify:true}},models:[],model_entries:[]}}));
+  await page.route('**/api/setup/workspace/strata/verify',r=>{
+    requests.push(r.request().method());return r.fulfill({json:{capabilities}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Verify Strata'}).click({timeout:1800});
+  await expect.poll(()=>requests).toEqual(['POST']);
+});
+
+test('Windows cannot reuse a selected profile after it moves to different weights',async({page})=>{
+  const f=await fixture(page);
+  const profiles=['first','second'].map(profile=>({id:`strata:${profile}`,engine:'strata',profile,revision:profile,name:small.name,available:true}));
+  const capabilities={...windowsCapabilities,model_launch:{available:true,reason:null,detail:null}};
+  let moved=false;
+  await page.route('**/api/status',r=>r.fulfill({json:{capabilities,run:f.run,services:[],gpu:null}}));
+  await page.route('**/api/library',r=>{
+    const entry={id:'exact',name:small.name,targets:{'llama.cpp':[small.id],strata:moved?['strata:first']:profiles.map(p=>p.id)}};
+    const other={id:'other',name:'Other weights',targets:{strata:['strata:second']}};
+    return r.fulfill({json:{root:null,engine:f.engine,engines:{'llama.cpp':f.engine,strata:{...available,can_verify:true}},
+      models:[small,...profiles],model_entries:moved?[entry,other]:[entry]}});
+  });
+  await page.route('**/api/setup/workspace/strata/verify',r=>{moved=true;return r.fulfill({json:{capabilities}});});
+  await page.goto('/');
+  const e=page.getByRole('region',{name:'Launch configuration'});
+  await e.getByLabel('Inference engine').selectOption('strata');
+  await e.getByLabel('Strata profile').selectOption('strata:second');
+  await e.getByRole('button',{name:'Verify Strata'}).click();
+  await expect(e.getByLabel('Strata profile').locator('option')).toHaveText(['Choose a prepared profile','first']);
+  await expect(e.getByRole('heading',{name:'Setup required'})).toBeVisible({timeout:1600});
+  await expect(e.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  expect(f.posts.filter(p=>p.url==='/launch')).toEqual([]);
 });

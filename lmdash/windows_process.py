@@ -1,6 +1,6 @@
 """Process authority for verified Windows engines (Windows 11).
 
-Only launch an already verified, private engine directory. This layer does not
+Only launch verified engines or locally authorized service recipes. This layer does not
 verify binaries or authorize runs; it does not adopt processes from history.
 TCP attribution is a bounded Windows table snapshot, not authentication or an
 atomic socket handoff. Check the connected client socket *before* sending bytes.
@@ -176,6 +176,8 @@ class _Win32:
             ("DeleteProcThreadAttributeList", None, _PTR),
             ("CreateProcessW", BOOL, C.c_wchar_p, C.POINTER(C.c_wchar), _PTR, _PTR, BOOL, DWORD,
              _PTR, C.c_wchar_p, C.POINTER(_StartupInfoEx), C.POINTER(_ProcessInfo)),
+            ("OpenProcess", HANDLE, DWORD, BOOL, DWORD),
+            ("QueryFullProcessImageNameW", BOOL, HANDLE, DWORD, C.POINTER(C.c_wchar), C.POINTER(DWORD)),
             ("GetProcessId", DWORD, HANDLE),
             ("GetProcessTimes", BOOL, HANDLE, *(C.POINTER(_FileTime),) * 4),
             ("ResumeThread", DWORD, HANDLE),
@@ -399,6 +401,32 @@ def _owns_listener(rows4, rows6, port, pid):
             and listeners[0].pid == pid and not any(_overlapping_listeners(rows6, socket.AF_INET6, port)))
 
 
+def peer_matches(peer, pid, live):
+    try:
+        if (not live() or peer.family != socket.AF_INET
+                or peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                or peer.proto not in (0, socket.IPPROTO_TCP)):
+            return False
+        client = peer.getsockname()
+        server = peer.getpeername()
+        if (client[0] != _LOOPBACK or server[0] != _LOOPBACK
+                or not _valid_port(client[1]) or not _valid_port(server[1]) or client == server):
+            return False
+        rows4 = [r for r in _tcp_table(socket.AF_INET) if r.local[1] == server[1]]
+        rows6 = [r for r in _tcp_table(socket.AF_INET6) if r.local[1] == server[1]]
+        if not _owns_listener(rows4, rows6, server[1], pid):
+            return False
+        matches = [r for r in rows4 if r.local == server and r.remote == client]
+        if len(matches) != 1 or matches[0].state != _ESTABLISHED or matches[0].pid != pid:
+            return False
+        if any(r.remote[1] == client[1] and str(_mapped(r.local[0])) == server[0]
+               and str(_mapped(r.remote[0])) == client[0] for r in rows6):
+            return False
+        return peer.getsockname() == client and peer.getpeername() == server and live()
+    except OSError:
+        return False
+
+
 def port_available(port: int) -> bool:
     """Check a temporary exclusive bind and metadata without contacting anyone.
 
@@ -452,6 +480,13 @@ _LOG_DIAGNOSTIC = re.compile(
     r"(?:prompt eval|eval|total) time = +[0-9.]+ ms / +[0-9]+ tokens"
     r"(?: \([0-9. ]+ ms per token, +[0-9.]+ tokens per second\))?)"
 )
+_SLOT_CONTEXT = re.compile(
+    r"srv +load_model: initializing, n_slots = 1, n_ctx_slot = ([1-9][0-9]{0,7}), kv_unified = '(?:true|false)'"
+)
+_MTP_FAILURE = re.compile(
+    r"srv +load_model: (?:speculative decoding not supported by this context|failed to create MTP context|"
+    r"failed to initialize speculative decoding context:.*)"
+)
 _MODEL_LOADED = re.compile(r"srv +[A-Za-z_]+: model loaded")
 _VULKAN_EXCEPTION = re.compile(
     r" *what\(\): +vk::[A-Za-z0-9_:]+: (Error(?:OutOfDeviceMemory|OutOfHostMemory|DeviceLost|InitializationFailed))"
@@ -497,6 +532,12 @@ class _RunOutput:
 
     def snapshot(self, *, startup=False) -> list[str]:
         with self._lock:
+            # Read the boundary and diagnostics atomically: a rejection can
+            # still be queued in the pipe when the HTTP endpoint is healthy.
+            if startup and self._model_loaded:
+                return [*self._startup, 'Model loaded']
+            if startup and self._done.is_set():
+                return [*self._startup, 'Incomplete startup evidence']
             return list(self._startup if startup else self._tail)
 
     def _record(self, raw):
@@ -506,13 +547,41 @@ class _RunOutput:
         error = _VULKAN_EXCEPTION.fullmatch(line)
         if error:
             line = f"Vulkan startup error: {error[1]}"
-        evidence = error is not None or _STARTUP_DIAGNOSTIC.fullmatch(line) is not None
+        context = _SLOT_CONTEXT.fullmatch(line)
+        if context:
+            line = f'Slot context: {context[1]}'
+        mtp_error = _MTP_FAILURE.fullmatch(line)
+        if mtp_error:
+            line = 'MTP startup error'
+        evidence = bool(error or context or mtp_error or _STARTUP_DIAGNOSTIC.fullmatch(line))
         if not evidence and not _LOG_DIAGNOSTIC.fullmatch(line):
             return
         with self._lock:
+            if self._model_loaded and not line.startswith('slot '):
+                return
+            if line.startswith('llama_model_load_from_file_impl: error loading model:'):
+                line = 'llama.cpp: error loading model. Check the GGUF and available memory.'
+            elif line.startswith('load_backend:'):
+                line = line.partition(' from ')[0]
+            elif line.startswith('srv ') and "model '" in line:
+                line = line.partition(" '")[0]
+            elif line.startswith('srv ') and 'failed to load model,' in line:
+                line = 'srv load_model: failed to load model'
+            elif line.startswith('ggml_vulkan:') and not re.fullmatch(
+                    r'ggml_vulkan: (?:Found [0-9]+ Vulkan devices:|loaded)', line):
+                from .windows_vulkan import _FATAL
+                if code := re.search(r'VK_ERROR_(?:DEVICE_LOST|OUT_OF_DEVICE_MEMORY|OUT_OF_HOST_MEMORY|INITIALIZATION_FAILED)\b', line):
+                    line = f'Vulkan startup error: {code[0]}'
+                elif _FATAL.search(line):
+                    line = 'Vulkan startup error: device failure'
+                else:
+                    return
             self._tail.append(line)
-            if evidence and not self._model_loaded and len(self._startup) < _STARTUP_LINES:
-                self._startup.append(line)
+            if evidence and not self._model_loaded:
+                if len(self._startup) < _STARTUP_LINES:
+                    self._startup.append(line)
+                else:
+                    self._startup[-1] = 'Incomplete startup evidence'
             if _MODEL_LOADED.fullmatch(line):
                 self._model_loaded = True
 
@@ -635,29 +704,7 @@ class WindowsProcess:
     def owns_connection(self, peer: socket.socket) -> bool:
         """Check the server half of this connected IPv4 loopback *client* socket."""
         with self._lock:
-            try:
-                if (not self._live_identity() or peer.family != socket.AF_INET
-                        or peer.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
-                        or peer.proto not in (0, socket.IPPROTO_TCP)):
-                    return False
-                client = peer.getsockname()
-                server = peer.getpeername()
-                if (client[0] != _LOOPBACK or server[0] != _LOOPBACK
-                        or not _valid_port(client[1]) or not _valid_port(server[1]) or client == server):
-                    return False
-                rows4 = [r for r in _tcp_table(socket.AF_INET) if r.local[1] == server[1]]
-                rows6 = [r for r in _tcp_table(socket.AF_INET6) if r.local[1] == server[1]]
-                if not _owns_listener(rows4, rows6, server[1], self.pid):
-                    return False
-                matches = [r for r in rows4 if r.local == server and r.remote == client]
-                if len(matches) != 1 or matches[0].state != _ESTABLISHED or matches[0].pid != self.pid:
-                    return False
-                if any(r.remote[1] == client[1] and str(_mapped(r.local[0])) == server[0]
-                       and str(_mapped(r.remote[0])) == client[0] for r in rows6):
-                    return False
-                return peer.getsockname() == client and peer.getpeername() == server and self._live_identity()
-            except OSError:
-                return False
+            return peer_matches(peer, self.pid, self._live_identity)
 
     def _close_handles(self):
         # Close Job first so explicit abandonment also requests kill-on-close.

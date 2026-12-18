@@ -417,3 +417,50 @@ def test_native_target_appearing_during_download_is_never_replaced(native_profil
     assert job['state'] == 'failed', job
     assert manager.model_path.read_bytes() == b'other contents'
     assert list(manager.root.iterdir()) == [manager.model_path]
+
+
+def test_offline_import_reviews_only_pinned_files(tmp_path, pair, monkeypatch):
+    from contextlib import nullcontext
+    starter, members, _, _ = pair
+    store = starter.WindowsStarterAssets(tmp_path / 'data')
+    monkeypatch.setattr(starter.ntfs, 'hold_local_directory', nullcontext)
+    monkeypatch.setattr(starter.ntfs, 'hold_local_file', nullcontext)
+    for name, data in members.items():
+        (tmp_path / name).write_bytes(data)
+    (tmp_path / 'untrusted.dll').write_bytes(b'never copy')
+    review = store.local_engine(tmp_path, None)
+    assert set(review['files']) == set(members) - {'llama-bench.exe'}
+    assert not store.root.exists()
+    (tmp_path / 'ggml.dll').write_bytes(b'x' * len(members['ggml.dll']))
+    with pytest.raises(ValueError, match='ggml.dll'):
+        store.local_engine(tmp_path, review['review_id'])
+    assert not store.root.exists()
+
+
+@native
+def test_offline_import_installs_private_reviewed_copy(native_profile, tmp_path, pair):
+    starter, members, _, _ = pair
+    store = starter.WindowsStarterAssets(native_profile.paths.data)
+    for name, data in members.items():
+        (tmp_path / name).write_bytes(data)
+    review = store.local_engine(tmp_path, None)
+    store.local_engine(tmp_path, review['review_id'])
+    signature = store.verify_engine()
+    assert store.local_engine(tmp_path, review['review_id']) == review
+    assert store.verify_engine() == signature and not (store.engine_path.parent / 'llama-bench.exe').exists()
+    assert store.engine_path.read_bytes() == members['llama-server.exe']
+
+
+def test_reapplying_offline_import_verifies_existing_cache_without_replacing_it(tmp_path, monkeypatch, pair):
+    starter, members, _, _ = pair
+    store = starter.WindowsStarterAssets(tmp_path / 'data')
+    monkeypatch.setattr(starter.ntfs, 'hold_local_directory', nullcontext)
+    monkeypatch.setattr(starter.ntfs, 'hold_local_file', nullcontext)
+    for name, data in members.items():
+        (tmp_path / name).write_bytes(data)
+    review = store.local_engine(tmp_path, None)
+    budgets = []
+    monkeypatch.setattr(store, 'verify_engine', lambda budget=None: budgets.append(budget) or ('verified',))
+    monkeypatch.setattr(store, '_root', lambda **kwargs: pytest.fail('must not publish again'))
+    assert store.local_engine(tmp_path, review['review_id']) == review
+    assert len(budgets) == 1 and budgets[0] is not None

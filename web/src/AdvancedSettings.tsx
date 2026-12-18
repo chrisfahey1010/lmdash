@@ -1,4 +1,4 @@
-import {useEffect,useId,useState} from 'react';
+import {useEffect,useId,useState,type ReactNode} from 'react';
 import {RefreshCw} from 'lucide-react';
 import {api,errorText,type Engine,type LlamaModel,type Options,type Preview} from './api';
 import {Alert} from './components';
@@ -11,22 +11,59 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   if(!Number.isInteger(o.port)||Number(o.port)<1||Number(o.port)>65535)return 'Port must be a whole number from 1 to 65535.';
   if(!/^(all|\d+)$/.test(o.gpu_layers))return 'GPU layers must be “all” or a nonnegative whole number.';
   if(o.mtp&&(m.mtp!=='present'||!engine.mtp))return 'This model and engine do not both have confirmed MTP support. Turn MTP off.';
-  if(o.mtp&&(!Number.isInteger(o.draft_max)||Number(o.draft_max)<1))return 'Enter a positive draft maximum.';
+  if(!Number.isInteger(o.draft_max)||Number(o.draft_max)<1||Number(o.draft_max)>64)return 'Draft maximum must be a whole number from 1 to 64.';
   if(o.projector&&!m.projectors.includes(o.projector))return 'The saved projector is unavailable. Refresh projectors or choose None.';
   if(o.reasoning_effort&&(!engine.reasoning_effort||!m.reasoning_effort?.levels.includes(o.reasoning_effort)))return 'The saved effort is no longer supported. Choose Model default.';
   if(o.reasoning_budget!=null&&(!Number.isInteger(o.reasoning_budget)||Number(o.reasoning_budget)<0||Number(o.reasoning_budget)>Number(o.context)))return 'Reasoning budget must be between 0 and the context length, or blank.';
-  for(const [key,label] of [['temperature','Temperature'],['top_k','Top K'],['top_p','Top P'],['min_p','Min P'],['repeat_penalty','Repeat penalty']] as const){if(engine.basic&&o[key]===null)continue;if(typeof o[key]!=='number'||!Number.isFinite(o[key]))return `Enter a number for ${label}.`;}
+  const bounds=[['temperature','Temperature',10],['top_k','Top K',1000000],['top_p','Top P',1],
+    ['min_p','Min P',1],['repeat_penalty','Repeat penalty',10]] as const;
+  for(const [key,label,max] of bounds){
+    const value=o[key];
+    if(engine.basic&&value===null)continue;
+    if(typeof value!=='number'||!Number.isFinite(value))return `Enter a number for ${label}.`;
+    if(value<0||value>max||key==='top_k'&&!Number.isInteger(value))
+      return `${label} must be a ${key==='top_k'?'whole number':'number'} from 0 to ${max}.`;
+  }
   return '';
 }
 
-type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean};
-const basename=(path:string)=>path.split('/').at(-1)||path;
+type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean;preview?:ReactNode;placement?:ReactNode;setup?:ReactNode};
+const basename=(path:string)=>path.split(/[\\/]/).at(-1)||path;
 
-export default function AdvancedSettings({model,options:o,edit,issue,previewBlock,locked,refresh,basic}:Props){
+export default function AdvancedSettings({model,options:o,edit,issue,previewBlock,locked,refresh,basic,placement,setup,preview}:Props){
   const heading=useId(),projectorHelp=useId(),budgetHelp=useId();
+  const [scanning,setScanning]=useState(false),[scanIssue,setScanIssue]=useState(''),[scanNote,setScanNote]=useState('');
+  async function rescan(){
+    setScanning(true);setScanIssue('');setScanNote('');
+    try{await refresh();setScanNote('Projector list refreshed.');}catch(e){setScanIssue(errorText(e));}finally{setScanning(false);}
+  }
+  const num=(key:keyof Options,label:string,step='any')=>{
+    const optional=basic&&key!=='port'&&key!=='draft_max';
+    return <label className="field">{label}<input type="number" step={step} disabled={locked||key==='draft_max'&&!o.mtp} min={key==='port'&&placement?1024:undefined} value={String(o[key]??'')} placeholder={optional?'Engine default':undefined} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined} onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:optional?null:''):Number(e.target.value)})}/></label>;
+  };
+  const projectorName=(path:string)=>model.projectors.some(p=>p!==path&&basename(p)===basename(path))?path:basename(path);
+  const caches=['f32','f16','bf16','q8_0','q5_0','q5_1','q4_0','q4_1','iq4_nl'];
+  const cache=(key:'cache_k'|'cache_v',label:string)=><label className="field">{label}<select disabled={locked} aria-label={label} value={o[key]??''} onChange={e=>edit({[key]:e.target.value||null})}>{basic&&<option value="">Engine default</option>}{Array.from(new Set(o[key]?[...caches,o[key]]:caches)).map(v=><option key={v}>{v}</option>)}</select></label>;
+  return <section className="advanced-settings" aria-labelledby={heading}>
+    <div className="group-heading"><h3 id={heading}>Advanced settings</h3><span className="field-help">Next launch only</span></div>
+    <div className="vision-settings">
+      <div className="projector-row">
+        <label className="field">Vision projector<select disabled={locked} aria-label="Vision projector" aria-describedby={projectorHelp} value={o.projector||''} onChange={e=>edit({projector:e.target.value})}><option value="">None (text only)</option>{o.projector&&!model.projectors.includes(o.projector)&&<option value={o.projector}>Unavailable: {basename(o.projector)}</option>}{model.projectors.map(p=><option key={p} value={p} title={p}>{projectorName(p)}</option>)}</select></label>
+        <button type="button" disabled={locked||scanning} onClick={()=>void rescan()}><RefreshCw/>{scanning?'Refreshing…':'Refresh projectors'}</button>
+      </div>
+      <p className="field-help" id={projectorHelp}>{model.projectors.length?'Choose a matching projector to enable images. Nothing is attached automatically.':'No projector found for this model. Put a matching projector GGUF beside the model, then refresh.'}</p>
+      {scanNote&&<p className="field-help" role="status">{scanNote}</p>}{scanIssue&&<Alert>{scanIssue}</Alert>}
+    </div>
+    <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" disabled={locked} value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div></fieldset>
+    <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}{placement??<label className="field">GPU layers<input disabled={locked} value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>}{num('draft_max','Draft maximum','1')}</div>{setup}</fieldset>
+    <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
+    {preview!==undefined?preview:<CommandPreview options={o} model={model} issue={issue} previewBlock={previewBlock}/>}
+  </section>;
+}
+
+function CommandPreview({options:o,model,issue,previewBlock}:Pick<Props,'model'|'options'|'issue'|'previewBlock'>){
   const key=JSON.stringify(o);
   const [result,setResult]=useState<{key:string;model:LlamaModel;value?:Preview;error?:string}|null>(null);
-  const [scanning,setScanning]=useState(false),[scanIssue,setScanIssue]=useState(''),[scanNote,setScanNote]=useState('');
   useEffect(()=>{
     if(previewBlock){setResult(null);return;}
     if(issue)return;
@@ -39,29 +76,5 @@ export default function AdvancedSettings({model,options:o,edit,issue,previewBloc
   },[key,model,issue,previewBlock]);
   const current=result?.key===key&&result.model===model?result:null;
   const command=issue?'':current?.value?.command??'';
-  async function rescan(){
-    setScanning(true);setScanIssue('');setScanNote('');
-    try{await refresh();setScanNote('Projector list refreshed.');}catch(e){setScanIssue(errorText(e));}finally{setScanning(false);}
-  }
-  const num=(key:keyof Options,label:string,step='any')=>{
-    const optional=basic&&key!=='port'&&key!=='draft_max';
-    return <label className="field">{label}<input type="number" step={step} value={String(o[key]??'')} placeholder={optional?'Engine default':undefined} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined} onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:optional?null:''):Number(e.target.value)})}/></label>;
-  };
-  const caches=['f32','f16','bf16','q8_0','q5_0','q5_1','q4_0','q4_1','iq4_nl'];
-  const cache=(key:'cache_k'|'cache_v',label:string)=><label className="field">{label}<select value={o[key]??''} onChange={e=>edit({[key]:e.target.value||null})}>{basic&&<option value="">Engine default</option>}{Array.from(new Set(o[key]?[...caches,o[key]]:caches)).map(v=><option key={v}>{v}</option>)}</select></label>;
-  return <section className="advanced-settings" aria-labelledby={heading}>
-    <div className="group-heading"><h3 id={heading}>Advanced settings</h3><span className="field-help">Next launch only</span></div>
-    <div className="vision-settings">
-      <div className="projector-row">
-        <label className="field">Vision projector<select aria-describedby={projectorHelp} value={o.projector||''} onChange={e=>edit({projector:e.target.value})}><option value="">None (text only)</option>{o.projector&&!model.projectors.includes(o.projector)&&<option value={o.projector}>Unavailable: {basename(o.projector)}</option>}{model.projectors.map(p=><option key={p} value={p} title={p}>{basename(p)}</option>)}</select></label>
-        <button type="button" disabled={locked||scanning} onClick={()=>void rescan()}><RefreshCw/>{scanning?'Refreshing…':'Refresh projectors'}</button>
-      </div>
-      <p className="field-help" id={projectorHelp}>{model.projectors.length?'Choose a matching projector to enable images. Nothing is attached automatically.':'No projector found for this model. Put a matching projector GGUF beside the model, then refresh.'}</p>
-      {scanNote&&<p className="field-help" role="status">{scanNote}</p>}{scanIssue&&<Alert>{scanIssue}</Alert>}
-    </div>
-    <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div></fieldset>
-    <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}<label className="field">GPU layers<input value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>{num('draft_max','Draft maximum','1')}</div></fieldset>
-    <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
-    {previewBlock?<p className="field-help">{previewBlock}</p>:<ExactCommand command={command} issue={issue||current?.error}/>}
-  </section>;
+  return previewBlock?<p className="field-help">{previewBlock}</p>:<ExactCommand command={command} issue={issue||current?.error}/>;
 }

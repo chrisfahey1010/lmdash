@@ -391,6 +391,28 @@ def paired_candidate(tmp_path, windows_candidate):
                     model.update(offloaded_layers=8, total_layers=8, model_buffer_bytes=2048,
                                  owned_process_activity=True, gpu_evidence='fixture PID-matched startup and activity')
             record['modes'][mode] = proof
+        record['advanced'] = {}
+        for mode in ('workspace_cpu', 'workspace_gpu'):
+            proof = record['modes'][mode]
+            advanced = {k: v for k, v in proof.items() if k not in ('models', 'evidence', 'gpu_layers')}
+            def passed(**facts):
+                return dict(result='passed', completion=True, cleanup=True, evidence=f'fixture {platform}/{mode} walkthrough', **facts)
+            cases = dict(preset=passed(restart=True, upgrade=True, save_without_switch=True),
+                         settings=passed(argv=True, effective_settings=True),
+                         recovery=passed(restore=True, foreign_untouched=True),
+                         mtp=passed(draft_tokens=12, off_draft_tokens=0, no_tensor_denied=True, unverified_denied=True),
+                         effort=passed(default_applied=True, client_override=True),
+                         vision=passed(distinct_images=True, detached_rejected=True),
+                         mtp_vision=passed(draft_tokens=4, image_correct=True))
+            if mode == 'workspace_gpu':
+                cases['custom'] = passed(requested_layers=3, offloaded_layers=3, total_layers=8,
+                                         model_buffer_bytes=2048, owned_process_activity=True,
+                                         runtime_label=True, gpu_evidence='fixture PID and buffer')
+            advanced.update(model_sha256='b' * 64, screenshot='fixture expanded workspace', cases=cases,
+                            mtp_sha256='ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86',
+                            projector_sha256='ea8519d0c6240e465a0265d6912f73d750a17ca7d42150281b778b8b59f05798',
+                            effort_sha256='1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529')
+            record['advanced'][mode] = advanced
         return metadata, archive, record
 
     linux_meta, linux_zip, linux_record = artifact('linux', 'linux-amd64', linux_run, linux_paths, PRIMARY, 110)
@@ -406,6 +428,56 @@ def paired_candidate(tmp_path, windows_candidate):
                '--linux-artifact-json', linux_meta, '--linux-artifact-zip', linux_zip,
                '--windows-artifact-json', win_meta, '--windows-artifact-zip', win_zip, *win_options)
     return payload, pair, options, linux_paths | windows_paths
+
+
+def test_paired_rejects_missing_advanced_proof(paired_candidate):
+    payload, pair, options, _ = paired_candidate
+    payload['platforms']['windows11-x64'].pop('advanced', None)
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout
+    assert 'windows11-x64 advanced' in result.stderr
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('result', 'skipped'), ('result', 'failed'), ('kind', 'workspace_cpu'), ('source', 'hosted-runner'),
+    ('engine_build', 'another pin'), ('engine_sha256', '0' * 64), ('installer_sha256', '1' * 64),
+    ('source_revision', 'b' * 40), ('artifact_digest', 'sha256:' + '0' * 64), ('tag', TAG + '.1'),
+    ('run_id', 0), ('run_attempt', True), ('os_build', 'other'), ('backend', 'cuda'),
+    ('driver', 'updated'), ('device', 'other'), ('model_sha256', 'c' * 64), ('screenshot', ' '),
+    ('mtp_sha256', 'a' * 64), ('projector_sha256', 'd' * 64), ('effort_sha256', 'c' * 64),
+])
+def test_paired_rejects_wrong_advanced_identity(paired_candidate, field, value):
+    payload, pair, options, _ = paired_candidate
+    payload['platforms']['windows11-x64']['advanced']['workspace_gpu'][field] = value
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout and 'advanced' in result.stderr
+
+
+@pytest.mark.parametrize(('case', 'field', 'value'), [
+    ('preset', None, None), ('settings', 'result', 'failed'), ('effort', 'result', 'skipped'),
+    ('recovery', 'foreign_untouched', False), ('preset', 'restart', 1), ('preset', 'upgrade', False),
+    ('mtp', 'draft_tokens', True), ('mtp', 'off_draft_tokens', False), ('mtp', 'unverified_denied', False),
+    ('vision', 'detached_rejected', False), ('vision', 'completion', False), ('vision', 'evidence', ' '),
+    ('mtp_vision', 'draft_tokens', 0), ('mtp_vision', 'image_correct', False), ('effort', 'client_override', False),
+    ('custom', None, None), ('custom', 'cleanup', False), ('custom', 'result', 'skipped'),
+    ('custom', 'requested_layers', 4), ('custom', 'total_layers', 3), ('custom', 'total_layers', 9),
+    ('custom', 'offloaded_layers', True), ('custom', 'model_buffer_bytes', 0),
+    ('custom', 'owned_process_activity', False), ('custom', 'gpu_evidence', ''),
+    ('custom', 'device', 'different device'), ('mtp', 'engine_sha256', 'f' * 64),
+])
+def test_paired_rejects_incomplete_advanced_case(paired_candidate, case, field, value):
+    payload, pair, options, _ = paired_candidate
+    mode = 'workspace_gpu' if case == 'custom' else 'workspace_cpu'
+    cases = payload['platforms']['ubuntu24.04-amd64']['advanced'][mode]['cases']
+    if field is None:
+        del cases[case]
+    else:
+        cases[case][field] = value
+    write_json(pair, payload)
+    result = cli('assets', '--tag', TAG, '--commit', COMMIT, *options)
+    assert result.returncode == 1 and not result.stdout and 'advanced' in result.stderr
 
 
 def test_paired_inventory_requires_both_exact_tag_artifacts_not_the_optional_tarball(paired_candidate):

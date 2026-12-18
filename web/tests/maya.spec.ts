@@ -1,5 +1,5 @@
 import {test,expect,type Locator,type Page} from '@playwright/test';
-import {active,fixture,idle,small} from './fixture';
+import {active,fixture,idle,small,windowsCapabilities} from './fixture';
 import type {MayaModel,MayaOptions,MayaOverrides,MayaPreset} from '../src/api';
 
 const plain={profile:'plain',context:131072,kv:'fp8',reasoning_effort:'minimal',max_output_tokens:32768,vision:true,idle_unload_s:900,port:8080} as const;
@@ -320,3 +320,34 @@ for(const width of [1920,1180,390]){
     await expect(launch).toBeInViewport({ratio:1});
   });
 }
+
+
+test('Windows prepared Maya fixture requires literal review and the requested decode profile',async({page})=>{
+  const {f,m}=await mayaFixture(page);
+  const capabilities={...windowsCapabilities,model_launch:{available:true,reason:null,detail:null}};
+  await page.route('**/api/status',r=>r.fulfill({json:{capabilities,run:f.run,services:[],gpu:null}}));
+  await page.route('**/api/preview',r=>{
+    const {model_id,options}=r.request().postDataJSON();
+    if(model_id!==model.id)return r.fallback();
+    const current=target(model,options);
+    if(!options.profile)return r.fulfill({json:current}); // never accept a POSIX preview
+    const cwd='C:\\Maya install';
+    const settings={...current.settings,profile:options.vision===false?'dspark':'plain'};
+    return r.fulfill({json:{engine:'maya',model_name:current.model_name,port:current.port,settings,
+      command_format:'argv',review_id:'a'.repeat(64),working_directory:cwd,
+      argv:[cwd+'\\.venv\\Scripts\\python.exe','-m','serve.server','--config','fixture.json']}});
+  });
+  await page.goto('/');await inklingOf(page).click();
+  const e=editorOf(page),launch=e.getByRole('button',{name:'Launch model'});
+  await expect(e.getByRole('alert')).toContainText('Windows launch preview is incomplete');
+  await expect(launch).toBeDisabled();
+  await e.getByLabel('Decode profile').selectOption('dspark');
+  await expect(e.getByRole('alert')).toContainText('Maya launch preview is incomplete');
+  await expect(launch).toBeDisabled();
+  await e.getByLabel('Vision').selectOption('off');
+  await expect(e.locator('pre')).toContainText('serve.server');
+  await expect(e.getByRole('button',{name:'Copy command'})).toHaveCount(0);
+  await launch.click();
+  await expect.poll(()=>m.launches).toEqual([{model_id:model.id,engine:'maya',options:{revision:model.revision,profile:'dspark',vision:false},
+    review_id:'a'.repeat(64),expected_run_id:null,preset_id:null}]);
+});

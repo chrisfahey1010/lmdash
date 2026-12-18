@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
 import json
+import os
 import socket
 from types import SimpleNamespace
 
@@ -105,7 +106,7 @@ class Worker:
 
             def do_GET(handler):
                 self.requests.append(handler.path)
-                handler.reply({'status': 'ok'})
+                handler.reply(getattr(self, 'metadata', {}).get(handler.path, {'status': 'ok'}))
 
             def do_POST(handler):
                 self.requests.append((handler.path, json.loads(handler.rfile.read(int(handler.headers['Content-Length'])))))
@@ -185,11 +186,11 @@ def setup(tmp_path):
     config = WindowsSetup(library, assets, port, probe=probe, hold_model=hold_model)
     runs = WindowsRuns(assets, launch=launch, port_available=port_available)
     backend = SimpleNamespace(setup=config, runs=runs, library=library, capabilities=CAPABILITIES,
-                              root=None, engines=EngineCatalog(config))
+                              root=None, services=lambda: [], gpu=lambda device: None, ram=lambda: None, engines=EngineCatalog(config))
     with TestClient(create_app(backend=backend, port=PORT, setup=config), base_url=ORIGIN,
                     headers=HEADERS) as client:
         try:
-            yield SimpleNamespace(client=client, assets=assets, config=config, runs=runs,
+            yield SimpleNamespace(client=client, assets=assets, config=config, runs=runs, backend=backend,
                                   port=port, library=library, launches=launches)
         finally:
             runs.close()
@@ -381,8 +382,10 @@ def test_workspace_preset_and_passive_check_do_not_execute_or_download(setup):
     assert s.client.post('/api/preview', json=request).status_code == 409
     saved = ok(s.client.post('/api/presets/' + request['model_id'], json={'name': 'Workspace', 'options': request['options']}))
     assert {key: saved['preset']['options'][key] for key in request['options']} == request['options']
-    for key in ('device', 'projector', 'mtp', 'cache_k', 'extra_args'):
-        options = {**request['options'], key: False}
+    for change in ({'device': False}, {'projector': False}, {'mtp': 1}, {'mtp': True}, {'cache_k': False},
+                   {'extra_args': False}, {'port': 1023}, {'port': PORT}, {'top_k': ''}, {'temperature': False},
+                   {'reasoning_effort': 'high'}, {'reasoning_budget': 2049}, {'min_p': 1.1}):
+        options = {**request['options'], **change}
         assert s.client.post('/api/presets/' + request['model_id'], json={'name': 'Rejected', 'options': options}).status_code == 422
     assert s.client.post('/api/setup/engine', json={'candidate_id': 'not-linux'}).status_code == 409
     assert s.client.post('/api/library/not-present/strata-check', json={}).status_code == 409
@@ -433,3 +436,88 @@ def test_stop_start_while_test_in_flight_does_not_return_previous_response(setup
             reply.set()
         rejected = pending.result(timeout=5)
         assert rejected.status_code == 409 and 'Hello' not in rejected.text
+
+@pytest.mark.skipif(os.environ.get('LMDASH_BROWSER_SMOKE') != '1', reason='Opt in to production Chromium smoke')
+def test_windows_workspace_browser_submission(setup, tmp_path):
+    """Drive the native gate's two browser sessions against real routes, but a synthetic worker."""
+    import uvicorn
+    from test_windows_real_workspace import assert_save_without_switch, browser_workspace
+    from test_windows_runtime import Dashboard, ROOT
+
+    s = setup
+    model = _gguf(tmp_path / 'Imported λ & 空.gguf')
+    def advanced(argv, cwd, *, timeout):
+        text = probe(argv, cwd, timeout=timeout)
+        return text + '\n--temp N\n--top-k N\n-ctk TYPE\n-ctv TYPE\n--top-p N' if argv[-1] == '--help' else text
+
+    s.config.probe = advanced
+    ok(s.client.post('/api/setup/starter/engine', json={}))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        dash = Dashboard(sock.getsockname()[1])
+        app = create_app(backend=s.backend, port=dash.port, setup=s.config, static_dir=ROOT / 'web/dist')
+        server = uvicorn.Server(uvicorn.Config(app, log_level='warning'))
+        thread = Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
+        thread.start()
+        try:
+            saved = browser_workspace(dash, model, s.port, '--save')
+            assert not s.launches
+            receipt = browser_workspace(dash, model, s.port, saved['id'])
+            assert receipt['options'] == {**saved['options'], 'top_k': 22}
+            [(argv, cwd, _)] = s.launches
+            assert (argv, str(cwd)) == (receipt['argv'], receipt['working_directory'])
+            assert_save_without_switch(dash, dash.json('/api/status')['run'], saved, receipt)
+            assert len(s.launches) == 1
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+
+def test_windows_workspace_zero_temperature_survives_review_and_launch(setup):
+    s = setup
+    req = workspace_request(s)
+    req['options']['temperature'] = 0
+    path = '/api/presets/' + req['model_id']
+    saved = ok(s.client.post(path, json={'name': 'Zero', 'options': req['options']}))['preset']
+    reopened = next(p for p in ok(s.client.get(path))['presets'] if p['id'] == saved['id'])
+    assert reopened['options']['temperature'] == 0
+    assert not s.launches
+    original = s.config.probe
+    def with_temp(argv, cwd, *, timeout):
+        text = original(argv, cwd, timeout=timeout)
+        return text + '\n--temp N' if argv[-1] == '--help' else text
+    s.config.probe = with_temp
+    ok(s.client.post('/api/setup/starter/engine', json={}))
+    req['options'] = reopened['options']
+    preview = ok(s.client.post('/api/preview', json=req))
+    argv = preview['argv']
+    assert argv.count('--temp') == 1 and float(argv[argv.index('--temp') + 1]) == 0
+    run = ok(s.client.post('/api/launch', json={**req, 'preset_id': saved['id'],
+             'review_id': preview['review_id'], 'expected_run_id': None}))
+    assert s.launches[0][0] == argv
+    assert str(s.launches[0][1]) == preview['working_directory']
+    assert run['configuration']['options']['temperature'] == 0
+    ok(s.client.post('/api/stop', json={'expected_run_id': run['run_id']}))
+
+def test_slot_context_reports_actual_without_rewriting_requested_context(setup):
+    from lmdash.windows_process import _RunOutput
+    s = setup
+    ok(s.client.post('/api/setup/starter/engine',json={}))
+    req = workspace_request(s)
+    preview = ok(s.client.post('/api/preview',json=req))
+    ok(s.client.post('/api/launch',json={**req, 'review_id':preview['review_id']}))
+    log = _RunOutput(None, None)
+    log._record(b"srv    load_model: initializing, n_slots = 1, n_ctx_slot = 1024, kv_unified = 'true'")
+    s.launches[0][2].startup_lines = lambda: log.snapshot(startup=True)
+    run = ok(s.client.get('/api/status'))['run']
+    assert run['actual_context'] == 1024 and run['configuration']['options']['context'] == 2048
+
+def test_workspace_preserves_explicit_unsaved_identity_on_launch(setup):
+    s = setup
+    req = workspace_request(s)
+    ok(s.client.post('/api/setup/starter/engine', json={}))
+    preview = ok(s.client.post('/api/preview', json=req))
+    run = ok(s.client.post('/api/launch', json={**req, 'preset_id': None, 'review_id': preview['review_id']}))
+    assert run['configuration']['preset_id'] is None
+    ok(s.client.post('/api/stop', json={'expected_run_id': run['run_id']}))

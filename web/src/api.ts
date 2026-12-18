@@ -1,14 +1,14 @@
 export type EngineId = 'llama.cpp'|'strata'|'maya';
 export const engineIds:readonly EngineId[]=['llama.cpp','strata','maya'];
 export const engineLabel:Record<EngineId,string>={'llama.cpp':'llama.cpp',strata:'Strata',maya:'Maya'};
-export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; mtp:'present'|'absent'|'unknown'; available:boolean; error?:string; file_issue?:'missing'|'changed'|'unreadable'; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
+export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; block_count?:number; mtp:'present'|'absent'|'unknown'; available:boolean; error?:string; file_issue?:'missing'|'changed'|'unreadable'; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
 export type StrataModel = { engine:'strata'; id:string; name:string; profile:string; revision:string|null; available:boolean; error?:string };
 export type MayaModel = {engine:'maya';id:string;name:string;revision:string|null;available:boolean;error?:string;profiles:Partial<Record<MayaProfile,MayaSettings>>};
 export type Model = LlamaModel|StrataModel|MayaModel;
 export function isLlamaModel(model:Model|undefined):model is LlamaModel{
   return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
 }
-export type Engine = {available:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
+export type Engine = {available:boolean;can_verify?:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
 export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
 export type Library = {models:Model[];model_entries?:ModelEntry[];root:string|null;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
 export function catalogEntries(data:Library|null):ModelEntry[]{
@@ -16,13 +16,17 @@ export function catalogEntries(data:Library|null):ModelEntry[]{
 }
 export function includesTarget(entry:ModelEntry,id:string|null|undefined){return !!id&&engineIds.some(engine=>entry.targets[engine]?.includes(id));}
 type RunMode = 'cpu'|'vulkan';
-export type PreviousRun = {name:string;port:number;engine?:EngineId;mode?:RunMode;device?:string};
+export function placement(layers:string){
+  return layers==='0'?'cpu':layers==='all'?'full':'custom';
+}
+type LayerReport={placed_layers?:number;total_layers?:number;full_offload?:boolean};
+export type PreviousRun = LayerReport&{gpu_layers?:string;name:string;port:number;engine?:EngineId;mode?:RunMode;device?:string;device_key?:string};
 export type LaunchConfiguration = {model_id:string;engine?:EngineId;options:Partial<Options>|StrataOptions|MayaOptions;preset_id?:string|null;starter_port?:number};
-export type Run = {state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:boolean;starter_invocation?:string;mode?:RunMode;device?:string;full_offload?:boolean};
+export type Run = LayerReport&{actual_context?:number;state:'idle'|'loading'|'ready'|'failed'|'external'|'conflict'|'unknown'; name:string|null; run_id:string|null; port:number|null; managed:boolean; detail:string|null; engine?:EngineId; previous?:PreviousRun; configuration?:LaunchConfiguration; starter?:boolean;starter_invocation?:string;mode?:RunMode;device?:string;device_key?:string};
 export const runModeLabel=(mode:RunMode)=>mode==='cpu'?'CPU':'GPU (Vulkan)';
 export type Service = {id:string;name:string;kind:'TTS'|'STT'|'Image';state:string;label:string;detail:string;actions:string[];url?:string;port?:number;mode?:'not_connected'|'observed'|'managed';reason?:string;action_token?:string};
 export type Supervisor = {available:boolean;reason:'user_manager_unavailable'|'literal_argv_unsupported'|null};
-type Capability = {available:false;reason:'windows_boot_only';detail:string}|{available:true;reason:null;detail:null};
+type Capability = {available:false;reason:'windows_boot_only'|'native_runtime_required'|'linux_only'|'observe_only';detail:string}|{available:true;reason:null;detail:null};
 export type Capabilities = {
   platform:'windows';model_launch:Capability;starter:Capability;observe:Capability;integrations:Capability;
   scan:Capability;telemetry:Capability;presets:Capability;
@@ -32,18 +36,20 @@ export function modelLaunchIssue(capabilities?:Capabilities){
   return launch?.available===false?launch.detail:'';
 }
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
-export type WorkspaceDevice = {id:string;name:string};
+export type WorkspaceDevice = {id:string;key:string;name:string;total_mib:number};
 type WorkspaceAssetState = 'missing'|'unchecked'|'verified'|'unsupported';
+type EngineEvidence={revision?:string;features?:Partial<Record<keyof Options,boolean>>};
 export type Workspace = {
-  cpu:{asset:StarterAsset;state:WorkspaceAssetState};
-  gpu?:{asset:StarterAsset;state:WorkspaceAssetState|'no_device'|'select_device'|'failed';detail?:string|null;devices?:WorkspaceDevice[];selected?:WorkspaceDevice|null};
+  cpu:EngineEvidence&{asset:StarterAsset;state:WorkspaceAssetState};
+  gpu?:EngineEvidence&{asset:StarterAsset;state:WorkspaceAssetState|'no_device'|'select_device'|'failed';detail?:string|null;devices?:WorkspaceDevice[];selected?:WorkspaceDevice|null};
 };
 export type StarterLaunch = {model_id:string;engine:'llama.cpp';options:Record<string,never>;starter:true;starter_port?:number};
 export type ReviewedStarterLaunch = StarterLaunch & {starter_port:number};
 export type Starter = {engine:StarterAsset;model:StarterAsset;engine_downloaded:boolean;model_downloaded:boolean;engine_verified:boolean;model_id:string|null;blocked_engine:boolean;launch:StarterLaunch|null};
 export type StarterRecoveryHint = {asset_id:'llama-cpu'|'qwen-cpu'};
 export type StarterRecoveryLocation = StarterRecoveryHint & {folder:string;name:string};
-export type StarterJob = {id:string;state:'downloading'|'cancelling'|'cancelled'|'failed'|'complete';received:number;total:number;error:string|null;recovery?:StarterRecoveryHint};
+export type StarterJob = {id:string;state:'downloading'|'cancelling'|'cancelled'|'failed'|'complete';received:number;total:number;error:string|null;recovery?:StarterRecoveryHint|{asset_id:'llama-vulkan'}};
+export class VulkanCacheError extends Error {}
 export class StarterAssetError extends Error {
   constructor(message:string,readonly recovery:StarterRecoveryHint){super(message);}
 }
@@ -60,13 +66,14 @@ export type SetupStatus = {
   supervisor?:Supervisor;
   observation?:Observation|null;
   capabilities?:Capabilities;
+  diagnostics?:{blocked_engines?:Partial<Record<EngineId,string>>;cpu:string;vulkan:string;inference_port:number;folder_configured:boolean;model_root?:string|null;dashboard_port?:number;connections?:Record<string,number>;available_models:number;next:string};
   manual_command?:string|null;
   starter?:Starter|null;
   workspace?:Workspace;
   install_kind:'source'|'bundle'|'deb';
 };
 export type Observation = {port:number;state:string;reason:string;model_ids:string[];verified:boolean};
-export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;capabilities?:Capabilities;workspace?:Workspace;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
+export type Status = {run:Run;services:Service[];services_status?:'ready'|'busy'|'unavailable';supervisor?:Supervisor;capabilities?:Capabilities;workspace?:Workspace;observation?:Observation|null;observed_runtime?:boolean;gpu:{name:string;kind?:'dedicated';shared_capacity_bytes?:number;used_bytes:number;total_bytes:number}|null;ram?:{total_bytes:number;available_bytes:number;used_bytes:number}|null};
 export function supervisorIssue(supervisor?:Supervisor){
   if(supervisor?.available!==false)return '';
   return 'Managed Start/Stop unavailable · no working systemd user manager.';
@@ -93,12 +100,9 @@ export function sameMayaOverrides(a:MayaOverrides,b:MayaOverrides){return mayaOp
 export type Preset = {id:string; name:string; options:Options};
 export type Preview = {argv:string[];command:string};
 export type WindowsPreview = {command_format:'argv';argv:string[];working_directory:string;review_id:string};
-export type WindowsOptions = Pick<Options,'alias'|'context'|'port'>&{gpu_layers:'0'|'all'};
-export function windowsOptions({alias,context,port,gpu_layers}:Options):WindowsOptions{
-  return {alias,context,port,gpu_layers:gpu_layers==='all'?'all':'0'};
-}
-export type StrataPreview = Preview & {engine:'strata';port:number;model_name:string;settings:{context:number|null;kv:string|null;parallel:number|null;drafting:string|null;vram_reserve_mib:number|null;conversation_cache_mib:number|null}};
-export type MayaPreview = Preview & {engine:'maya';port:number;model_name:string;settings:MayaSettings;working_directory:string};
+type PreparedPreview = (Preview & {command_format?:never}) | (WindowsPreview & {command?:never});
+export type StrataPreview = PreparedPreview & {engine:'strata';port:number;model_name:string;settings:{context:number|null;kv:string|null;parallel:number|null;drafting:string|null;vram_reserve_mib:number|null;conversation_cache_mib:number|null}};
+export type MayaPreview = PreparedPreview & {engine:'maya';port:number;model_name:string;settings:MayaSettings;working_directory:string};
 export const presetPath=(id:string,preset?:string)=>'/presets/'+encodeURIComponent(id)+(preset?'/'+encodeURIComponent(preset):'');
 export function defaults(m:LlamaModel,basic=false,port=8080):Options{
   const alias=m.name.replace(/\.gguf$/i,'');
@@ -119,6 +123,7 @@ export async function api<T=unknown>(path:string, body?:unknown, signal?:AbortSi
   const text=await res.text(); let result; try{result=text?JSON.parse(text):null;}catch{throw new Error(res.ok?'The dashboard API returned an unreadable response.':`Request failed (HTTP ${res.status}).`);}
   if(!res.ok){
     const message=typeof result?.detail==='string'?result.detail:`Request failed (HTTP ${res.status}).`;
+    if(res.status===409&&result?.recovery?.asset_id==='llama-vulkan')throw new VulkanCacheError(message);
     const recovery=res.status===409?starterRecoveryHint(result?.recovery):null;
     throw recovery?new StarterAssetError(message,recovery):new Error(message);
   }

@@ -61,3 +61,17 @@ for(const [width,height] of [[1920,1080],[1180,900],[390,780]]){
     }
   });
 }
+
+
+test('Windows reports dedicated memory separately and clears stale counters',async({page})=>{
+  const {windowsCapabilities}=await import('./fixture');
+  await fixture(page);
+  let failed=false;
+  await page.route('**/api/status',route=>failed?route.abort():route.fulfill({json:{run:active,services:[],
+    capabilities:{...windowsCapabilities,telemetry:{available:true,detail:null,reason:null}},
+    gpu:{kind:'dedicated',name:'GPU',total_bytes:8*gib,used_bytes:2*gib,shared_capacity_bytes:16*gib},ram:sample}}));
+  await page.goto('/');
+  await expect(page.getByText('6 GiB dedicated free')).toBeVisible({timeout:2000});
+  failed=true;
+  await expect(page.getByRole('meter')).toHaveCount(0);
+});

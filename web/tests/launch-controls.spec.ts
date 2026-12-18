@@ -31,7 +31,8 @@ test('Windows preview saves basic GGUF presets only after readback with no launc
   const alias=editor.getByLabel('Served alias'),context=editor.getByLabel('Context length'),port=editor.getByLabel('Port',{exact:true});
   const select=editor.getByLabel('Saved preset'),save=editor.getByRole('button',{name:'Save',exact:true});
   await expect(select).toHaveValue('');
-  const options={alias:'windows-gguf',context:3072,port:8231,gpu_layers:'0'};
+  const options={...defaults,temperature:0,alias:'windows-gguf',context:3072,port:8231,gpu_layers:'0'};
+  await editor.getByLabel('Temperature').fill('0');
   await alias.fill(options.alias);await context.fill(String(options.context));await port.fill(String(options.port));
   await editor.getByRole('button',{name:'Save As',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'Save a new preset'});
@@ -72,7 +73,8 @@ test('Windows preview saves basic GGUF presets only after readback with no launc
   ]);
   await page.reload();
   await expect(context).toHaveValue('4096');
-  await expect(editor.getByText(/Advanced settings|Thinking mode|Check engine compatibility|Inference engine|Launch target/)).toHaveCount(0);
+  await expect(editor.getByLabel('Temperature')).toHaveValue('0');
+  await expect(editor.getByText(/Check engine compatibility|Launch target/)).toHaveCount(0);
   await expect(page.getByRole('button',{name:/Launch model|Stop model|Switch model|Retry launch|Restore previous configuration|Copy command|Preview & launch/})).toHaveCount(0);
   expect(f.posts).toEqual([]);
 });

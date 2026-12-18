@@ -80,7 +80,7 @@ def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate, tmp_path)
         assert {'install.py', 'release.json', 'uv.lock', 'packaging/install_user.py',
                 'web/dist/index.html', 'lmdash/__main__.py', 'README.md', 'SETUP.md',
                 'examples/config.example.toml', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
-                'lmdash/runtime_capabilities.py'} <= names
+                'lmdash/runtime_capabilities.py', 'lmdash/integration_metadata.py'} <= names
         assert not any('private' in p or 'sentinel' in p or 'stray' in p or '.env' in p or 'tests/' in p
                        for p in names)
         assert all(b'PRIVATE LEAK SENTINEL' not in content for content in payload.values())
@@ -88,7 +88,9 @@ def test_bundle_is_reproducible_and_excludes_unlisted_files(candidate, tmp_path)
         assert metadata['tag'] == TAG and metadata['source_revision'] == revision
         assert 'lmdash/_legacy_higgs.py' not in names
         assert not {'lmdash/windows_runtime.py', 'lmdash/windows_profile.py',
-                    'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py'} & names
+                    'lmdash/windows_process.py', 'lmdash/windows_starter_assets.py',
+                    'lmdash/windows_maya.py', 'lmdash/windows_strata.py',
+                    'lmdash/windows_observation.py', 'lmdash/windows_telemetry.py', 'lmdash/windows_services.py'} & names
         assert metadata['files'] == {
             name: hashlib.sha256(content).hexdigest() for name, content in payload.items()
         }

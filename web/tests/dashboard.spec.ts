@@ -299,3 +299,22 @@ test('offers explicit recovery after replacement failure and rejects stale confi
   await expect(offer).toHaveCount(0);
   expect(f.posts.filter(p=>p.url==='/restore')).toEqual([{url:'/restore',data:{expected_run_id:'another-failure'},marker:'1',content:'application/json'}]);
 });
+
+
+test('Windows confirms the exact portable service endpoint and Quit policy',async({page})=>{
+  const {windowsCapabilities}=await import('./fixture');
+  const f=await fixture(page);
+  const available={available:true,reason:null,detail:null};
+  const capabilities={...windowsCapabilities,model_launch:available,integrations:available};
+  const service={...managedComfy,state:'stopped',label:'Stopped',actions:['start']};
+  f.services.push(service);
+  await page.route('**/api/status',route=>route.fulfill({json:{run:idle,services_status:'ready',services:[service],capabilities}}));
+  await page.goto('/');
+  await page.getByRole('button',{name:'Start ComfyUI'}).click({timeout:2500});
+  const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('127.0.0.1:18383',{timeout:1200});
+  await expect(dialog).toContainText('Quit LMDash');
+  await dialog.getByRole('button',{name:'Confirm start'}).click();
+  await expect(page.getByText('Start requested for ComfyUI.')).toBeVisible();
+  expect(f.posts.filter(p=>p.url.startsWith('/services')).map(p=>p.data)).toEqual([{expected_action_token:service.action_token}]);
+});

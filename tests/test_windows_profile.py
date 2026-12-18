@@ -35,8 +35,10 @@ def test_accepts_absolute_local_windows_path_spelling(path):
 
 @pytest.mark.skipif(sys.platform == 'win32', reason='checking non-Windows refusal')
 def test_native_profile_does_not_fall_back_to_host_filesystem(tmp_path):
-    from lmdash.windows_profile import hold_local_file, open_profile
+    from lmdash.windows_profile import hold_local_file, hold_strata_config, open_profile
 
+    with pytest.raises(UnsafeProfile, match='Windows'), hold_strata_config(tmp_path, b'{}'):
+        pytest.fail('published a Windows snapshot without a private Windows profile')
     for open_path in (open_profile, hold_local_file):
         with pytest.raises(UnsafeProfile, match='Windows'):
             with open_path(tmp_path / 'profile'):
@@ -265,3 +267,47 @@ def test_external_file_guard_rejects_reparse_ancestor(tmp_path):
                 pytest.fail('followed a junction')
     finally:
         link.rmdir()
+
+@native
+def test_projector_candidates_exclude_hardlinks_and_reparse_paths(tmp_path):
+    from lmdash.library import Library
+    from lmdash.windows_profile import open_local_gguf
+    from test_library import gguf
+
+    folder = tmp_path / 'Models λ'
+    model = gguf(folder / 'sample.gguf')
+    valid = gguf(folder / 'vision λ.gguf', arch='clip')
+    linked = gguf(folder / 'alias.gguf', arch='clip')
+    os.link(linked, tmp_path / 'alias.gguf')
+    nested = tmp_path / 'outside'
+    gguf(nested / 'mmproj.gguf', arch='clip')
+    junction = folder / 'other.gguf'
+    _junction(junction, nested)
+    try:
+        library = Library(tmp_path / 'catalog', None, basic=True, open_local_file=open_local_gguf)
+        assert library.add(str(model))['projectors'] == [str(valid)]
+        assert library.models()[0]['projectors'] == [str(valid)]
+    finally:
+        junction.rmdir()
+
+
+@native
+def test_native_scan_stops_at_junction_and_rejects_hardlinks(tmp_path):
+    from lmdash.library import Library
+    from lmdash.windows_profile import open_local_gguf
+    from test_library import gguf
+
+    root = tmp_path / 'Folder'
+    outside = tmp_path / 'Outside'
+    safe = gguf(root / 'one' / 'good.gguf')
+    unsafe = gguf(outside / 'other.gguf')
+    os.link(unsafe, root / 'alias.gguf')
+    junction = root / 'escape'
+    _junction(junction, outside)
+    try:
+        library = Library(tmp_path / 'catalog', root, basic=True, open_local_file=open_local_gguf)
+        result = library.scan()
+        assert result['scanned'] == 1 and result['errors']
+        assert [m['path'] for m in library.models()] == [str(safe)]
+    finally:
+        junction.rmdir()

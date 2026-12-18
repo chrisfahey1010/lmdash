@@ -6,6 +6,7 @@ handles open without delete sharing for as long as the caller uses the path.
 """
 
 import ctypes as C
+from hashlib import sha256
 import os
 import re
 import secrets
@@ -222,10 +223,10 @@ def _sid_string(sid):
         kernel.LocalFree(C.cast(text, C.c_void_p))
 
 
-def _user_sid():
+def _user_sid(process=None):
     kernel, security, _ = _apis()
     token, size = W.HANDLE(), W.DWORD()
-    _check(security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, C.byref(token)))  # TOKEN_QUERY
+    _check(security.OpenProcessToken(process if process is not None else kernel.GetCurrentProcess(), 0x0008, C.byref(token)))  # TOKEN_QUERY
     try:
         security.GetTokenInformation(token, 1, None, 0, C.byref(size))  # TokenUser
         if not size.value:
@@ -302,6 +303,14 @@ def _directories(stack, drive, parts, *, private_from=None, sid=None, descriptor
 
 
 @contextmanager
+def hold_local_directory(path: str | Path) -> Iterator[Path]:
+    drive, *parts = _local_parts(path)
+    with ExitStack() as stack:
+        _directories(stack, drive, parts)
+        yield Path(drive, *parts)
+
+
+@contextmanager
 def hold_local_file(path: str | Path) -> Iterator[Path]:
     """Hold a non-reparse, single-link local NTFS file for separate read access.
 
@@ -332,6 +341,45 @@ def _identity(info):
     return (info.volume, info.index_high, info.index_low, info.created.dwHighDateTime, info.created.dwLowDateTime,
             info.written.dwHighDateTime, info.written.dwLowDateTime, info.size_high, info.size_low,
             info.attributes, info.links)
+
+
+@contextmanager
+def hold_strata_config(state: Path, data: bytes):
+    """Publish only beneath the held private state directory; never replace a file."""
+    if len(data) > 1024 * 1024:
+        raise ValueError('Strata config exceeds the supported size.')
+    kernel, _, _ = _apis()
+    drive, *parts = _local_parts(state)
+    sid = _user_sid()
+    name = 'strata-' + sha256(data).hexdigest() + '.json'
+    with ExitStack() as stack:
+        parent, native = _directories(stack, drive, parts[:-1])
+        directory = stack.enter_context(_open(parts[-1], parent=parent, access=_TRAVERSE | _READ_CONTROL, mkdir=True))
+        native += '\\' + parts[-1]
+        _file_info(directory, native, directory=True)
+        _check_acl(directory, sid, directory=True)
+        expected = native + '\\' + name
+        with _private_descriptor(sid) as acl:
+            try:
+                with _open(name, parent=directory, access=_GENERIC_WRITE | _READ_CONTROL,
+                           share=0, disposition=_CREATE, descriptor=acl) as new:
+                    _file_info(new, expected)
+                    _check_acl(new, sid)
+                    count = W.DWORD()
+                    _check(kernel.WriteFile(new, data, len(data), C.byref(count), None))
+                    if count.value != len(data):
+                        raise OSError('Incomplete private Strata configuration.')
+                    _check(kernel.FlushFileBuffers(new))
+            except FileExistsError:
+                pass
+        with _open(name, parent=directory, access=_READ_DATA | _READ_CONTROL, share=_SHARE_READ) as handle:
+            info = _file_info(handle, expected)
+            _check_acl(handle, sid)
+            raw, count = C.create_string_buffer(len(data) + 1), W.DWORD()
+            _check(kernel.ReadFile(handle, raw, len(raw), C.byref(count), None))
+            if raw.raw[:count.value] != data:
+                raise ValueError('Private Strata configuration changed. Review the profile again.')
+            yield state / name, _identity(info)
 
 
 class _Profile:

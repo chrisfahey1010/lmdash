@@ -206,6 +206,74 @@ def check_workspace_modes(args, platform, record, installer_digest):
     return models['workspace_cpu']
 
 
+# Keep this isolated (-I -S) guard independent of the checkout and test imports.
+# Pinned Apache-2.0 input revisions and filenames: docs/windows-parity.md.
+ADVANCED_INPUTS = {
+    'mtp_sha256': 'ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86',
+    'projector_sha256': 'ea8519d0c6240e465a0265d6912f73d750a17ca7d42150281b778b8b59f05798',
+    'effort_sha256': '1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529',
+}
+
+
+def check_advanced_cases(label, cases, full):
+    required = {
+        'preset': dict(restart=True, upgrade=True, save_without_switch=True),
+        'settings': dict(argv=True, effective_settings=True),
+        'recovery': dict(restore=True, foreign_untouched=True),
+        'mtp': dict(off_draft_tokens=0, no_tensor_denied=True, unverified_denied=True),
+        'effort': dict(default_applied=True, client_override=True),
+        'vision': dict(distinct_images=True, detached_rejected=True),
+        'mtp_vision': dict(image_correct=True),
+    }
+    if full is not None:
+        required['custom'] = dict(total_layers=full['total_layers'], owned_process_activity=True, runtime_label=True)
+    if not isinstance(cases, dict) or set(cases) != set(required):
+        raise ValueError(f'{label}: expected advanced cases {sorted(required)}.')
+    for name, facts in required.items():
+        case = cases[name]
+        fields = dict(result='passed', completion=True, cleanup=True) | facts
+        keys = set(fields) | {'evidence'}
+        if name in ('mtp', 'mtp_vision'):
+            keys.add('draft_tokens')
+        if name == 'custom':
+            keys.update(('requested_layers', 'offloaded_layers', 'model_buffer_bytes', 'gpu_evidence'))
+        if (not isinstance(case, dict) or set(case) != keys or not matches(case, fields)
+                or not has_text(case.get('evidence'))):
+            raise ValueError(f'{label} {name}: missing passing completion, cleanup or capability proof.')
+        if name in ('mtp', 'mtp_vision') and not positive_int(case.get('draft_tokens')):
+            raise ValueError(f'{label} {name}: require actual positive drafting activity.')
+        if name == 'custom':
+            count = case.get('requested_layers')
+            if (not positive_int(count) or count > 9999 or count >= case['total_layers']
+                    or not matches(case, dict(offloaded_layers=count))
+                    or not positive_int(case.get('model_buffer_bytes')) or not has_text(case.get('gpu_evidence'))):
+                raise ValueError(f'{label}: require exact, strictly partial placement on the same physical GPU.')
+
+
+def check_advanced(platform, record):
+    advanced = record.get('advanced')
+    if not isinstance(advanced, dict) or set(advanced) != {'workspace_cpu', 'workspace_gpu'}:
+        raise ValueError(f'{platform} advanced: require separate CPU and physical GPU walkthroughs.')
+    for mode, proof in advanced.items():
+        # check_workspace_modes has already bound these identities to the retained artifacts.
+        base = record['modes'][mode]
+        keys = ('kind', 'source', 'result', 'tag', 'source_revision', 'run_id', 'run_attempt', 'artifact_digest',
+                'installer_sha256', 'engine_build', 'engine_sha256', 'tester', 'os_build')
+        gpu = mode == 'workspace_gpu'
+        if gpu:
+            keys += ('backend', 'device', 'driver')
+        identity = {key: base[key] for key in keys} | ADVANCED_INPUTS
+        if (not isinstance(proof, dict) or set(proof) != set(identity) | {'model_sha256', 'screenshot', 'cases'}
+                or not matches(proof, identity) or not has_text(proof.get('screenshot'))
+                or proof.get('model_sha256') not in [m['sha256'] for m in base['models']]):
+            raise ValueError(f'{platform} advanced {mode}: wrong desktop, build, engine, model or screenshot.')
+        model = next(m for m in base['models'] if m['sha256'] == proof['model_sha256'])
+        check_advanced_cases(f'{platform} advanced {mode}', proof.get('cases'), model if gpu else None)
+    if advanced['workspace_gpu']['model_sha256'] != advanced['workspace_cpu']['model_sha256']:
+        raise ValueError(f'{platform} advanced: use the same imported model for CPU and GPU.')
+    return advanced['workspace_cpu']['model_sha256']
+
+
 def check_frontend(args, digest):
     if not sha256(digest) or hashlib.sha256(args.frontend_provenance.read_bytes()).hexdigest() != digest:
         raise ValueError('Canonical UI provenance digest does not match the paired record.')
@@ -379,6 +447,8 @@ def check_paired_record(args, primary, fallback, windows, repo=LMDASH_REPO):
     if (check_workspace_modes(args, LINUX_PLATFORM, linux_record, linux[deb][0]) !=
             check_workspace_modes(args, WINDOWS_PLATFORM, win_record, windows[win_setup][0])):
         raise ValueError('Both platforms must qualify the same two imported GGUFs.')
+    if check_advanced(LINUX_PLATFORM, linux_record) != check_advanced(WINDOWS_PLATFORM, win_record):
+        raise ValueError('Both advanced walkthroughs must qualify the same imported GGUF.')
     return linux | windows | tarball
 
 

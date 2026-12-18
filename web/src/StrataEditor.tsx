@@ -2,9 +2,9 @@ import {useEffect,useId,useState,type ReactNode} from 'react';
 import {Layers3,Save,SquareStack} from 'lucide-react';
 import {api,errorText,presetPath,type Engine,type Run,type StrataModel,type StrataOptions,type StrataOverrides,type StrataPreset,type StrataPreview} from './api';
 import {Alert,Modal} from './components';
-import ExactCommand from './ExactCommand';
+import ExactCommand,{ExactArguments} from './ExactCommand';
 import LaunchBar from './LaunchBar';
-import {previewStrata,runtimeIssue,type LaunchRequest} from './launch';
+import {previewStrata,runtimeIssue,windowsRunKey,type LaunchRequest} from './launch';
 
 const defaultPort=8080;
 const kvChoices=['fp16','int8','q4_0','k8v4'] as const;
@@ -43,29 +43,29 @@ function validate(draft:Draft):{overrides:StrataOverrides;issue:string}{
   return {overrides,issue:''};
 }
 
-type Result={model:StrataModel;request:string}&({preview:StrataPreview;error?:never}|{error:string;preview?:never});
+type Result={model:StrataModel;request:string;version?:number}&({preview:StrataPreview;error?:never}|{error:string;preview?:never});
 // The serialized request is stable for equivalent edits; a library refresh invalidates it immediately.
-function useStrataPreview(model:StrataModel,request:string,delay=0){
+function useStrataPreview(model:StrataModel,request:string,version:number|undefined,delay=0){
   const [result,setResult]=useState<Result|null>(null);
   useEffect(()=>{
     if(!request)return;
     const ctrl=new AbortController();
     const timer=setTimeout(()=>{
-      previewStrata(model.id,JSON.parse(request) as StrataOptions,ctrl.signal).then(preview=>{
-        if(!ctrl.signal.aborted)setResult({model,request,preview});
-      }).catch(e=>{if(!ctrl.signal.aborted)setResult({model,request,error:errorText(e)});});
+      previewStrata(model.id,JSON.parse(request) as StrataOptions,ctrl.signal,version!==undefined).then(preview=>{
+        if(!ctrl.signal.aborted)setResult({model,request,version,preview});
+      }).catch(e=>{if(!ctrl.signal.aborted)setResult({model,request,version,error:errorText(e)});});
     },delay);
     return()=>{clearTimeout(timer);ctrl.abort();};
-  },[model,request,delay]);
-  return request&&result?.model===model&&result.request===request?result:null;
+  },[model,request,delay,version]);
+  return request&&result?.model===model&&result.request===request&&result.version===version?result:null;
 }
 
 function sameOverrides(a:StrataOverrides,b:StrataOverrides){
   return numberKeys.every(key=>a[key]===b[key])&&a.kv===b.kv&&a.drafting===b.drafting;
 }
 
-type Props={model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
-export default function StrataEditor({model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
+type Props={windowsReviewVersion?:number;model:StrataModel;modelName:string;engine?:Engine;libraryError:string;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;onLaunch:(target:LaunchRequest)=>void;rememberedDraft?:StrataDraft;onDraft:(draft:StrataDraft)=>void;engineChoice:ReactNode};
+export default function StrataEditor({windowsReviewVersion,model,modelName,engine,libraryError,run,observedPort,locked,controlIssue,onLaunch,rememberedDraft,onDraft,engineChoice}:Props){
   const helpId=useId();
   const [draft,setDraft]=useState<StrataDraft>(()=>{
     const initial=run?.managed&&run.engine==='strata'&&run.configuration?.model_id===model.id?run.configuration:undefined;
@@ -91,13 +91,13 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,ob
   const presetId=base?.id??'';
   const dirty=!!validation||!sameOverrides(overrides,base?.options??{});
   const hasOverrides=Object.keys(overrides).length>0;
-  const native=useStrataPreview(model,revision?JSON.stringify({revision}):'');
-  const edited=useStrataPreview(model,options&&hasOverrides?JSON.stringify(options):'',200);
+  const native=useStrataPreview(model,revision?JSON.stringify({revision}):'',windowsReviewVersion);
+  const edited=useStrataPreview(model,options&&hasOverrides?JSON.stringify(options):'',windowsReviewVersion,200);
   const current=options?(hasOverrides?edited:native):null;
   const preview=current?.preview;
   const settings=native?.preview?.settings;
   const previewIssue=issue||validation||current?.error;
-  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'strata',observedPort):'');
+  const block=controlIssue||(preview?runtimeIssue(run,preview.port,'strata',observedPort,windowsReviewVersion!==undefined):'');
   const configuration=run?.configuration;
   const unchanged=!!run?.managed&&run.engine==='strata'&&run.state!=='failed'&&configuration?.model_id===model.id&&configuration.options.revision===revision
     &&run.port===preview?.port&&presetId===(configuration.preset_id??'')&&sameOverrides(overrides,configuration.options as StrataOverrides);
@@ -165,10 +165,14 @@ export default function StrataEditor({model,modelName,engine,libraryError,run,ob
           <div><dt>API endpoint</dt><dd>{`http://127.0.0.1:${preview.port}/v1`}</dd></div>
         </dl>}
       </div>
-      <ExactCommand command={preview?.command??''} issue={previewIssue}/>
+      {windowsReviewVersion===undefined?<ExactCommand command={preview?.command??''} issue={previewIssue}/>:
+        preview?.command_format==='argv'?<ExactArguments args={preview}/>:previewIssue?<Alert>{previewIssue}</Alert>:<p>Validating launch arguments…</p>}
     </div>
     <LaunchBar run={run} port={preview?.port??''} block={block} disabled={disableFields||!preview} unchanged={unchanged} onLaunch={()=>{
-      if(preview&&options)onLaunch({engine:'strata',model_id:model.id,name:model.name,options,preset_id:presetId||null,preview});
+      if(!preview||!options)return;
+      const target={engine:'strata' as const,model_id:model.id,name:model.name,options,preset_id:presetId||null};
+      if(preview.command_format==='argv')onLaunch({...target,preview,windowsReview:{preview,presetName:base?.name,engineKey:options.revision,runKey:windowsRunKey(run)}});
+      else if(windowsReviewVersion===undefined)onLaunch({...target,preview});
     }}/>
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these overrides for <strong>{model.name}</strong>. The native profile stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||previewIssue)&&<Alert>{saveError||previewIssue}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saveBlocked||!name.trim()}><Save/> Save as new preset</button></div></form></Modal>}
   </>;

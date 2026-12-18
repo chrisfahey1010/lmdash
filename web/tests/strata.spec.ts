@@ -7,6 +7,7 @@ const preview:StrataPreview={argv:['/fixture/strata','serve','--profile',profile
 const nowPreview=(native:StrataPreview,options:Record<string,number|string>)=>{
   const {revision,port,...overrides}=options;
   const flags=Object.keys(overrides).sort().map(key=>`--${key.replaceAll('_','-')} ${overrides[key]}`);
+  if(!native.command)throw new Error('Expected Linux command');
   const command=native.command.replace(/--port \d+/,`--port ${port??native.port}`);
   return {...native,port:Number(port??native.port),settings:{...native.settings,...overrides},command:[command,...flags].join(' ')};
 };

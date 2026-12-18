@@ -10,9 +10,10 @@ import re
 import sqlite3
 import stat
 from threading import Lock
+from time import monotonic
 import uuid
 
-from .engine import REASONING_LEVELS, file_signature, files_current, validate_options
+from .engine import REASONING_LEVELS, file_signature, validate_options
 from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
 
@@ -121,9 +122,11 @@ class _Header:
         tensors, fields = self.num(8), self.num(8)
         if tensors > 131072 or fields > 16384:
             raise ValueError('GGUF directory exceeds inspection limit')
-        info = {}
+        info = {'tensor_count': tensors}
         for _ in range(fields):
             key, kind = self.text(), self.num(4)
+            if key in ('split.count', 'split.no', 'split.tensors.count') and key in info:
+                raise ValueError('duplicate GGUF split metadata')
             if kind == 8 and key in ('general.architecture', 'general.name', 'general.type'):
                 info[key] = self.text()
             elif kind == 8 and key == 'tokenizer.chat_template':
@@ -132,10 +135,12 @@ class _Header:
                     info['reasoning_effort'] = _reasoning_effort(self.take(size).decode('utf-8', errors='replace'))
                 else:
                     self.skip(size)
-            elif kind == 4 and key.endswith('.nextn_predict_layers'):
+            elif kind == 4 and key.endswith(('.nextn_predict_layers', '.block_count')):
                 info[key] = self.num(4)
             elif kind == 2 and key in ('split.count', 'split.no'):
                 info[key] = self.num(2)
+            elif kind == 5 and key == 'split.tensors.count':
+                info[key] = self.num(4)
             else:
                 self.skip_value(kind)
         for _ in range(tensors):
@@ -198,20 +203,33 @@ def _projector(path, info):
             or info.get('general.type') == 'mmproj')
 
 
-def _projectors(directory, model_stem):
+def _siblings(directory, guard, deadline=None):
     candidates, models = {}, set()
-    for p in directory.iterdir():
-        if p.suffix.casefold() == '.gguf':
+    # On Windows the caller holds the model and every NTFS ancestor. Use
+    # directory entries for names only; guard each literal before stat/open.
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            if guard and (index >= 4096 or deadline is not None and monotonic() >= deadline):
+                return {}, set()  # An incomplete listing cannot establish a family.
+            p = directory / entry.name
+            if p.suffix.casefold() != '.gguf':
+                continue
             try:
-                sig, info = _info(p)
+                with guard(p) if guard else nullcontext(p) as checked:
+                    sig, info = _info(checked)
                 if 'error' not in info:
                     if _projector(p, info):
-                        candidates[str(p)] = sig
+                        if not guard or info.get('general.architecture') == 'clip' or info.get('general.type') == 'mmproj':
+                            candidates[str(p)] = sig
                     else:
                         models.add(_parts(p)[0])
             except (ValueError, OSError):
                 continue
-    if len(models) <= 1:
+    return candidates, models
+
+
+def _projectors(model_stem, candidates, models):
+    if len(models) <= 1 and (not models or model_stem in models):
         return candidates
     # In mixed folders, a bare mmproj-F16 says nothing about which model it
     # belongs to. Only offer projectors whose own family prefix matches.
@@ -246,7 +264,7 @@ class Library:
     def __init__(self, db_path: Path, root: Path | None, *, basic: bool = False, default_port: int = 8080,
                  check_catalog=None, open_local_file=None):
         self.db_path = Path(db_path)
-        self.root = Path(root).expanduser().resolve() if root is not None else None
+        self.root = root if open_local_file or root is None else Path(root).expanduser().resolve()
         self.basic, self.default_port = basic, default_port
         self._check_catalog = check_catalog
         self._catalog_guard = Lock() if check_catalog is not None else nullcontext()
@@ -309,43 +327,66 @@ class Library:
         return self._index(path, expected_id=model_id)
 
     def _index(self, path: str, *, discover=False, expected_id=None) -> dict | None:
+        if self._open_local_file is None:
+            # Preserve logical filenames of GGUF snapshots symlinked to blobs.
+            p = Path(path).expanduser()
+            file = p.parent.resolve() / p.name
+            if file.suffix.casefold() != '.gguf' or not file.is_file():
+                raise ValueError('Choose an existing regular .gguf file.')
+            source = nullcontext(file)
+        else:
+            # Guard the original literal before normalization. Keep the model and
+            # its ancestors held from classification through sibling discovery.
+            if Path(path).suffix.casefold() != '.gguf':
+                raise ValueError('Choose an existing regular .gguf file.')
+            source = self._open_local_file(path)
         try:
-            # Preserve the filename in GGUF snapshots symlinked to hash-only blobs:
-            # llama-server and the projector matcher both need the logical directory.
-            if self._open_local_file is None:
-                p = Path(path).expanduser()
-                file = p.parent.resolve() / p.name
-                if file.suffix.casefold() != '.gguf' or not file.is_file():
-                    raise ValueError('Choose an existing regular .gguf file.')
-                _, selected = _info(file)
-            else:
-                # Validate the literal first: Path collapses dots and separators.
-                if Path(path).suffix.casefold() != '.gguf':
-                    raise ValueError('Choose an existing regular .gguf file.')
-                with self._open_local_file(path) as file:
-                    _, selected = _info(file)
-            if _projector(file, selected):
-                raise ValueError('A projector is an attachment, not a launchable model.')
-            name, parts = _parts(file)
-            info, signatures, size, problems = {}, {}, 0, []
-            for index, part in enumerate(parts):
-                try:
-                    sig, header = self._file_operation(part, _info)
-                    signatures[str(part)] = sig
-                    size += sig[-1]
-                    if 'error' in header:
-                        problems.append(f'{part.name}: {header["error"]}')
-                    if header.get('split.count', len(parts)) != len(parts) or header.get('split.no', index) != index:
-                        problems.append(f'{part.name}: shard numbering disagrees with its GGUF metadata.')
-                    if ('general.architecture' in header and 'general.architecture' in info and
-                            header['general.architecture'] != info['general.architecture']):
-                        problems.append(f'{part.name}: shard architectures do not match.')
-                    info.update(header)
-                except (OSError, ValueError) as exc:
-                    problems.append(f'{part.name}: {exc}')
-            candidates = _projectors(file.parent, name) if self._open_local_file is None else {}
+            with source as file:
+                return self._index_file(file, discover, expected_id)
         except (OSError, RuntimeError) as exc:
             raise ValueError(f'Unable to inspect GGUF: {exc}') from exc
+
+    def _index_file(self, file, discover, expected_id, *, siblings=None, deadline=None):
+        _, selected = _info(file)
+        if _projector(file, selected):
+            raise ValueError('A projector is an attachment, not a launchable model.')
+        name, parts = _parts(file)
+        info, signatures, size, problems = {}, {}, 0, []
+        split = self._open_local_file is not None and len(parts) > 1
+        tensors = 0
+        for index, part in enumerate(parts):
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError('Scan time limit reached while inspecting shards.')
+            try:
+                sig, header = self._file_operation(part, _info)
+                signatures[str(part)] = sig
+                size += sig[-1]
+                if 'error' in header:
+                    problems.append(f'{part.name}: {header["error"]}')
+                if split:
+                    tensors += header.get('tensor_count', 0)
+                    for key in ('general.name', 'split.tensors.count'):
+                        if key in info and key in header and header[key] != info[key]:
+                            problems.append(f'{part.name}: inconsistent {key} across shards.')
+                if split and (
+                        not {'split.count', 'split.no'} <= header.keys() or _projector(part, header)):
+                    problems.append(f'{part.name}: expected a numbered model shard with split metadata.')
+                if header.get('split.count', len(parts)) != len(parts) or header.get('split.no', index) != index:
+                    problems.append(f'{part.name}: shard numbering disagrees with its GGUF metadata.')
+                if ('general.architecture' in header and 'general.architecture' in info and
+                        header['general.architecture'] != info['general.architecture']):
+                    problems.append(f'{part.name}: shard architectures do not match.')
+                info.update(header)
+            except (OSError, ValueError) as exc:
+                problems.append(f'{part.name}: {exc}')
+        if split and info.get('split.tensors.count', tensors) != tensors:
+            problems.append('The shard set does not contain the declared tensor count.')
+        try:
+            candidates = _projectors(name, *(siblings if siblings is not None else _siblings(file.parent, self._open_local_file)))
+        except (OSError, ValueError):
+            if self._open_local_file is None:
+                raise
+            candidates = {}  # Missing directory listing rights need not block text.
         file = parts[0]
         arch = info.get('general.architecture', 'unknown')
         layer_key = f'{arch}.nextn_predict_layers'
@@ -366,8 +407,13 @@ class Library:
                      file_signatures=signatures, shards=list(map(str, parts)),
                      reasoning_effort=info.get('reasoning_effort'),
                      projectors=sorted(candidates), projector_signatures=candidates)
+        # b12359 load_tensors reports block_count plus the output layer.
+        if arch != 'unknown' and (blocks := info.get(f'{arch}.block_count')):
+            model['block_count'] = blocks
         if problems:
             model['error'] = '; '.join(problems)
+        if deadline is not None and monotonic() >= deadline:
+            raise TimeoutError('Scan time limit reached while inspecting the model.')
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
             prior = db.execute('SELECT data FROM models WHERE id=?', (model_id,)).fetchone()
@@ -407,6 +453,8 @@ class Library:
         seen, errors = set(), []
         with self._db() as db:
             removed = {r[0] for r in db.execute('SELECT model_id FROM removed_models')}
+        if self._open_local_file:
+            return self._scan_local(self.root, removed)
         external = (Path(p) for m in self.models() if not Path(m['path']).is_relative_to(self.root)
                     for p in m['shards'] if Path(p).is_file())
         for p in chain(self.root.rglob('*.[Gg][Gg][Uu][Ff]'), external):
@@ -419,6 +467,56 @@ class Library:
                     seen.add(first)
             except (ValueError, OSError, RuntimeError) as exc:
                 errors.append(f'{p}: {exc}')
+        return {'scanned': len(seen), 'errors': errors}
+
+    def _scan_local(self, root, removed):
+        from .windows_profile import hold_local_directory
+
+        pending, seen, errors = [(root, 0)], set(), []
+        remaining, deadline = 8192, monotonic() + 20
+        while pending:
+            if monotonic() >= deadline or len(errors) >= 64:
+                errors.append('Scan limit reached. Choose a smaller folder or add files directly.')
+                break
+            directory, depth = pending.pop()
+            try:
+                with hold_local_directory(directory) as held, os.scandir(held) as entries:
+                    siblings = None
+                    for entry in entries:
+                        if remaining <= 0 or monotonic() >= deadline or len(errors) >= 64:
+                            errors.append('Scan limit reached. Choose a smaller folder or add files directly.')
+                            return {'scanned': len(seen), 'errors': errors}
+                        remaining -= 1
+                        path = held / entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth >= 16:
+                                    errors.append(f'{path}: subfolder depth limit reached.')
+                                else:
+                                    pending.append((path, depth + 1))
+                                continue
+                            if path.suffix.casefold() != '.gguf':
+                                continue
+                            first = _parts(path)[1][0]
+                            if first in seen or _model_id(first) in removed:
+                                continue
+                            with self._open_local_file(path) as file:
+                                if _projector(file, _info(file)[1]):
+                                    continue
+                                if siblings is None:
+                                    siblings = _siblings(held, self._open_local_file, deadline)
+                                model = self._index_file(file, True, None, siblings=siblings, deadline=deadline)
+                            if model is not None:
+                                seen.add(first)
+                                if not model['available']:
+                                    errors.append(model['error'][:512])
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            errors.append(f'{path}: {exc}'[:512])
+            except (OSError, ValueError) as exc:
+                errors.append(f'{directory}: {exc}'[:512])
+                if len(errors) >= 64:
+                    errors.append('Too many inaccessible folders. Scan stopped.')
+                    break
         return {'scanned': len(seen), 'errors': errors}
 
     def has_records(self) -> bool:
@@ -451,8 +549,14 @@ class Library:
                     model['reasoning_effort'] = self._file_operation(model['path'], _info)[1].get('reasoning_effort')
                 except (ValueError, OSError):
                     pass
-        model['projectors'] = [p for p in model['projectors']
-                               if self._open_local_file is None and files_current({p: model['projector_signatures'][p]})]
+        def current(path):
+            if self._open_local_file and Path(path).parent != Path(model['path']).parent:
+                return False
+            try:
+                return self._file_operation(path, file_signature) == model['projector_signatures'].get(path)
+            except (ValueError, OSError):
+                return False
+        model['projectors'] = [p for p in model['projectors'] if current(p)]
         return model
 
     def _preset_store(self, model_id):

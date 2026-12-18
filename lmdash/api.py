@@ -15,7 +15,6 @@ from .maya import MAYA
 from .runtime_capabilities import Feature, FeatureName, RuntimeCapabilities, StarterAssetId
 from .settings import PublicService, ReservationBusy
 from .strata import STRATA
-from .telemetry import ram_info
 
 if TYPE_CHECKING:
     from .setup_dashboard import SetupDashboard
@@ -57,6 +56,14 @@ class SavePreset(PresetOptions):
 
 class Add(Input):
     path: str = Field(min_length=1, max_length=4096)
+
+
+class Folder(Add):
+    review_id: str | None = Field(None, pattern='^[a-f0-9]{64}$')
+
+
+class LocalEngine(Folder):
+    backend: Literal['cpu', 'vulkan']
 
 
 class Remove(Input):
@@ -131,7 +138,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     def linux_only():
         if windows:
-            raise FeatureUnavailable({'available': False, 'reason': 'windows_boot_only',
+            raise FeatureUnavailable({'available': False, 'reason': 'linux_only',
                                       'detail': 'This setup action is only available on Linux.'})
 
     def with_capabilities(status: dict) -> dict:
@@ -224,7 +231,7 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
                     return adapter, item
             # A confirmed recovery of persisted configuration is not a new
             # library launch. Removing an entry must not break rollback.
-            if restore and not windows and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
+            if restore and adapter.id == LLAMA_CPP and (item := backend.library.removed_model(model_id)) is not None:
                 return adapter, item
         raise HTTPException(404, "Model is not in the library.")
 
@@ -249,7 +256,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         else:
             if setup is not None and adapter.id == LLAMA_CPP and not windows:
                 linux_setup().require_current_starter_engine()
-            spec = adapter.spec(item, options)
+            if restore and windows and adapter.id == LLAMA_CPP:
+                spec = windows_setup().spec(item, options, restore=True)
+            else:
+                spec = adapter.spec(item, options)
+            if spec.engine != adapter.id:
+                raise RuntimeError('The reviewed engine does not match this launch target.')
         if spec.port == port:
             raise ValueError("Inference port cannot be the dashboard port.")
         if setup is not None and setup.integration_port_reserved(spec.port):
@@ -321,6 +333,18 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     def workspace_gpu_cancel(data: StarterCancel):
         return windows_setup().gpu_access().cancel(data.job_id)
 
+    @app.post('/api/setup/workspace/gpu/recovery')
+    def workspace_gpu_recovery(_data: Input):
+        assets = windows_setup().gpu_access()
+        location = assets.recovery_location(assets.asset.id)
+        backend.runs.require_stopped_for_asset_recovery()
+        return location
+
+    @app.post('/api/setup/workspace/strata/verify')
+    def verify_strata(_data: Input):
+        controller = windows_setup()
+        return with_capabilities(backend.runs.setup_operation(controller.verify_strata))
+
     @app.post('/api/setup/workspace/gpu/verify')
     def workspace_gpu_verify(_data: Input):
         return with_capabilities(backend.runs.setup_operation(windows_setup().verify_gpu))
@@ -343,34 +367,60 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
 
     @app.post('/api/setup/test-connection', dependencies=gated('observe'))
     def setup_test_connection(data: SetupPort):
-        return linux_setup().test_connection(data.port)
+        return setup_controller().test_connection(data.port)
 
     @app.post('/api/setup/connect', dependencies=gated('observe'))
     def setup_connect(data: SetupPort):
-        return linux_setup().connect(data.port)
+        return setup_controller().connect(data.port)
 
     @app.post('/api/setup/integrations/{service_id}/test', dependencies=gated('integrations'))
     def setup_test_integration(service_id: PublicService, data: SetupPort):
-        return linux_setup().integration(service_id, data.port, save=False)
+        return setup_controller().integration(service_id, data.port, save=False)
 
     @app.post('/api/setup/integrations/{service_id}/connect', dependencies=gated('integrations'))
     def setup_connect_integration(service_id: PublicService, data: SetupPort):
-        return linux_setup().integration(service_id, data.port, save=True)
+        return setup_controller().integration(service_id, data.port, save=True)
+
+    @app.post('/api/setup/integrations/{service_id}/disconnect', dependencies=gated('integrations'))
+    def disconnect_integration(service_id: PublicService, data: SetupPort):
+        if not windows:
+            raise HTTPException(404, 'Use local setup to remove the connection.')
+        return setup_controller().connections.disconnect(service_id, data.port)
+
+    @app.post('/api/setup/disconnect', dependencies=gated('observe'))
+    def disconnect_server(data: SetupPort):
+        if not windows:
+            raise HTTPException(404, 'Use local setup to remove the connection.')
+        return setup_controller().connections.disconnect('llm', data.port)
+
+    @app.post('/api/setup/workspace/local', dependencies=gated('model_launch'))
+    def local_engine(data: LocalEngine):
+        controller = windows_setup()
+        return backend.runs.setup_operation(lambda: controller.local_engine(data.backend, data.path, data.review_id))
+
+    @app.post('/api/setup/folder', dependencies=gated('scan'))
+    def setup_folder(data: Folder):
+        if not windows:
+            raise HTTPException(404, 'Use local setup to change the model folder.')
+        return backend.runs.setup_operation(lambda: setup_controller().folder(data.path, data.review_id))
 
     @app.get("/api/library")
     def library():
         models, engines = backend.engines.library()
+        root = backend.library.root if windows else backend.root
         return {
-            "models": models,
-            "model_entries": model_entries(models, engines),
-            "root": str(backend.root) if backend.root is not None else None,
+            # Group under the guards, but never publish private profile file roles.
+            "models": [{k: v for k, v in model.items() if k not in ('weights', 'companions')}
+                       if windows and model.get('engine', LLAMA_CPP) != LLAMA_CPP else model for model in models],
+            "model_entries": model_entries(models, engines, guarded=windows),
+            "root": str(root) if root is not None else None,
             "engine": engines[LLAMA_CPP],
             "engines": engines,
         }
 
     @app.post("/api/library/scan", dependencies=gated('scan'))
     def scan():
-        result = backend.library.scan()
+        result = backend.runs.setup_operation(setup_controller().scan) if windows else backend.library.scan()
         if setup is not None:
             setup.indexed_models_changed()
         return {"result": result}
@@ -424,13 +474,17 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
         return {"presets": backend.library.presets(model_id)}
 
     def save_options(model_id, options):
-        if windows:
-            from .engine import windows_workspace_options
+        if windows and getattr(backend.engines.engine_for(model_id), 'id', None) == LLAMA_CPP:
+            from .engine import validate_model_options, windows_workspace_options
 
             _, model = gguf_source(model_id)
             if not model['available']:
                 raise ValueError('Recheck the model file before saving a preset.')
-            if windows_workspace_options(options, backend.library.default_port)['port'] == port:
+            options = windows_workspace_options(options, backend.library.default_port, model=model)
+            validate_model_options(model, options)
+            if setup is not None and setup.integration_port_reserved(options['port']):
+                raise ValueError('Inference port is reserved for an optional integration.')
+            if options['port'] == port:
                 raise ValueError('Inference port cannot be the dashboard port.')
             # The catalog validates types/defaults without verifying or invoking an engine.
             return options
@@ -543,8 +597,8 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             "run": run,
             "services": rows,
             "services_status": services_status,
-            "gpu": backend.gpu() if supports('telemetry') else None,
-            "ram": ram_info() if supports('telemetry') else None,
+            "gpu": (backend.gpu(run.get('device')) if windows else backend.gpu()) if supports('telemetry') else None,
+            "ram": backend.ram() if supports('telemetry') and hasattr(backend, 'ram') else None,
         }
         if windows and setup is not None:
             result['workspace'] = cast('WindowsSetup', setup).workspace_status()
@@ -553,11 +607,11 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
             if not supervisor.available:
                 result["services"] = [{**row, "actions": []} for row in rows]
         if setup is not None and supports('observe'):
-            controller = linux_setup()
+            controller = setup_controller()
             observation = result['observation'] = controller.observation()
             # Keep the raw run and its launch guards unchanged. Only reconcile an
             # unowned collision on the exact port of the saved, matched listener.
-            if (observation and observation['state'] == 'reachable' and run.get('state') == 'conflict'
+            if (not windows and observation and observation['state'] == 'reachable' and run.get('state') == 'conflict'
                     and run.get('managed') is False and run.get('run_id') is None
                     and run.get('port') == observation['port'] and controller.observation_matches_listener(observation)):
                 result['observed_runtime'] = True
@@ -566,6 +620,12 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post("/api/services/{service_id}/{action}", dependencies=gated('integrations'))
     def service_action(service_id: str, action: str, data: ServiceAction):
         require_supervision()
+        if windows:
+            result = setup_controller().service_control(service_id, action, data.expected_action_token)
+            if result is not None:
+                return result
+            raise FeatureUnavailable({'available': False, 'reason': 'observe_only',
+                                      'detail': 'This connection has no managed controls.'})
         if backend.control is None:
             raise HTTPException(404, "No service controls configured.")
         if setup is not None:

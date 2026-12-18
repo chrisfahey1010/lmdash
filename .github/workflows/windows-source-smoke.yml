@@ -30,14 +30,46 @@ jobs:
       - name: Install Chromium for the production UI smoke
         working-directory: web
         run: npm.cmd exec -- playwright install chromium
+      - name: Compare the verified workspace and full option submissions
+        working-directory: web
+        env:
+          LMDASH_PLAYWRIGHT_PORT: '47483'
+        run: npm.cmd exec -- playwright test windows-workspace.spec.ts -g "inventory|submits all 17"
       - name: Install locked Python dependencies
         run: uv sync --locked --python 3.12
       - name: Boot the real dashboard and exercise the private NTFS profile
+        env:
+          LMDASH_BROWSER_SMOKE: '1'
         run: |
           Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
           uv run --locked python -c "import platform, sys; assert sys.platform == 'win32' and platform.machine() == 'AMD64'; print(platform.platform(), sys.version)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked python -m pytest -q -ra tests/test_windows_runtime.py tests/test_windows_profile.py tests/test_windows_process.py tests/test_windows_starter_assets.py tests/test_windows_workspace_assets.py tests/test_windows_cpu_starter.py tests/test_windows_workspace_gpu.py tests/test_windows_workspace_runs.py
+          $checks = Join-Path $env:RUNNER_TEMP 'native-windows-features.xml'
+          uv run --locked python -m pytest -q -ra --junitxml="$checks" tests/test_windows_runtime.py tests/test_windows_profile.py tests/test_windows_process.py tests/test_windows_starter_assets.py tests/test_windows_workspace_assets.py tests/test_windows_cpu_starter.py tests/test_windows_workspace_gpu.py tests/test_windows_workspace_runs.py tests/test_windows_telemetry.py tests/test_windows_observation.py tests/test_windows_integrations.py tests/test_windows_strata.py tests/test_windows_maya.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$features = Get-Content -LiteralPath $checks -Raw
+          $required = @(
+            'test_windows_setup_real_browser_and_unknown_listener',
+            'test_windows_workspace_browser_submission',
+            'test_all_workspace_overrides_and_reset_match_basic_adapter',
+            'test_workspace_trace_binds_native_submission_to_listener',
+            'test_native_argv_env_and_cwd',
+            'test_native_guards_hold_engine_dll_model_and_directories_until_release',
+            'test_native_vulkan_installs_separately_and_holds_its_backend',
+            'test_native_scan_stops_at_junction_and_rejects_hardlinks',
+            'test_offline_import_installs_private_reviewed_copy',
+            'test_native_memory',
+            'test_native_identified_python_service_checks_both_socket_ends',
+            'test_native_portable_job_stop_and_quit',
+            'test_prepared_engine_only_switch_and_exact_rollback',
+            'test_windows_prepared_profile_import_review_and_owned_readiness',
+            'test_native_strata_private_snapshot',
+            'test_windows_maya_blocked_before_dispatch'
+          )
+          foreach ($name in $required) {
+            $passed = @(Select-Xml -Xml $features -XPath "//testcase[@name='$name' and not(skipped or failure or error)]")
+            if ($passed.Count -ne 1) { throw "Required Windows feature result missing: $name" }
+          }
       - name: Download and run the pinned CPU model through the real dashboard
         env:
           LMDASH_WINDOWS_REAL_STARTER: '1'

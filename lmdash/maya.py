@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import tempfile
+from functools import partial
 from pathlib import Path
 
 from .adapters import LaunchSpec
@@ -51,6 +52,42 @@ def _flag_value(args, flag):
     return args[args.index(flag) + 1]
 
 
+def parse_profile(data, mode, require):
+    """Validate one prepared definition; the caller supplies platform file checks."""
+    if len(data) > 1024 * 1024:
+        raise ValueError('Maya profile is too large.')
+    cfg = json.loads(data.decode('utf-8-sig'))
+    if (not isinstance(cfg, dict) or cfg.get('model_name') != MODEL_NAME or cfg.get('backend') != 'hip'
+            or cfg.get('cwd') or cfg.get('api_key') or cfg.get('mixed_gpus')):
+        raise ValueError('Expected the prepared Inkling 2 Mini ROCm profile.')
+    args, env = cfg.get('args'), cfg.get('env')
+    if (not isinstance(args, list) or not args or not all(isinstance(a, str) and '\x00' not in a for a in args)
+            or not isinstance(env, dict) or env.get('IK2_RESIDENT_ONLY') != '1'):
+        raise ValueError('Maya profile must use the resident GPU configuration.')
+    require(cfg.get('exe'), 'Inkling executable', executable=True)
+    weights = require(_flag_value(args, '--model'), 'Inkling weights')
+    if weights.suffix.lower() != '.gguf':
+        raise ValueError('Expected Inkling GGUF weights.')
+    tokenizer = cfg.get('tokenizer')
+    if not isinstance(tokenizer, str) or not tokenizer:
+        raise ValueError('Missing Maya tokenizer path.')
+    require(str(Path(tokenizer) / 'vocab.json'), 'Inkling tokenizer')
+    if mode == 'dspark':
+        require(_flag_value(args, '--draft'), 'DSpark weights')
+    elif '--draft' in args or any(a.startswith('--draft=') for a in args):
+        raise ValueError('The plain Maya profile must not load a drafter.')
+    vision = cfg.get('vision')
+    if vision and not isinstance(vision, dict):
+        raise ValueError('Invalid Maya vision configuration.')
+    settings = validate_overrides({
+        'profile': mode, 'context': int(_flag_value(args, '--max-context')),
+        'kv': env.get('IK2_KV'), 'reasoning_effort': cfg.get('reasoning_effort'),
+        'max_output_tokens': cfg.get('max_output_tokens'), 'vision': bool(vision),
+        'idle_unload_s': cfg.get('idle_unload_s'), 'port': DEFAULT_PORT,
+    })
+    return cfg, settings
+
+
 class Maya:
     id = MAYA
 
@@ -82,37 +119,7 @@ class Maya:
         path = _file(self.root, f'local/{_NATIVE[mode]}', f'{mode} profile')
         with path.open('rb') as fp:
             data = fp.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
-            raise ValueError('Maya profile is too large.')
-        cfg = json.loads(data.decode('utf-8-sig'))
-        if (not isinstance(cfg, dict) or cfg.get('model_name') != MODEL_NAME or cfg.get('backend') != 'hip'
-                or cfg.get('cwd') or cfg.get('api_key') or cfg.get('mixed_gpus')):
-            raise ValueError('Expected the prepared Inkling 2 Mini ROCm profile.')
-        args, env = cfg.get('args'), cfg.get('env')
-        if (not isinstance(args, list) or not args or not all(isinstance(a, str) and '\x00' not in a for a in args)
-                or not isinstance(env, dict) or env.get('IK2_RESIDENT_ONLY') != '1'):
-            raise ValueError('Maya profile must use the resident GPU configuration.')
-        _file(self.root, cfg.get('exe'), 'Inkling executable', executable=True)
-        weights = _file(self.root, _flag_value(args, '--model'), 'Inkling weights')
-        if weights.suffix.lower() != '.gguf':
-            raise ValueError('Expected Inkling GGUF weights.')
-        tokenizer = cfg.get('tokenizer')
-        if not isinstance(tokenizer, str) or not tokenizer:
-            raise ValueError('Missing Maya tokenizer path.')
-        _file(self.root, str(Path(tokenizer) / 'vocab.json'), 'Inkling tokenizer')
-        if mode == 'dspark':
-            _file(self.root, _flag_value(args, '--draft'), 'DSpark weights')
-        elif '--draft' in args or any(a.startswith('--draft=') for a in args):
-            raise ValueError('The plain Maya profile must not load a drafter.')
-        vision = cfg.get('vision')
-        if vision and not isinstance(vision, dict):
-            raise ValueError('Invalid Maya vision configuration.')
-        settings = validate_overrides({
-            'profile': mode, 'context': int(_flag_value(args, '--max-context')),
-            'kv': env.get('IK2_KV'), 'reasoning_effort': cfg.get('reasoning_effort'),
-            'max_output_tokens': cfg.get('max_output_tokens'), 'vision': bool(vision),
-            'idle_unload_s': cfg.get('idle_unload_s'), 'port': DEFAULT_PORT,
-        })
+        cfg, settings = parse_profile(data, mode, partial(_file, self.root))
         return data, cfg, settings
 
     def _installation(self):

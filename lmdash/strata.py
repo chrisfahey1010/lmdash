@@ -79,6 +79,43 @@ def validate_overrides(options):
     return dict(options)
 
 
+def derived_config(source, native_plan, overrides):
+    cfg: dict[str, Any] = {**source, 'open_browser': False}
+    # A file reference bypasses the profile layer. Retain its effective serving overrides.
+    for key in ('parallel', 'batch_groups', 'max_queue', 'queue_timeout', 'batch_telemetry'):
+        value = native_plan['effective'].get(key)
+        if value is not None:
+            cfg[key] = value
+    flags = {flag: str(overrides[key]) for key, flag in _ENGINE_FLAGS.items() if key in overrides}
+    for key in ('args', 'args_written', 'user_args'):
+        if isinstance(cfg.get(key), list):
+            cfg[key] = _replace_flags(cfg[key], flags)
+    user_args = cfg.get('user_args', [])
+    if not isinstance(user_args, list):
+        raise ValueError('Invalid user_args in native Strata configuration.')
+    cfg['user_args'] = [*user_args, *(token for item in flags.items() for token in item)]
+    if 'drafting' in overrides:
+        cfg['drafting'] = overrides['drafting']
+    return cfg
+
+
+def effective_settings(plan, overrides):
+    args = plan.get('engine_argv')
+    args = args if isinstance(args, list) else []
+    settings = {
+        'context': _number(_flag(args, '--max-context')),
+        'kv': _flag(args, '--kv'),
+        'drafting': _flag(args, '--draft') or ('mtp' if '--mtp' in args else 'off'),
+        'parallel': plan['effective'].get('parallel'),
+        'vram_reserve_mib': _number(_flag(args, '--vram-reserve-mib')),
+        'conversation_cache_mib': _number(_flag(args, '--conversation-cache-mib')),
+    }
+    if any(key in settings and value != settings[key] for key, value in overrides.items()
+           if (key, value) != ('drafting', 'auto')):
+        raise ValueError('Strata could not apply all overrides. Check compatibility with this prepared profile.')
+    return settings
+
+
 class Strata:
     id = STRATA
 
@@ -189,22 +226,7 @@ class Strata:
     def _snapshot(self, source, native_plan, overrides):
         if self.config_dir is None:
             raise ValueError('Strata override storage is not configured.')
-        cfg: dict[str, Any] = {**source, 'open_browser': False}
-        # A file reference bypasses the profile layer. Retain its effective serving overrides.
-        for key in ('parallel', 'batch_groups', 'max_queue', 'queue_timeout', 'batch_telemetry'):
-            value = native_plan['effective'].get(key)
-            if value is not None:
-                cfg[key] = value
-        flags = {flag: str(overrides[key]) for key, flag in _ENGINE_FLAGS.items() if key in overrides}
-        for key in ('args', 'args_written', 'user_args'):
-            if isinstance(cfg.get(key), list):
-                cfg[key] = _replace_flags(cfg[key], flags)
-        user_args = cfg.get('user_args', [])
-        if not isinstance(user_args, list):
-            raise ValueError('Invalid user_args in native Strata configuration.')
-        cfg['user_args'] = [*user_args, *(token for item in flags.items() for token in item)]
-        if 'drafting' in overrides:
-            cfg['drafting'] = overrides['drafting']
+        cfg = derived_config(source, native_plan, overrides)
         # Preserve the source's paths/device environment, but keep custom run logs separate.
         self.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         cfg['log'] = str(self.config_dir / 'engine.log')
@@ -255,19 +277,7 @@ class Strata:
                             failure='Strata profile or installed components failed validation. Run strata doctor --profile to inspect.').get('report')
         if not isinstance(report, dict) or report.get('ok') is not True:
             raise ValueError('Strata profile or installed components failed validation. Run strata doctor --profile to inspect.')
-        args = plan.get('engine_argv')
-        args = args if isinstance(args, list) else []
-        settings = {
-            'context': _number(_flag(args, '--max-context')),
-            'kv': _flag(args, '--kv'),
-            'drafting': _flag(args, '--draft') or ('mtp' if '--mtp' in args else 'off'),
-            'parallel': plan['effective'].get('parallel'),
-            'vram_reserve_mib': _number(_flag(args, '--vram-reserve-mib')),
-            'conversation_cache_mib': _number(_flag(args, '--conversation-cache-mib')),
-        }
-        if any(key in settings and value != settings[key] for key, value in overrides.items()
-               if (key, value) != ('drafting', 'auto')):
-            raise ValueError('Strata could not apply all overrides. Check compatibility with this prepared profile.')
+        settings = effective_settings(plan, overrides)
         if not any(candidate['id'] == model['id'] and candidate['revision'] == model['revision'] for candidate in self.models()):
             raise ValueError('The Strata profile changed. Refresh the library and review it before launching.')
         argv = [str(self.binary), *base, '--output', 'jsonl']

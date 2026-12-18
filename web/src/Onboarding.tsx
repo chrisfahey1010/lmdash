@@ -12,7 +12,7 @@ type Props={
   startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
   visible:boolean; waitingPlatform:boolean; previewIssue?:string; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
   runtime:Status|null; onStartStarter:(request:ReviewedStarterLaunch)=>Promise<void>; onTestStarter:(id:string,invocation:string)=>Promise<string>; onStopStarter:(id:string)=>void;
-  refreshObservation:()=>Promise<void>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
+  refreshObservation:()=>Promise<number|undefined>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };
 
@@ -32,23 +32,33 @@ function engineRegistrationIssue(reason:string){
   }
 }
 
-function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refreshObservation:Props['refreshObservation']}){
+function ConnectServer({saved,refreshObservation,windows}:{windows:boolean;saved:Observation|null;refreshObservation:Props['refreshObservation']}){
   const [entered,setEntered]=useState<string|undefined>(),[tested,setTested]=useState<Observation|null>(null);
-  const [busy,setBusy]=useState<'test-connection'|'connect'|null>(null),[error,setError]=useState('');
+  const [busy,setBusy]=useState<'test-connection'|'connect'|'disconnect'|null>(null),[error,setError]=useState('');
   const [confirmed,setConfirmed]=useState(false);
   const input=useRef<HTMLInputElement>(null);
   useLayoutEffect(()=>{input.current?.focus();},[]);
   const value=entered??(saved?String(saved.port):'');
   const port=Number(value);
   const valid=/^\d{1,5}$/.test(value)&&port>=1024&&port<=65535;
-  const canConfirm=tested?.port===port&&tested.state==='reachable'&&!confirmed;
-  async function request(action:'test-connection'|'connect'){
+  const recheck=windows&&saved?.port===port;
+  const unverified=windows&&(confirmed&&!recheck||recheck&&saved?.state!=='reachable'&&(!tested||tested.state==='reachable'));
+  const canConfirm=!recheck&&tested?.port===port&&tested.state==='reachable'&&!confirmed;
+  async function request(action:'test-connection'|'connect'|'disconnect'){
     if(busy||!valid||action==='connect'&&!canConfirm)return;
     setError('');setTested(null);setConfirmed(false);setBusy(action);
     try{
+      if(action==='disconnect'){
+        if(!recheck)return;
+        await api('/setup/disconnect',{port});
+        if(await refreshObservation()!==undefined)throw new Error('Disconnect not confirmed.');
+        setEntered('');return;
+      }
       const result=await api<Observation>(`/setup/${action}`,{port});
+      if(result.port!==port)throw new Error('Unexpected connection port. Try again.');
+      const readback=await refreshObservation();
+      if(windows&&action==='connect'&&result.state==='reachable'&&readback!==port)throw new Error('Could not verify the saved connection.');
       setTested(result);
-      await refreshObservation();
       setConfirmed(action==='connect'&&result.state==='reachable');
     }catch(e){setError(errorText(e));}finally{setBusy(null);}
   }
@@ -59,18 +69,26 @@ function ConnectServer({saved,refreshObservation}:{saved:Observation|null;refres
       <label className="field setup-port">Local server port<input ref={input} type="text" inputMode="numeric" placeholder="e.g. 8080" value={value} aria-describedby="setup-port-help" onChange={e=>{setEntered(e.target.value);setTested(null);setConfirmed(false);setError('');}} readOnly={!!busy}/></label>
       <p id="setup-port-help" className="field-help">Enter a number from 1024 to 65535, not a URL.</p>
       <div className="setup-actions">
-        <button disabled={!!busy||!valid}>Test connection</button>
+        <button disabled={!!busy||!valid}>{recheck?'Recheck connection':'Test connection'}</button>
+        {recheck&&<button type="button" disabled={!!busy} onClick={()=>void request('disconnect')}>Disconnect server</button>}
         <button className="primary" type="button" disabled={!!busy||!valid||!canConfirm} onClick={()=>void request('connect')}>Connect (observe-only)</button>
       </div>
     </form>
     {error&&<Alert>{error}</Alert>}
     <div className="setup-result" role="status">
-      {busy?<p>{busy==='connect'?'Saving and checking the connection…':'Checking the model list…'}</p>:tested&&<>
-        {tested.state==='reachable'&&<strong>{confirmed?'Connected (observe-only)':'Model API found. Select Connect to save this check.'}</strong>}
-        <ReportedModels observation={tested}/>
+      {busy?<p>{busy==='connect'?'Saving and checking the connection…':'Checking the model list…'}</p>:
+      unverified?<p>Recheck this saved connection. The current listener is unverified.</p>:tested&&<>
+        {tested.state==='reachable'&&<strong>{confirmed||recheck?'Saved (observe-only) · Last check succeeded':'Model API found. Select Connect to save this check.'}</strong>}
+        <ReportedModels observation={recheck&&tested.state==='reachable'&&saved?saved:tested}/>
       </>}
     </div>
   </section>;
+}
+
+function localTitle(data:SetupStatus|null){
+  const caps=data?.capabilities;
+  return caps?.platform==='windows'&&!caps.model_launch.available&&!caps.starter.available
+    ?'Set up the model library':'Run a model on this computer';
 }
 
 function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visible,refreshSetup,onPrepareStarter,runtime,onStartStarter,onTestStarter,onStopStarter,onCheck,onUseEngine,onJump,onConnectRoute}:
@@ -100,13 +118,28 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
   }
 
   return <section className="setup-route" aria-labelledby="setup-local-title">
-    <h3 id="setup-local-title" ref={title} tabIndex={-1}>Run a model on this computer</h3>
+    <h3 id="setup-local-title" ref={title} tabIndex={-1}>{localTitle(data)}</h3>
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
-    {data?.starter&&<CpuStarter windows={windows} starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
+    {data?.starter&&data.capabilities?.starter.available!==false&&<CpuStarter windows={windows} starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
+    {windows&&data.diagnostics&&<div>
+      <p>CPU: {data.diagnostics.cpu} · Vulkan: {data.diagnostics.vulkan} · Default port: {data.diagnostics.inference_port}</p>
+      <p>Available models: {data.diagnostics.available_models} · Model folder: {data.diagnostics.folder_configured?'configured':'not set'}</p>
+      {data.diagnostics.model_root&&<p><code>{data.diagnostics.model_root}</code></p>}
+      {data.diagnostics.dashboard_port&&<p>Dashboard: 127.0.0.1:{data.diagnostics.dashboard_port}</p>}
+      {Object.entries(data.diagnostics.connections??{}).map(([name,port])=><p key={name}>{name==='llm'?'Running server':name} · Saved port: {port}</p>)}
+      <p>{data.diagnostics.next}</p>
+      {data.diagnostics.blocked_engines&&Object.keys(data.diagnostics.blocked_engines).length>0&&<details>
+        <summary>Other inference engines</summary>
+        {Object.entries(data.diagnostics.blocked_engines).map(([id,reason])=><p key={id}>{reason}</p>)}
+        <p>Use a prepared Linux installation for these workflows.</p>
+      </details>}
+    </div>}
     {windows&&<div className="setup-actions">
-      {data.capabilities?.model_launch.available?<><p>To run your own text GGUF, choose CPU or Vulkan in the Launch Workspace. Download and verify just the engine you need there; you do not need the starter model.</p>
-        <button disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Open Launch Workspace</button></>:
-        <p>Imported GGUFs can be added to the library and used to save presets, but only the pinned CPU starter can run in this preview.</p>}
+      {needsModelFolder&&<p>Choose Set model folder in the Model library to scan a local NTFS folder.</p>}
+      {canScan&&<button disabled={locked||busy} onClick={()=>onJump('scan')}>Scan configured folder</button>}
+      {data.capabilities?.model_launch.available?<><p>To run your own GGUF, choose CPU or Vulkan in the Launch workspace. Download and verify just the engine you need there; you do not need the starter model.</p>
+        <button disabled={locked||busy||!canPreview} onClick={()=>onJump('preview')}>Open Launch workspace</button></>:
+        <p>{data.capabilities?.starter.available?'Imported GGUFs can be added to the library and used to save presets, but only the pinned CPU starter can run in this preview.':data.capabilities?.model_launch.detail}</p>}
       <button disabled={locked||busy} onClick={()=>onJump('add')}>Add a GGUF you already have</button></div>}
     {data&&!windows&&<ol className="setup-steps">
       <li>
@@ -166,7 +199,7 @@ function PreviewSetup({previewIssue,locked,error,onCheck,onJump,onSkip}:Props){
     catch(e){setIssue(errorText(e));}finally{setChecking(false);}
   }
   return <>
-    <p>{previewIssue} You can add a local GGUF file in place and save a basic preset.</p>
+    <p>{previewIssue} You can add a local GGUF file in place and save a launch preset.</p>
     <div className="setup-actions">
       <button className="primary" disabled={locked||checking} onClick={()=>onJump('add')}>Add a GGUF you already have</button>
       <button aria-disabled={checking} onClick={()=>void check()}>Check again</button>
@@ -181,24 +214,27 @@ export default function Onboarding(props:Props){
   const {startLocal,data,waitingPlatform,previewIssue,refreshObservation,onSkip}=props;
   const title=useRef<HTMLHeadingElement>(null);
   const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
+  const observe=data?.capabilities?.observe.available;
+  const windows=data?.capabilities?.platform==='windows';
+  const saved=windows?props.runtime?.observation??null:data?.observation??null;
   const windowsCpu=data?.capabilities?.platform==='windows'&&data.capabilities.starter.available;
   const windowsWorkspace=data?.capabilities?.platform==='windows'&&data.capabilities.model_launch.available;
   useLayoutEffect(()=>{if(!startLocal||previewIssue)title.current?.focus();},[startLocal,previewIssue]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
-    {waitingPlatform?<p role="status">Checking setup…</p>:windowsCpu||windowsWorkspace?<>
+    {waitingPlatform?<p role="status">Checking setup…</p>:!observe&&(windowsCpu||windowsWorkspace)?<>
       <LocalModel {...props} onConnectRoute={()=>{}}/>
       <div className="setup-actions"><button onClick={onSkip}>Skip for now</button></div>
-    </>:previewIssue?<PreviewSetup {...props}/>:<>
+    </>:previewIssue&&!observe?<PreviewSetup {...props}/>:<>
     {data?.config_read_only?<Alert>Setup can’t safely edit this configuration. The workspace still uses the settings it read at startup. To enable Setup changes, use a regular, user-owned <code>config.toml</code> and restart LMDash.</Alert>:<p>Connect a server you already run, or set up a model on this computer. Nothing starts just by opening this guide.</p>}
     <div className="setup-actions">
       {!data?.config_read_only&&<>
         <button aria-pressed={route==='connect'} onClick={()=>setRoute('connect')}>Connect a running server</button>
-        <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>Run a model on this computer</button>
+        <button aria-pressed={route==='local'} onClick={()=>setRoute('local')}>{localTitle(data)}</button>
       </>}
       <button onClick={onSkip}>Skip for now</button>
     </div>
-    {!data?.config_read_only&&route==='connect'&&<ConnectServer saved={data?.observation??null} refreshObservation={refreshObservation}/>}
+    {!data?.config_read_only&&route==='connect'&&<ConnectServer windows={windows} saved={saved} refreshObservation={refreshObservation}/>}
     {!data?.config_read_only&&route==='local'&&<LocalModel {...props} onConnectRoute={()=>setRoute('connect')}/>}
     </>}
   </section>;
