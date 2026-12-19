@@ -95,3 +95,7 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.block-reason .find-engine { min-height: auto; padding: .2rem .45rem; font-size: inherit; }
+.existing-llama, .existing-llama form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+.existing-llama code { font-size: .77rem; line-height: 1.5; overflow-wrap: anywhere; }
+.existing-llama .transition { grid-template-columns: minmax(0, 1fr); justify-items: start; }

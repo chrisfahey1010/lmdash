@@ -1,5 +1,5 @@
 import {useEffect,useId,useRef,useState} from 'react';
-import {api,placement,errorText,StarterAssetError,VulkanCacheError,type SetupStatus,type StarterJob,type Workspace,type Options} from './api';
+import {api,localEngine,type LocalReview,placement,errorText,StarterAssetError,VulkanCacheError,type SetupStatus,type StarterJob,type Workspace,type Options} from './api';
 import {Alert} from './components';
 import {workspaceDevices} from './launch';
 
@@ -38,7 +38,7 @@ export default function WorkspaceEngineSetup({recoveryKey,choice,setChoice,layer
   const [rejected,setRejected]=useState(false);
   const recovery=rejected||job?.state==='failed'&&job.recovery?.asset_id===(isGpu?'llama-vulkan':'llama-cpu');
   const [folder,setFolder]=useState('');
-  const [review,setReview]=useState<{review_id:string;build:string;directory:string;files:string[]}|null>(null);
+  const [review,setReview]=useState<LocalReview|null>(null);
   const guard=useRef(false),jobRevision=useRef(0);
   const verify=useRef<HTMLButtonElement>(null),transfer=useRef<HTMLButtonElement>(null);
   const title=useId();
@@ -104,7 +104,7 @@ export default function WorkspaceEngineSetup({recoveryKey,choice,setChoice,layer
       <label className="field">Engine folder<input value={folder} disabled={locked||busy} onChange={e=>{setFolder(e.target.value);setReview(null);}}/></label>
       {review&&<p className="field-help">{review.build} · {review.directory} · {review.files.join(', ')}</p>}
       <button type="button" disabled={locked||busy||!folder.trim()} onClick={()=>void perform(async()=>{
-        const result=await api<NonNullable<typeof review>>('/setup/workspace/local',{backend:isGpu?'vulkan':'cpu',path:folder,review_id:review?.review_id});
+        const result=await localEngine(isGpu?'vulkan':'cpu',folder,review?.review_id);
         if(!review)setReview(result);
         else{setReview(null);await refresh();}
       })}>{review?'Import reviewed files':'Review installation'}</button>

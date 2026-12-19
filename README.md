@@ -8,6 +8,8 @@ See [Ubuntu download and installation instructions](https://lmdash.org/) for cur
 
 Open **LMDash** from the app menu and choose **Get started**. You don't need an AI agent, a model, or an inference engine to begin. Choose **Run a model on this computer** for the optional CPU starter, **Connect a running server**, or **Skip for now**. Return from **Help → Setup**. See [SETUP.md](SETUP.md) for the first-response walkthrough or terminal alternatives.
 
+**Already have llama.cpp?** In this checkout, choose **Use existing llama.cpp** on the welcome screen. Linux can use your existing `llama-server` in place. Windows can import matching CPU or Vulkan files without downloading them. If you already run a server, connect to it without transferring control. See [Use an existing llama.cpp installation](SETUP.md#use-an-existing-llamacpp-installation).
+
 ### Windows 11 x64
 
 Use the [download page](https://lmdash.org/) and the release notes for the exact installed version. The v0.1.2-beta.1 workspace and the earlier starter-only beta do not include the changes in this checkout. The per-user installer bundles the dashboard runtime, not an inference engine, graphics driver or model. Git, Node.js, Python and `uv` are not required to use the installer.

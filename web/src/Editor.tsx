@@ -14,6 +14,7 @@ function launchPreset(config:LaunchConfiguration, fallback:Options, presets:Pres
 }
 export type LlamaDraft={options:Options;presetId:string;customInput?:string};
 type Props={model:LlamaModel;modelName:string;engine:Engine;run:Run|null;observedPort?:number;locked:boolean;controlIssue:string;previewIssue:string;libraryError:string;refreshModel:()=>Promise<void>;onLaunch:(payload:LaunchRequest)=>void;engineChoice:ReactNode;rememberedDraft?:LlamaDraft;onDraft:(draft:LlamaDraft)=>void;
+  findEngine?:()=>void;
   windows?:{workspace?:Workspace;reviewVersion:number;setup:(layers:Options['gpu_layers'],choice:string,setChoice:(id:string)=>void)=>ReactNode}};
 function basicPresetIssue({alias,context,port}:Options){
   if(!/^[\p{L}\p{N}_][\p{L}\p{N}_ .:/+\-]{0,127}$/u.test(alias))return 'Enter a served alias of 1–128 characters starting with a letter, number, or underscore.';
@@ -21,7 +22,7 @@ function basicPresetIssue({alias,context,port}:Options){
   if(!Number.isInteger(port)||Number(port)<1024||Number(port)>65535)return 'Port must be a whole number from 1024 to 65535.';
   return '';
 }
-export default function Editor({model,modelName,engine,run,observedPort,locked,controlIssue,previewIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft,windows}:Props){
+export default function Editor({model,modelName,engine,run,observedPort,locked,controlIssue,previewIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft,findEngine,windows}:Props){
   const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId();
   const [initialLaunch]=useState(()=>(run?.engine??'llama.cpp')==='llama.cpp'&&run?.configuration?.model_id===model.id?run.configuration:undefined);
   const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[saveAs,setSaveAs]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
@@ -157,7 +158,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
        model={model} edit={edit} issue={issue} previewBlock={previewBlock} locked={locked} refresh={refreshModel} basic={!!basic}/></>}
     </div>{previewIssue?<div className="launch-bar"><p className="block-reason"><Unplug aria-hidden="true"/>{previewIssue}</p></div>:windows?<LaunchBar preserveFocus run={run} port={options?.port??''} block={windowsBlock} setupLink={!engineKey&&!!selected} disabled={locked||saving||!shown?.preview} unchanged={!!unchanged} onLaunch={()=>{
       if(options&&shown?.preview&&engineKey)onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options,preset_id:presetId||null,windowsReview:{presetName:base?.name,preview:shown.preview,engineKey,runKey}});
-    }}/>:<LaunchBar run={run} port={options?.port??''} block={controlIssue||block} disabled={!options||locked} unchanged={!!unchanged} onLaunch={()=>options&&onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options:{...options},preset_id:presetId||null})}/>}
+    }}/>:<LaunchBar findEngine={!engine.available?findEngine:undefined} run={run} port={options?.port??''} block={controlIssue||block} disabled={!options||locked} unchanged={!!unchanged} onLaunch={()=>options&&onLaunch({engine:'llama.cpp',model_id:model.id,name:modelName,options:{...options},preset_id:presetId||null})}/>}
     {saveAs&&<Modal title="Save a new preset" overline="Launch configuration" onClose={closeSaveAs}><form className="dialog-body" onSubmit={e=>{e.preventDefault();void savePreset(true);}}><p>Save these options for <strong>{model.name}</strong>. The selected preset stays unchanged.</p><label className="field">Preset name<input autoFocus required maxLength={80} value={name} onChange={e=>setName(e.target.value)}/></label>{(saveError||saveBlock)&&<Alert>{saveError||saveBlock}</Alert>}<div className="dialog-actions"><button type="button" disabled={saving} onClick={closeSaveAs}>Cancel</button><button className="preset-save" disabled={saving||!name.trim()||!!saveBlock}><Save/> Save as new preset</button></div></form></Modal>}</>;
 }
 export function NoModel({loaded,openLibrary,strata,canScan}:{loaded:boolean;openLibrary?:()=>void;strata?:boolean;canScan:boolean}){

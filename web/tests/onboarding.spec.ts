@@ -1896,3 +1896,83 @@ test('Windows identifies unqualified prepared engines in Setup without registrat
   await expect(guide(page).getByRole('button',{name:/Strata|Maya/})).toHaveCount(0);
   expect(f.setupPosts).toEqual([]);
 });
+
+test('existing llama.cpp: review one Linux build and retry without a download',async({page})=>{
+  const f=await setupFixture(page,{model:true});
+  f.dashboard.engine.available=false;
+  Object.assign(f.dashboard.engine,{detail:'No llama.cpp executable configured.'});
+  const calls:unknown[]=[];
+  const build={path:'/home/me/Applications/llama.cpp-vulkan/build/bin/llama-server',review_id:'b'.repeat(64)};
+  await page.route('**/api/setup/llama/*',route=>{
+    const req=route.request(),body=req.postDataJSON();calls.push(body);
+    if(req.url().endsWith('/find'))return route.fulfill({json:{configured:null,candidates:body.path?[build]:[]}});
+    if(calls.length===3)return route.fulfill({json:{...f.setup,engine:{state:'unsupported',reason:'engine_candidate_unsupported',candidates:[]}}});
+    f.setup.engine={state:'available',reason:'engine_capabilities_verified',candidates:[]};
+    f.dashboard.engine.available=true;
+    return route.fulfill({json:f.setup});
+  });
+  await page.goto('/');
+  const bar=page.locator('.block-reason');
+  await expect(bar).toContainText('No llama.cpp executable configured.');
+  expect(calls).toEqual([]);
+  await bar.getByRole('button',{name:'Find llama.cpp'}).click({timeout:2500});
+  const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('No llama-server found');
+  await dialog.getByLabel('Folder or executable').fill('/home/me/Applications/llama.cpp-vulkan');
+  await dialog.getByRole('button',{name:'Find here'}).click();
+  await expect(dialog).toContainText(build.path);
+  const use=dialog.getByRole('button',{name:'Verify & use'});
+  await use.press('Enter');
+  await expect(dialog.getByRole('alert')).toContainText('compatibility');
+  await use.click();
+  await expect(dialog).toContainText('Engine ready');
+  await dialog.getByRole('button',{name:'Done'}).click();
+  await expect(bar).toHaveCount(0);
+  expect(calls).toEqual([{}, {path:'/home/me/Applications/llama.cpp-vulkan'},build,build]);
+  expect(f.setupPosts).toEqual([]);
+});
+
+test('existing llama.cpp: Windows discovery and import before adding a model',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  await page.setViewportSize({width:390,height:830});
+  const directory='C:\\Users\\Alex\\Downloads\\llama-b12359-bin-win-vulkan-x64';
+  const files=['llama-server.exe','ggml-vulkan.dll'];
+  const calls:unknown[]=[];
+  const review_id='c'.repeat(64);
+  await page.route('**/api/setup/llama/find',route=>route.fulfill({json:{configured:null,candidates:[{directory,path:directory+'\\llama-server.exe',backends:['cpu','vulkan']}]}}));
+  await page.route('**/api/setup/workspace/local',route=>{
+    calls.push(route.request().postDataJSON());
+    return route.fulfill({json:{directory,review_id,files,build:'llama-b12359-win-vulkan-x64'}});
+  });
+  await page.route('**/api/setup/workspace/gpu/verify',route=>{
+    calls.push('verify');
+    return route.fulfill({json:{...f.setup,workspace:{cpu:{state:'missing'},gpu:{state:'verified'}}}});
+  });
+  await page.goto('/');
+  await page.getByRole('button',{name:'Use existing llama.cpp'}).click({timeout:2500});
+  const dialog=page.getByRole('dialog');
+  await dialog.getByRole('button',{name:'Review Vulkan'}).click({timeout:2500});
+  await expect(dialog).toContainText('ggml-vulkan.dll');
+  expect(calls).toEqual([{backend:'vulkan',path:directory}]);
+  expect(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBeTruthy();
+  await dialog.getByRole('button',{name:'Import & verify'}).click();
+  await expect(dialog).toContainText('Engine ready');
+  expect(calls).toEqual([{backend:'vulkan',path:directory},{backend:'vulkan',path:directory,review_id},'verify']);
+  expect(f.setupPosts).toEqual([]);
+  await dialog.getByRole('button',{name:'Add GGUF'}).click();
+  await expect(page.getByRole('button',{name:'Add GGUF',exact:true})).toBeFocused();
+});
+
+test('existing llama.cpp: other Windows builds can go straight to observe-only setup',async({page})=>{
+  const f=await setupFixture(page,{windowsCpu:true,connections:true});
+  await page.route('**/api/setup/llama/find',route=>route.fulfill({json:{configured:null,candidates:[{
+    path:'C:\\Tools\\llama-server.exe',issue:'Different llama.cpp build.'
+  }]}}));
+  await page.goto('/');await open(page);await local(page);
+  await guide(page).getByRole('button',{name:'Use existing llama.cpp'}).click();
+  const dialog=page.getByRole('dialog');
+  await expect(dialog).toContainText('Different llama.cpp build.');
+  await dialog.getByRole('button',{name:'Connect a running server'}).click({timeout:2000});
+  await expect(guide(page).getByLabel('Local server port')).toBeFocused();
+  expect(f.setupPosts).toEqual([]);
+});

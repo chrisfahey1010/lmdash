@@ -1,5 +1,15 @@
 # Set up LMDash
 
+## Use an existing llama.cpp installation
+
+Choose **Use existing llama.cpp** on the welcome screen or in **Help → Setup → Run a model on this computer**. On Linux, **Find llama.cpp** beside the launch warning opens the same dialog. You don't need a model to do this. The search checks common installation and build folders and the dashboard's `PATH`, not your whole disk. It doesn't run a candidate, download files or start a server.
+
+- **Linux:** Choose the `llama-server` you trust and select **Verify & use**. If it isn't listed, paste a full file or folder path (for example `~/llama.cpp` or `/opt/llama.cpp/build/bin`) and choose **Find here**. The check runs `--version` and `--help` in place. A successful check saves that path for all llama.cpp models. Keep its libraries alongside it. Reverify after restarting LMDash or rebuilding the engine. If a location is rejected, check that the file is executable and that other users cannot modify the build or its parent folders.
+- **Windows x64:** Paste the extracted folder or `llama-server.exe` path if needed. Choose **Review CPU** or **Review Vulkan**, then **Import & verify**. Managed launch requires matching upstream b12359 files on local NTFS. LMDash checks the executable and required DLLs, copies only reviewed files to a private cache, then verifies the cached engine. No installer or new download is required. Set **GPU layers** to 0 for CPU or choose Vulkan in the workspace. After restarting, verify the cached engine again.
+- **Already serving, or using a different Windows build?** Start your own server if needed. Choose **Connect a running server**, enter its local port, test it and connect. This shows the last checked model list; LMDash cannot launch, switch or stop an external server.
+
+For managed launch, choose **Add GGUF** or select a model already in your library. Review the launch settings before starting it. The guided CPU starter is separate and optional.
+
 ## Run your first model from the dashboard
 
 See the [Ubuntu download and installation instructions](https://lmdash.org/) for current availability. On Ubuntu 24.04 (64-bit Intel or AMD), open the installed LMDash app and choose **Get started → Run a model on this computer**. These steps use the pinned, text-only CPU starter. They don't require a GPU driver or administrator access after the `.deb` is installed. The dashboard shows the source and size of each download before you approve it.

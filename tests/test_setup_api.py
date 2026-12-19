@@ -708,3 +708,109 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
             assert client.get('/api/setup/status').json()['manual_command'] == manual
             path.unlink()
             assert client.get('/api/setup/status').json().get('manual_command') is None
+
+def test_existing_llama_discovery_review_and_restart(profile, monkeypatch):
+    home = profile / 'home'
+    marker = profile / 'called'
+    source = home / 'llama.cpp/build/bin/llama-server'
+    portable = home / 'Applications/llama.cpp-b123-vulkan/llama-server'
+    for binary in (source, portable):
+        binary.parent.mkdir(parents=True)
+        fake_build(binary, CORE_FLAGS, marker=marker)
+    monkeypatch.setenv('PATH', f'.:{source.parent}:{portable.parent}')
+    settings = Settings.load()
+    backend = backend_for(settings, default_port=spare_port())
+    with client_for(backend, settings) as client:
+        find = '/api/setup/llama/find'
+        use = '/api/setup/llama/use'
+        result = client.post(find, json={})
+        assert result.is_success, result.text
+        choices = result.json()['candidates']
+        assert sorted(row['path'] for row in choices) == sorted(map(str, (source, portable)))
+        assert not marker.exists()
+        assert settings.config_path.read_text() == 'version = 1\n'
+        chosen = next(row for row in choices if row['path'] == str(portable))
+        request = {'path': chosen['path'], 'review_id': chosen['review_id']}
+        assert client.post(use, json={**request, 'path': str(source)}).status_code == 409
+        assert not marker.exists()
+        assert client.post(use, json=request).json()['engine']['state'] == 'available'
+        assert marker.read_text().splitlines() == ['--version', '--help']
+        assert Settings.load().registered_llama_binary == portable
+        assert client.get('/api/library').json()['engine']['available']
+        assert client.post(use, json=request).status_code == 409
+    settings = Settings.load()
+    with client_for(backend_for(settings, default_port=spare_port()), settings) as client:
+        assert client.get('/api/setup/status').json()['engine']['reason'] == 'engine_registered_unchecked'
+        assert client.post(find, json={}).json()['configured'] == str(portable)
+        assert marker.read_text().splitlines() == ['--version', '--help']
+
+def test_existing_llama_private_build_permissions_and_stale_file(profile, monkeypatch):
+    import grp
+    import pwd
+    home = profile / 'home'
+    home.chmod(0o750)
+    marker = profile / 'called'
+    folder = home / 'My builds/llama.cpp/build/bin'
+    folder.mkdir(parents=True)
+    folder.chmod(0o775)
+    binary = fake_build(folder / 'llama-server', CORE_FLAGS, marker=marker)
+    binary.chmod(0o775)
+    user = pwd.getpwuid(os.geteuid())
+    monkeypatch.setattr(pwd, 'getpwall', lambda: [user])
+    members = []
+    monkeypatch.setattr(grp, 'getgrgid', lambda gid: grp.struct_group((user.pw_name, 'x', gid, members)))
+    settings = Settings.load()
+    with client_for(backend_for(settings, default_port=spare_port()), settings) as client:
+        def lookup():
+            return client.post('/api/setup/llama/find', json={'path': '"~/My builds/llama.cpp"'}).json()['candidates'][0]
+        choice = lookup()
+        assert choice.get('review_id'), choice
+        members.append('another')
+        assert 'issue' in lookup()
+        members.clear()
+        binary.chmod(0o777)
+        assert 'issue' in lookup()
+        binary.chmod(0o775)
+        assert client.post('/api/setup/llama/use', json=choice).status_code == 409
+        assert not marker.exists() and Settings.load().registered_llama_binary is None
+        assert client.post('/api/setup/llama/use', json=lookup()).json()['engine']['state'] == 'available'
+        assert client.get('/api/setup/status').json()['engine']['state'] == 'available'
+
+def test_existing_llama_reverify_preserves_configured_alias_and_failed_replacement(profile):
+    source = fake_build(profile / 'llama-server', CORE_FLAGS)
+    alias = profile / 'link'
+    alias.symlink_to(source)
+    settings = Settings.load()
+    settings.initialize()
+    original = f'version = 1\nllama_binary = "{alias}"  # user choice\n'.encode()
+    settings.config_path.write_bytes(original)
+    settings = Settings.load()
+    alternate = profile / 'alt/llama-server'
+    alternate.parent.mkdir()
+    fake_build(alternate, [])
+    with client_for(backend_for(settings, default_port=spare_port()), settings) as client:
+        for path in (source, alternate):
+            found = client.post('/api/setup/llama/find', json={'path': str(path)}).json()
+            assert found['configured'] == str(source)
+            result = client.post('/api/setup/llama/use', json=found['candidates'][0]).json()
+            assert result['engine']['state'] == ('available' if path == source else 'unsupported')
+            assert settings.config_path.read_bytes() == original
+            assert client.get('/api/library').json()['engine']['available']
+
+def test_existing_llama_denies_unsafe_and_changed_locations(profile):
+    folder = profile / 'untrusted'
+    folder.mkdir()
+    folder.chmod(0o777)
+    binary = fake_build(folder / 'llama-server', CORE_FLAGS)
+    settings = Settings.load()
+    with client_for(backend_for(settings, default_port=spare_port()), settings) as client:
+        def candidate():
+            return client.post('/api/setup/llama/find', json={'path': str(folder)}).json()['candidates'][0]
+        assert 'issue' in candidate()
+        folder.chmod(0o700)
+        approved = candidate()
+        assert client.post('/api/setup/llama/use', json=approved).json()['engine']['state'] == 'available'
+        assert client.get('/api/library').json()['engine']['available']
+        folder.chmod(0o777)
+        assert not client.get('/api/library').json()['engine']['available']
+        assert binary.exists()

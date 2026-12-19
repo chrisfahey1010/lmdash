@@ -564,3 +564,34 @@ def test_interrupted_windows_config_publish_requires_reopen(tmp_path, monkeypatc
         assert reopened.settings.observe_llm_port == 18381
         reopened.update(observe_llm_port=18381)
         assert profile.read_config() == saved
+
+def test_find_existing_windows_llama_no_model_or_execution(tmp_path, monkeypatch):
+    from test_windows_observation import client_for
+    from lmdash import windows_profile as fs
+    from hashlib import sha256
+
+    folder = tmp_path / 'Local apps' / 'llama.cpp'
+    folder.mkdir(parents=True)
+    binary = folder / 'llama-server.exe'
+    binary.write_bytes(b'match')
+    monkeypatch.setenv('PATH', str(folder))
+    monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(fs, 'hold_local_directory', _portable_local_file)
+    monkeypatch.setattr(fs, 'hold_local_file', _portable_local_file)
+    with _portable_profile(tmp_path / 'Profile') as profile, client_for(profile) as (client, app):
+        app.setup.probe = lambda *a, **kw: pytest.fail('discovery must not execute anything')
+        monkeypatch.setattr(app.setup.assets, '_engine_files', lambda: {
+            binary.name: (5, sha256(b'match').hexdigest()), 'ggml.dll': (3, sha256(b'dll').hexdigest())})
+        find = '/api/setup/llama/find'
+        for request in ({}, {'path': f'"{binary}"'}, {'path': str(folder)}):
+            response = client.post(find, json=request)
+            assert response.is_success, response.text
+            [candidate] = response.json()['candidates']
+            assert candidate == {'path': str(binary), 'directory': str(folder), 'backends': ['cpu']}
+        (folder / 'ggml-vulkan.dll').touch()
+        assert client.post(find, json={}).json()['candidates'][0]['backends'] == ['cpu', 'vulkan']
+        assert client.post('/api/setup/workspace/local', json={'path': str(folder), 'backend': 'cpu'}).status_code == 422
+        binary.write_bytes(b'other')
+        assert 'issue' in client.post(find, json={}).json()['candidates'][0]
+        assert not app.setup.assets.root.exists()

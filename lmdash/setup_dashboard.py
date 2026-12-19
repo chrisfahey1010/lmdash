@@ -21,6 +21,7 @@ from .adapters import LLAMA_CPP, LaunchSpec, LlamaCpp
 from .endpoints import ListenerKind, LoopbackEndpoint, ProbeState, probe_models
 from .engine import file_signature, files_current, pinned_cpu_starter_argv
 from .library import Library
+from .llama_discovery import clean_path, linux_hints
 from .services import (LEGACY_SERVICE_IDS, LEGACY_SOCKET_ID, PRIVATE_SOCKET_ID, check_integration,
                        control as legacy_control, control_managed_comfyui, control_private_socket,
                        integration_control_lock, integration_issue, managed_comfyui, private_socket_row, services)
@@ -28,7 +29,7 @@ from .settings import (PUBLIC_SERVICES, FileSnapshot, ProfilePaths, PublicServic
                        UnsafeProfile, locked_config, locked_reservations, merge_config, publish_private,
                        read_config_file, validate_port)
 from .setup import (SCHEMA_VERSION, Check, Result, SetupChoices, _candidate_paths, _raw, _snapshot, apply,
-                    engine_candidates, plan, plan_engine_candidate)
+                    _plan, _trusted_candidate, engine_candidates, plan, plan_engine_candidate)
 from .supervisor import Supervisor
 
 
@@ -429,8 +430,54 @@ class SetupDashboard:
         self.starter_access()
         return self.register_engine('starter', starter=True)
 
-    def register_engine(self, candidate_id: str, *, starter: bool = False) -> dict:
-        if candidate_id not in _CANDIDATE_LABELS and not (starter and candidate_id == 'starter'):
+    def _llama_review(self, raw, path, identity):
+        evidence = repr(('llama-server', raw, str(path), identity)).encode()
+        return hmac.new(self._action_key, evidence, sha256).hexdigest()
+
+    def find_llama(self, path: str | None) -> dict:
+        raw = _raw(_snapshot(self.paths))
+        settings = Settings.parse(self.paths, raw)
+        configured = settings.registered_llama_binary
+        hints = linux_hints()
+        if path is not None:
+            value = clean_path(path)
+            target = Path(value).expanduser() if value.startswith('~/') else Path(value)
+            if not target.is_absolute():
+                raise ValueError('Enter an absolute path to llama-server or its folder.')
+            hints = (target,) if target.name == 'llama-server' else tuple(
+                target / suffix / 'llama-server' for suffix in ('', 'bin', 'build/bin'))
+        elif configured:
+            hints = (configured, *hints)
+        rows = {}
+        for hint in hints:
+            try:
+                binary = hint.resolve(strict=True)
+                clean_path(str(binary))
+            except (ValueError, OSError, RuntimeError):
+                continue
+            if binary in rows or binary.name != 'llama-server' or binary == self._starter.engine_path:
+                continue
+            check, trusted, identity = _trusted_candidate('local', binary)
+            row = {'path': str(binary)}
+            if trusted and identity:
+                row['review_id'] = self._llama_review(raw, trusted, identity)
+            else:
+                row['issue'] = ('Check ownership and write permissions on the file and its parent folders.'
+                                if check.status == 'unsupported' else 'Not an executable file. Check its permissions.')
+            rows[binary] = row
+            if len(rows) >= 24:
+                break
+        return {'configured': str(configured) if configured else None, 'candidates': list(rows.values())}
+
+    def use_llama(self, path: str, review_id: str) -> dict:
+        def reviewed(raw, binary, identity):
+            return hmac.compare_digest(self._llama_review(raw, binary, identity), review_id)
+
+        return self.register_engine('local', local=SetupChoices(llama_binary=path), reviewed=reviewed)
+
+    def register_engine(self, candidate_id: str, *, starter: bool = False,
+                        local: SetupChoices | None = None, reviewed=None) -> dict:
+        if local is None and candidate_id not in _CANDIDATE_LABELS and not (starter and candidate_id == 'starter'):
             raise ValueError('Choose a listed engine candidate.')
         with self._transaction:
             settings = self._settings()
@@ -441,7 +488,12 @@ class SetupDashboard:
             if attempted == self._starter.engine_path:
                 self._verified_starter_engine = None
                 signature = self._starter.engine_signature()
-            proposed = plan_engine_candidate(candidate_id, paths=self.paths)
+            if local is not None:
+                proposed = _plan(local, paths=self.paths, candidate_id='local', reviewed=reviewed)
+                if proposed.plan_id is None and any(c.reason == 'plan_stale' for c in proposed.checks.values()):
+                    raise RuntimeError('The installation or your settings changed. Search again before continuing.')
+            else:
+                proposed = plan_engine_candidate(candidate_id, paths=self.paths)
             if proposed.plan_id is not None:
                 attempted = Path(proposed.checks['change_llama_binary'].details['after'])
             result = self._apply(proposed)

@@ -26,21 +26,57 @@ PUBLIC_SERVICES: tuple[PublicService, ...] = ('comfyui', 'kokoro', 'parakeet')
 LEGACY_OBSERVED_PORTS = (8090, 18085)
 
 
-def safe_engine_path(path: Path, *, owner: int | None) -> bool:
+def _private_build_group() -> int | None:
+    # Ubuntu's default umask can leave CMake output writable by the user's
+    # own primary group. Never extend this exception to shared project groups.
+    import grp
+    import pwd
+
+    try:
+        user = pwd.getpwuid(os.geteuid())
+        group = grp.getgrgid(user.pw_gid)
+        if (group.gr_name == user.pw_name and not set(group.gr_mem) - {user.pw_name}
+                and {u.pw_uid for u in pwd.getpwall() if u.pw_gid == group.gr_gid} == {user.pw_uid}):
+            return group.gr_gid
+    except (KeyError, OSError):
+        pass
+    return None
+
+
+def safe_engine_path(path: Path, *, owner: int | None, local_build: bool = False) -> bool:
     """Fixed package paths must be root-owned; user paths must not be redirected."""
     protected = False
+    group_checked = False
+    private_gid = None
+
+    def private_build(item, info):
+        nonlocal group_checked, private_gid
+        if (not local_build or info.st_uid != os.geteuid() or info.st_mode & 0o002
+                or not item.is_relative_to(Path.home()) or 'system.posix_acl_access' in os.listxattr(item)):
+            return False
+        if not group_checked:
+            private_gid = _private_build_group()
+            group_checked = True
+        return info.st_gid == private_gid
+
     try:
         for directory in reversed(path.parents):
             info = directory.lstat()
             owners = (0,) if owner == 0 else (0, os.geteuid())
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners
-                    or (info.st_mode & 0o022 and (owner == 0 or not protected and not info.st_mode & stat.S_ISVTX))):
+            writable = bool(info.st_mode & 0o022)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in owners:
+                return False
+            sticky_parent = bool(info.st_mode & stat.S_ISVTX) and (not local_build or directory != path.parent)
+            if local_build and info.st_mode & 0o002 and not sticky_parent:
+                return False
+            if writable and (owner == 0 or not protected and not sticky_parent and not private_build(directory, info)):
                 return False
             protected |= not bool(info.st_mode & 0o011)
         info = path.lstat()
         owners = (0, os.geteuid()) if owner is None else (owner,)
         return (stat.S_ISREG(info.st_mode) and info.st_uid in owners
-                and not info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID))
+                and not info.st_mode & (stat.S_ISUID | stat.S_ISGID)
+                and (not info.st_mode & 0o022 or private_build(path, info)))
     except OSError:
         return False
 
