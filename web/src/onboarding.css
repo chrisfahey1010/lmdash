@@ -54,6 +54,8 @@
 .server-connection h2 { font-size: .9rem; }
 .observed-models { margin: .25rem 0; padding-inline-start: 1.3rem; }
 .app.setup-open { height: auto; min-height: 100dvh; }
+/* When Setup extends the page, let scrolling continue past pane boundaries. */
+.setup-open :is(.model-list, .editor-scroll, .service-list, .log-view) { overscroll-behavior-y: auto; }
 .setup-route, .setup-steps, .setup-result { max-width: 66rem; }
 .setup-steps { margin: 0; padding-inline-start: 1.6rem; }
 .setup-steps > li { margin-block: 0 1rem; padding-inline-start: .25rem; }

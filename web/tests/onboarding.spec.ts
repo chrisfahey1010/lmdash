@@ -795,6 +795,27 @@ test('CPU starter discards an in-flight completion after the run identity change
   }finally{settle('Stale model response.');}
 });
 
+for(const selector of ['.model-list','.editor-scroll','.service-list','.log-view']){
+  test(`the page scrolls over ${selector} while Setup is open`,async({page})=>{
+    await setupFixture(page,{legacy:true});
+    await page.goto('/');
+    await openFromHelp(page);
+    await expect(guide(page)).toBeVisible();
+
+    const pane=page.locator(selector);
+    await pane.evaluate(el=>el.scrollIntoView({block:'center'}));
+    await pane.hover();
+    const pageY=()=>page.evaluate(()=>window.scrollY);
+    const start=await pageY();
+    expect(start).toBeGreaterThan(0);
+    await page.mouse.wheel(0,-60);
+    await expect.poll(pageY).toBeLessThan(start);
+    const above=await pageY();
+    await page.mouse.wheel(0,60);
+    await expect.poll(pageY).toBeGreaterThan(above);
+  });
+}
+
 test('existing users open Setup on demand and can skip and resume using the keyboard',async({page})=>{
   await setupFixture(page,{legacy:true});
   await page.goto('/');
