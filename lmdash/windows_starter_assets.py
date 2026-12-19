@@ -516,6 +516,14 @@ class _WindowsAssetStore(shared.StarterAssets, ABC):
                 if not published:
                     stage.discard()
 
+    def matches_local_server(self, binary: Path) -> bool:
+        """Filter a held launcher only. The DLLs still require full import review."""
+        size, digest = self._engine_files()[ENGINE_BIN]
+        if binary.stat().st_size != size:
+            return False
+        with binary.open('rb') as stream:
+            return sha256(stream.read(size + 1)).hexdigest() == digest
+
     def local_engine(self, path, review_id):
         """Import only pinned bytes; never execute or load DLLs from the supplied path."""
         files = self._engine_files()

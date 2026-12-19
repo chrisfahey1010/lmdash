@@ -36,6 +36,11 @@ export function modelLaunchIssue(capabilities?:Capabilities){
   return launch?.available===false?launch.detail:'';
 }
 export type StarterAsset = {id:string;filename:string;url:string;source_url:string;revision:string;source_revision?:string;sha256:string;size:number;license:string};
+export type LocalBackend='cpu'|'vulkan';
+export type LocalReview={review_id:string;build:string;directory:string;files:string[]};
+export function localEngine(backend:LocalBackend,path:string,review_id?:string){
+  return api<LocalReview>('/setup/workspace/local',{backend,path,review_id});
+}
 export type WorkspaceDevice = {id:string;key:string;name:string;total_mib:number};
 type WorkspaceAssetState = 'missing'|'unchecked'|'verified'|'unsupported';
 type EngineEvidence={revision?:string;features?:Partial<Record<keyof Options,boolean>>};

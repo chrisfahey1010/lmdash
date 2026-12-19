@@ -332,6 +332,43 @@ class WindowsSetup:
                           settings=options, review_id=review_id, hold=hold, before_claim=before_claim, device=device,
                           source_key=source_key)
 
+    def find_llama(self, path: str | None) -> dict:
+        from . import windows_profile as ntfs
+        from .llama_discovery import clean_path, windows_hints
+        from .windows_starter_assets import ENGINE_BIN
+
+        hints = windows_hints(ntfs.hold_local_directory)
+        if path is not None:
+            value = clean_path(path)
+            # Validate the literal input before pathlib can collapse aliases.
+            if value.lower().replace('\\', '/').endswith('/' + ENGINE_BIN):
+                value = value[:-len(ENGINE_BIN) - 1]
+            with ntfs.hold_local_directory(value) as folder:
+                hints = (folder, folder / 'bin', folder / 'build/bin/Release', folder / 'build/bin')
+        rows = {}
+        for folder in hints:
+            if folder in rows:
+                continue
+            try:
+                with ntfs.hold_local_file(folder / ENGINE_BIN) as binary:
+                    row = {'path': str(binary), 'directory': str(folder), 'backends': ['cpu']}
+                    # Hints only. Review and import independently check every required digest.
+                    if not self.assets.matches_local_server(binary):
+                        row['issue'] = 'Different llama.cpp build. Use Connect a running server instead.'
+                    elif self.gpu is not None:
+                        try:
+                            with ntfs.hold_local_file(folder / 'ggml-vulkan.dll') as dll:
+                                if dll.is_file():
+                                    row['backends'].append('vulkan')
+                        except (OSError, ValueError):
+                            pass
+                    rows[folder] = row
+            except (OSError, ValueError):
+                continue
+            if len(rows) >= 24:
+                break
+        return {'configured': None, 'candidates': list(rows.values())}
+
     def local_engine(self, backend, path, review_id):
         assets = self.gpu_access() if backend == 'vulkan' else self.starter_access()
         return assets.local_engine(path, review_id)

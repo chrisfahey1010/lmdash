@@ -74,6 +74,12 @@ class EngineConfirmation(NamedTuple):
     def matches(self, binary: Path | None) -> bool:
         if self.path != binary:
             return False
+        if self.path.name == 'llama-server' and os.name == 'posix':
+            # Replacing a parent directory or changing its permissions need
+            # not alter the executable inode. Recheck before using the grant.
+            from .settings import safe_engine_path
+            if not safe_engine_path(self.path, owner=None, local_build=True):
+                return False
         try:
             return (self.path.resolve(strict=True) == self.path
                     and tuple(file_signature(self.path)) == self.identity)

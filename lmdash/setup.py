@@ -202,7 +202,7 @@ class SetupChoices:
                 for item in fields(self) if (value := getattr(self, item.name)) is not None}
 
 
-EngineCandidateId = Literal['configured', 'pinned', 'system', 'system_local', 'starter']
+EngineCandidateId = Literal['configured', 'pinned', 'system', 'system_local', 'starter', 'local']
 _PACKAGE_BINARIES = {'system': Path('/usr/bin/llama-server'), 'system_local': Path('/usr/local/bin/llama-server')}
 _CANDIDATE_IDS = {'configured', 'pinned', 'starter', *_PACKAGE_BINARIES}
 
@@ -234,8 +234,11 @@ def _trusted_candidate(candidate_id: str, path: Path) -> tuple[Check, Path | Non
     check, binary, identity = _inspect_binary(path)
     if binary is None:
         return check, None, None
+    if candidate_id == 'local' and binary.name != 'llama-server':
+        return Check('unsupported', 'engine_candidate_not_trusted', 'choose_engine'), None, None
     owner = 0 if candidate_id in _PACKAGE_BINARIES else os.geteuid() if candidate_id in ('pinned', 'starter') else None
-    if (binary != path or not safe_engine_path(binary, owner=owner)):
+    local_build = candidate_id in ('local', 'configured') and binary.name == 'llama-server'
+    if binary != path or not safe_engine_path(binary, owner=owner, local_build=local_build):
         return Check('unsupported', 'engine_candidate_not_trusted', 'register_engine_in_cli'), None, None
     return check, binary, identity
 
@@ -408,7 +411,8 @@ def plan_engine_candidate(candidate_id: str, *, paths: ProfilePaths | None = Non
     return _plan(SetupChoices(), paths=paths, candidate_id=cast(EngineCandidateId, candidate_id))
 
 
-def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: EngineCandidateId | None = None) -> Result:
+def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: EngineCandidateId | None = None,
+          reviewed: Callable[[bytes | None, Path, tuple[int, ...]], bool] | None = None) -> Result:
     if candidate_id is None and not choices.updates():
         return _issue('plan', 'plan', 'needs_input', 'no_choices_selected', 'choose_setup_options')
     try:
@@ -420,12 +424,17 @@ def _plan(choices: SetupChoices, *, paths: ProfilePaths | None, candidate_id: En
         identity = None
         binary = None
         if candidate_id is not None:
-            selected = _candidate_paths(settings).get(candidate_id)
+            selected = choices.llama_binary if candidate_id == 'local' else _candidate_paths(settings).get(candidate_id)
             if selected is None:
                 return _issue('plan', 'llama_binary', 'needs_input', 'engine_candidate_missing', 'choose_engine')
             if candidate_id == 'starter' and settings.llama_binary_literal not in (None, str(selected)):
                 return _issue('plan', 'llama_binary', 'conflict', 'starter_custom_engine', 'keep_existing_engine')
             checks['llama_binary'], binary, identity = _trusted_candidate(candidate_id, selected)
+            if candidate_id == 'local':
+                if not (binary and identity and reviewed and reviewed(raw, binary, identity)):
+                    return _stale()
+                if binary == settings.registered_llama_binary:
+                    candidate_id = 'configured'
         elif choices.llama_binary is not None:
             checks['llama_binary'], binary, identity = _inspect_binary(choices.llama_binary)
         if binary is not None:
@@ -480,7 +489,7 @@ def _read_receipt(paths: ProfilePaths, plan_id: str) -> tuple[dict, SetupChoices
             not isinstance(identity, list) or len(identity) != 4 or any(type(i) is not int for i in identity)):
         raise ValueError('Unsupported engine identity.')
     candidate_id = receipt['candidate_id']
-    if candidate_id is not None and (choices.llama_binary is None or candidate_id not in _CANDIDATE_IDS):
+    if candidate_id is not None and (choices.llama_binary is None or candidate_id not in _CANDIDATE_IDS | {'local'}):
         raise ValueError('Unsupported candidate.')
     return receipt, choices
 
@@ -562,7 +571,7 @@ def _apply_locked(paths: ProfilePaths, directory: int, plan_id: str, receipt: di
         if candidate_id == 'starter' and settings.llama_binary_literal not in (None, str(choices.llama_binary)):
             return _stale()
         if candidate_id is not None:
-            selected = _candidate_paths(settings).get(candidate_id)
+            selected = choices.llama_binary if candidate_id == 'local' else _candidate_paths(settings).get(candidate_id)
             if selected is None or selected != choices.llama_binary:
                 return _stale()
             check, binary, identity = _trusted_candidate(candidate_id, selected)

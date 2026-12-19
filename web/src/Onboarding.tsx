@@ -9,14 +9,14 @@ import './onboarding.css';
 
 export type SetupDestination='add'|'scan'|'preview';
 type Props={
-  startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
+  findEngine?:()=>void; startConnect?:boolean; startLocal:boolean; data:SetupStatus|null; error:string; canScan:boolean; needsModelFolder:boolean; canPreview:boolean; locked:boolean;
   visible:boolean; waitingPlatform:boolean; previewIssue?:string; refreshSetup:()=>Promise<unknown>; onPrepareStarter:(asset:'engine'|'model')=>Promise<void>;
   runtime:Status|null; onStartStarter:(request:ReviewedStarterLaunch)=>Promise<void>; onTestStarter:(id:string,invocation:string)=>Promise<string>; onStopStarter:(id:string)=>void;
   refreshObservation:()=>Promise<number|undefined>; onCheck:()=>Promise<unknown>; onUseEngine:(id:string)=>Promise<SetupStatus>;
   onJump:(destination:SetupDestination)=>void; onSkip:()=>void;
 };
 
-function engineRegistrationIssue(reason:string){
+export function engineRegistrationIssue(reason:string){
   switch(reason){
     case 'engine_candidate_missing':return 'This candidate is no longer installed.';
     case 'engine_candidate_unexecutable':return 'This candidate is no longer executable.';
@@ -91,7 +91,7 @@ function localTitle(data:SetupStatus|null){
     ?'Set up the model library':'Run a model on this computer';
 }
 
-function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visible,refreshSetup,onPrepareStarter,runtime,onStartStarter,onTestStarter,onStopStarter,onCheck,onUseEngine,onJump,onConnectRoute}:
+function LocalModel({data,findEngine,error,canScan,needsModelFolder,canPreview,locked,visible,refreshSetup,onPrepareStarter,runtime,onStartStarter,onTestStarter,onStopStarter,onCheck,onUseEngine,onJump,onConnectRoute}:
   Props&{onConnectRoute:()=>void}){
   const title=useRef<HTMLHeadingElement>(null),recheck=useRef<HTMLButtonElement>(null);
   const [busy,setBusy]=useState(false),[issue,setIssue]=useState(''),[notice,setNotice]=useState('');
@@ -120,6 +120,7 @@ function LocalModel({data,error,canScan,needsModelFolder,canPreview,locked,visib
   return <section className="setup-route" aria-labelledby="setup-local-title">
     <h3 id="setup-local-title" ref={title} tabIndex={-1}>{localTitle(data)}</h3>
     <p>The engine runs the model. A GGUF is the model file. You need one of each, and you can add them in either order.</p>
+    {findEngine&&<div className="setup-actions"><button disabled={locked||busy} onClick={findEngine}>Use existing llama.cpp</button><p>Find a local build without downloading the starter.</p></div>}
     {data?.starter&&data.capabilities?.starter.available!==false&&<CpuStarter windows={windows} starter={data.starter} locked={locked||busy} visible={visible} refreshSetup={refreshSetup} recheckVersion={recheckVersion} onPrepare={onPrepareStarter} runtime={runtime} onStart={onStartStarter} onTest={onTestStarter} onStop={onStopStarter}/>}
     {windows&&data.diagnostics&&<div>
       <p>CPU: {data.diagnostics.cpu} · Vulkan: {data.diagnostics.vulkan} · Default port: {data.diagnostics.inference_port}</p>
@@ -211,15 +212,15 @@ function PreviewSetup({previewIssue,locked,error,onCheck,onJump,onSkip}:Props){
 }
 
 export default function Onboarding(props:Props){
-  const {startLocal,data,waitingPlatform,previewIssue,refreshObservation,onSkip}=props;
+  const {startLocal,startConnect,data,waitingPlatform,previewIssue,refreshObservation,onSkip}=props;
   const title=useRef<HTMLHeadingElement>(null);
-  const [route,setRoute]=useState<'connect'|'local'|null>(startLocal?'local':null);
+  const [route,setRoute]=useState<'connect'|'local'|null>(startConnect?'connect':startLocal?'local':null);
   const observe=data?.capabilities?.observe.available;
   const windows=data?.capabilities?.platform==='windows';
   const saved=windows?props.runtime?.observation??null:data?.observation??null;
   const windowsCpu=data?.capabilities?.platform==='windows'&&data.capabilities.starter.available;
   const windowsWorkspace=data?.capabilities?.platform==='windows'&&data.capabilities.model_launch.available;
-  useLayoutEffect(()=>{if(!startLocal||previewIssue)title.current?.focus();},[startLocal,previewIssue]);
+  useLayoutEffect(()=>{if(!startConnect&&(!startLocal||previewIssue))title.current?.focus();},[startConnect,startLocal,previewIssue]);
   return <section className="setup-panel" aria-labelledby="setup-title" id="setup-guide">
     <h2 id="setup-title" ref={title} tabIndex={-1}>Get started</h2>
     {waitingPlatform?<p role="status">Checking setup…</p>:!observe&&(windowsCpu||windowsWorkspace)?<>

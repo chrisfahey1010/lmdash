@@ -62,6 +62,14 @@ class Folder(Add):
     review_id: str | None = Field(None, pattern='^[a-f0-9]{64}$')
 
 
+class FindLlama(Input):
+    path: str | None = Field(None, min_length=1, max_length=4096)
+
+
+class UseLlama(Add):
+    review_id: str = Field(pattern='^[a-f0-9]{64}$')
+
+
 class LocalEngine(Folder):
     backend: Literal['cpu', 'vulkan']
 
@@ -294,6 +302,14 @@ def create_app(*, backend, port: int, static_dir: Path | None = None,
     @app.post('/api/setup/recheck')
     def setup_recheck(_data: Input):
         return with_capabilities(setup_controller().recheck())
+
+    @app.post('/api/setup/llama/find', dependencies=gated('model_launch'))
+    def find_llama(data: FindLlama):
+        return setup_controller().find_llama(data.path)
+
+    @app.post('/api/setup/llama/use', dependencies=[Depends(linux_only), *gated('model_launch')])
+    def use_llama(data: UseLlama):
+        return with_capabilities(linux_setup().use_llama(data.path, data.review_id))
 
     @app.post('/api/setup/engine', dependencies=[Depends(linux_only), *gated('model_launch')])
     def setup_engine(data: SetupEngine):

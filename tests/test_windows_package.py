@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -570,6 +571,18 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
         imported = download_models(tmp_path / 'Installed workspace λ models')
         with lab.launch() as child:
             dash = lab.ready(child)
+            # Discover a separate local build with the installed app, then review
+            # and reuse the matching cache without executing from the source.
+            source = shutil.copytree(directory, tmp_path / 'Existing llama.cpp')
+            binary = source / 'llama-server.exe'
+            [found] = dash.json('/api/setup/llama/find', {'path': str(binary)})['candidates']
+            assert Path(found['path']) == binary and 'cpu' in found['backends'] and 'issue' not in found
+            local = {'path': found['directory'], 'backend': 'cpu'}
+            route = '/api/setup/workspace/local'
+            review = dash.json(route, local, timeout=45)
+            assert binary.name in review['files']
+            assert dash.json(route, {**local, 'review_id': review['review_id']}, timeout=45) == review
+            print('Frozen app discovered and reviewed an existing llama.cpp folder.')
             assert setup_asset(dash)['state'] == 'verified'
             workspace = import_request(dash, imported[0], alias='Installed CPU', port=_private_port())
             workspace['options'].update(temperature=0, top_k=22, cache_k='f16')

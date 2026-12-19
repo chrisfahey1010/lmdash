@@ -148,7 +148,7 @@ jobs:
           sha256sum --check --strict -- "$DEB.sha256" "$TARBALL.sha256"
           printf '### Candidate assets (not a publication)\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
           sha256sum -- "$DEB" "$DEB.sha256" "$DEB.manifest.json" "$TARBALL" "$TARBALL.sha256" \
-            "$TARBALL.manifest.json" >> "$GITHUB_STEP_SUMMARY"
+            "$TARBALL.manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
           printf '\x60\x60\x60\n' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
