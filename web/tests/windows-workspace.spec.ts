@@ -375,7 +375,7 @@ for(const platform of ['Windows','Linux'])test(`${platform} uses the shared llam
   }
   await expect(e.getByText('Preset settings', {exact: true})).toHaveCount(0);
   await expect(e.locator('fieldset legend')).toHaveText(['Server','Memory & offload','Sampling & token limits']);
-  await expect(e.locator('input,select').filter({visible:true})).toHaveCount(19); // 17 settings + preset and engine
+  await expect(e.locator('input,select').filter({visible:true})).toHaveCount(20); // 18 settings + preset and engine
   await expect(e.getByLabel('Inference engine',{exact:true})).toBeVisible();
   await expect(e.getByRole('switch', {name: 'MTP'})).toBeVisible();
   for (const name of ['Context length', 'Thinking mode', 'Default reasoning effort',
@@ -583,13 +583,14 @@ for(const [kind,devices] of Object.entries({notArray:{},empty:[],invalid:[device
   });
 }
 
-for(const platform of ['Linux','Windows'])test(`${platform} submits all 17 settings and restores defaults on the same preset`,async({page})=>{
+for(const platform of ['Linux','Windows'])test(`${platform} submits all 18 settings and restores defaults on the same preset`,async({page})=>{
   const windows=platform==='Windows';
   const session=windows?await workspaceFixture(page):null;
   const f=session?.f??await fixture(page);
   const projector='C:\\My Models\\vision λ.gguf';
   f.models.splice(0,f.models.length,{...large,projectors:[projector]});
-  Object.assign(f.engine,{basic:true,default_port:8080});
+  Object.assign(f.engine,{basic:true,default_port:8080,webui:true});
+  if(session)Object.assign(session.w.workspace.gpu.features,{webui:true});
   delete f.presets.large;
   const requests=(path:string)=>session?session.w.requests.filter(r=>r.path===path).map(r=>r.data):f.posts.filter(r=>r.url===path).map(r=>r.data);
   await page.goto('/');
@@ -597,11 +598,13 @@ for(const platform of ['Linux','Windows'])test(`${platform} submits all 17 setti
   const layers=field('GPU layers'),mtp=e.getByRole('switch',{name:'MTP'}),preset=field('Saved preset');
   const defaults={alias:large.name,context:2048,port:8080,gpu_layers:'0',reasoning:null,mtp:false,draft_max:2,
     projector:'',cache_k:null,cache_v:null,temperature:null,top_k:null,top_p:null,min_p:null,repeat_penalty:null};
-  const advanced={alias:'Local λ',context:4096,port:8448,gpu_layers:'12',reasoning:'auto',reasoning_effort:'low',mtp:true,
+  const advanced={webui:true,alias:'Local λ',context:4096,port:8448,gpu_layers:'12',reasoning:'auto',reasoning_effort:'low',mtp:true,
     draft_max:6,projector,cache_k:'f16',cache_v:'f16',temperature:0,top_k:0,top_p:0.8,min_p:0.05,repeat_penalty:1.1,reasoning_budget:0};
   await expect.poll(()=>requests('/preview').at(-1)?.options).toEqual(defaults);
   if(windows){await layers.selectOption('custom');await field('Layer count').fill('12');}else await layers.fill('12');
   await field('Thinking mode').selectOption('auto');await field('Default reasoning effort').selectOption('low');
+  const webui=e.getByRole('switch',{name:'llama.cpp WebUI'});
+  await expect(webui).not.toBeChecked();await webui.check();
   await mtp.check();await field('Vision projector').selectOption(projector);
   for(const cache of ['Key cache','Value cache'])await field(cache).selectOption('f16');
   const numbers={'Temperature':'0','Top K':'0','Top P':'0.8','Min P':'0.05','Repeat penalty':'1.1','Reasoning budget (optional)':'0'};
@@ -614,6 +617,10 @@ for(const platform of ['Linux','Windows'])test(`${platform} submits all 17 setti
   await e.getByRole('button',{name:'Launch model'}).click();
   const next=e.getByRole('button',{name:'Switch model'});await expect(next).toBeDisabled();
   expect(requests('/launch')[0].options).toEqual(advanced);
+  const chat=page.getByRole('link',{name:'Open chat'});
+  if(!windows){await expect(chat).toHaveCount(0);f.run.state='ready';}
+  await expect(chat).toHaveAttribute('href','http://127.0.0.1:8448/');
+  await webui.uncheck();
   await field('Draft maximum').fill('2');await mtp.uncheck();await field('Vision projector').selectOption('');
   for(const name of ['Default reasoning effort','Thinking mode','Key cache','Value cache'])await field(name).selectOption('');
   for(const name of Object.keys(numbers))await field(name).fill('');
@@ -623,9 +630,11 @@ for(const platform of ['Linux','Windows'])test(`${platform} submits all 17 setti
   expect(requests('/presets/large/saved').at(-1)?.options).toEqual(defaults);
   await expect.poll(()=>requests('/preview').at(-1)?.options).toEqual(defaults);
   expect(requests('/launch')).toHaveLength(1);
+  await expect(chat).toHaveAttribute('href','http://127.0.0.1:8448/');
   await next.click();await page.getByRole('button',{name:'Confirm switch'}).click();
   await expect.poll(()=>requests('/launch').at(-1)?.options).toEqual(defaults);
   expect(requests('/launch').map(payload=>payload.preset_id)).toEqual(['saved','saved']);
+  await expect(chat).toHaveCount(0);
 });
 
 
@@ -708,4 +717,25 @@ for(const gpu of [false,true])test(`Windows ${gpu?'Vulkan':'CPU'} cache instruct
   f.run={...idle,managed:true,run_id:'new-run',state:'loading'};
   await expect(editor(page)).not.toContainText(folder);
   expect(checks).toBe(1);
+});
+
+
+test('WebUI follows the verified engine and chat requires fresh ownership',async({page})=>{
+  const {f,w}=await workspaceFixture(page);
+  Object.assign(w.workspace.cpu.features,{webui:true});
+  Object.assign(w.workspace.gpu.features,{webui:false});
+  await page.goto('/');await addModel(page);
+  const e=editor(page),ui=e.getByRole('switch',{name:'llama.cpp WebUI'});
+  await ui.check();await e.getByLabel('GPU layers').selectOption('all');
+  await expect(ui).toBeChecked();await expect(e.locator('.command')).toHaveCount(0);
+  await expect(e.getByRole('button',{name:'Launch model'})).toBeDisabled();
+  await ui.uncheck();await expect(ui).toBeDisabled();
+  await e.getByLabel('GPU layers').selectOption('0');await ui.check();
+  await e.getByRole('button',{name:'Launch model'}).click();
+  const chat=page.getByRole('link',{name:'Open chat'});
+  await expect(chat).toBeVisible();await expect(chat).toHaveAttribute('rel','noopener noreferrer');
+  w.statusFail=true;await expect(chat).toHaveCount(0);
+  w.statusFail=false; f.run.managed=false;
+  await page.waitForResponse(r=>r.url().endsWith('/api/status')&&r.ok());
+  await expect(chat).toHaveCount(0);
 });

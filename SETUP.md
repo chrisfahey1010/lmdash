@@ -8,6 +8,16 @@ See the [Ubuntu download and installation instructions](https://lmdash.org/) for
 2. Choose **Verify / Use starter engine**, then **Add starter model**. These are separate approvals. Nothing starts, and LMDash won't replace a different registered engine.
 3. Choose **Review starter command**, then **Start CPU starter**. If the default inference port is occupied, choose **Use a different local port**, enter an unused port, and review the new command. This doesn't change the default port, your presets, or the server already using it. When the starter is **Ready**, choose **Test starter** to send one short prompt to that exact local run. The **Model response** is shown separately from readiness. Choose **Stop starter** and confirm when you're done.
 
+### Try chat or MTP on Windows and Linux (this checkout)
+
+The guided CPU download uses [Unsloth’s Qwen3.5-0.8B-MTP Q4_K_M](https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/tree/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c). It does not replace a previous Qwen2.5 file or saved presets. The guided test keeps thinking, MTP and WebUI off.
+
+1. Stop the guided starter and select `Qwen3.5-0.8B-Q4_K_M.gguf` in the library. Verify the selected llama.cpp engine if prompted.
+2. For chat, enable **Launch workspace → Advanced settings → Server → llama.cpp WebUI**. For speculative decoding, independently enable **MTP** in **Common overrides**. Save the preset if you want to reuse these settings.
+3. Launch or confirm **Switch model**. Once **Ready**, choose **Open chat** under **Inference endpoint**. This opens the bundled llama.cpp UI in a new tab at `http://127.0.0.1:<inference-port>/`, not the dashboard port or the `/v1` API. Closing the tab does not stop the model. Editing a preset does not change the running server.
+
+### Starter recovery
+
 If a starter file already exists but LMDash rejects it on download, verification, or add, choose **Show recovery steps**. Stop any server using the affected asset. Open the shown folder in Files and rename or move aside only the named item, leaving the other one in place. Return to LMDash and choose **Check again → Download CPU starter**. LMDash doesn't move or overwrite the existing file for you.
 
 If you already have an engine, a model file, or a running server, use the corresponding setup option instead. If managed launch is unavailable, see **Advanced: manual CPU starter setup** in the guide.

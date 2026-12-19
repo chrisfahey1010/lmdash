@@ -12,3 +12,8 @@
 
 @media(max-width:700px){.advanced-settings .field-grid.three{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:420px){.projector-row{grid-template-columns:1fr}.projector-row button{justify-self:start}}
+
+
+.webui-option{margin-top:.65rem}
+.webui-option label{display:inline-flex;align-items:center;gap:.75rem;font-size:.82rem;font-weight:600}
+.webui-option .switch{margin:0}

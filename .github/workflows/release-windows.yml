@@ -151,10 +151,19 @@ jobs:
         if: steps.previous.outputs.name == ''
         run: |
           # Same-version branch pilots sort below published tags. Keep the
-          # starter-era baseline only for these lower-sequence rehearsals.
+          # older baseline only for these lower-sequence rehearsals.
           $version = .\.venv\Scripts\python.exe -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:GITHUB_REF_TYPE -ceq 'tag' -or [version]$version -gt [version]'0.1.2') {
+          if ($env:GITHUB_REF_TYPE -ceq 'tag' -or [version]$version -gt [version]'0.1.3') {
+            $sha = 'a826ebb666a04f902e5d2fe88c64e28121e213a1'
+            $tag = 'v0.1.3-beta.1'
+            $run = '50288213348'
+            $assets = @{
+              'lmdash-v0.1.3-beta.1-windows11-x64-setup.exe' = 'ab8b24d3d45a6feec70db4d143359ec338d4b81a5175409ed0b8bb7796bf17aa'
+              'lmdash-v0.1.3-beta.1-windows11-x64-setup.exe.manifest.json' = '89efef7e842d5801352cb49d98dd8b337c5fbbcaa8d53bac359ad11219210586'
+              'lmdash-v0.1.3-beta.1-windows11-x64-setup.exe.sha256' = '9cdb50607df517fb055d386c45fb31f97a0bc117ee7685583c1ab54219bffedc'
+            }
+          } else {
             $sha = '4cd573c4b00cf59e1b0ecbbfbdc5a41c241afaab'
             $tag = 'v0.1.2-beta.1'
             $run = '48245344689'
@@ -162,15 +171,6 @@ jobs:
               'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe' = 'f8019d9943529e9d6a4dc0f0f6d36cc7b8535a1edb970ab6c88b7bca2747f11c'
               'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe.manifest.json' = '6866694ff8f123cdcc72036a89533daa610bb1b341bb79cd9594d5a3b1889482'
               'lmdash-v0.1.2-beta.1-windows11-x64-setup.exe.sha256' = '8c171dbff4db4c09e5d5320331e9862f848230661126acf627e60bc1fb405331'
-            }
-          } else {
-            $run = '47970403842'
-            $sha = 'c13586b59592ccba479fcd508d1cf78876728a2e'
-            $tag = 'v0.1.1-beta.1'
-            $assets = @{
-              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe' = '2582258515f47f2f45acc4bfe7fa09cf39a4eafc414624341cd7fc1957495775'
-              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.manifest.json' = '40e63f90c32cba1511378ec03133c24492c0a7b1b7e52192c542b17ddb2e6834'
-              'lmdash-v0.1.1-beta.1-windows11-x64-setup.exe.sha256' = '4646c6a68ac429cd9e68a2c41b09ef4487ace704f62bda3f85efedb0d7875a50'
             }
           }
           git merge-base --is-ancestor $sha HEAD

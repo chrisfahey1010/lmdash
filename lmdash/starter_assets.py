@@ -56,13 +56,13 @@ ENGINE = Asset(
     '0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e', 23311084, 'MIT',
     ('github.com', 'release-assets.githubusercontent.com'),
 )
-_MODEL_REPO = 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF'
-_MODEL_REVISION = '9217f5db79a29953eb74d5343926648285ec7e67'
-_MODEL_FILE = 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+_MODEL_REPO = 'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF'
+_MODEL_REVISION = 'cf8a611f6ed2c2060046219a19f12cd3d5ecd67c'
+_MODEL_FILE = 'Qwen3.5-0.8B-Q4_K_M.gguf'
 MODEL = Asset(
     'qwen-cpu', _MODEL_FILE, f'{_MODEL_REPO}/resolve/{_MODEL_REVISION}/{_MODEL_FILE}?download=true',
     f'{_MODEL_REPO}/tree/{_MODEL_REVISION}', _MODEL_REVISION, _MODEL_REVISION,
-    '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db', 491400032, 'Apache-2.0',
+    'ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86', 549698976, 'Apache-2.0',
     ('huggingface.co', 'us.aws.cdn.hf.co', 'cas-bridge.xethub.hf.co'),
 )
 ENGINE_DIR = f'llama-{ENGINE.revision}'

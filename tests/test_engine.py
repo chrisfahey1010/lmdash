@@ -251,3 +251,41 @@ def test_file_replaced_after_selection_requires_rescan(inputs, tmp_path):
     path.write_bytes(b'not even a GGUF now')
     with pytest.raises(ValueError, match='[Rr]escan'):
         build_argv(binary, model, BASELINE)
+
+
+@pytest.mark.parametrize('basic', [False, True])
+@pytest.mark.parametrize('positive,negative', [('--ui', '--no-ui'), ('--webui', '--no-webui')])
+def test_webui_is_explicit_local_and_capability_checked(inputs, basic, positive, negative):
+    from lmdash.engine import build_argv, capabilities
+    binary, model = inputs
+    base = BASIC if basic else BASELINE
+    fake_build(binary, FLAGS + [positive, negative])
+    assert capabilities(binary)['webui'] is True
+    for enable in (None, False, True):
+        options = base if enable is None else dict(base, webui=enable)
+        argv = build_argv(binary, model, options, basic=basic)
+        assert argv[argv.index('--host') + 1] == '127.0.0.1'
+        if enable:
+            assert argv[argv.index('--cors-origins') + 1] == 'localhost'
+        assert argv.count(positive if enable else negative) == 1
+        assert (negative if enable else positive) not in argv
+    fake_build(binary, FLAGS + [negative])
+    assert not capabilities(binary)['webui']
+    with pytest.raises(ValueError, match='WebUI'):
+        build_argv(binary, model, dict(base, webui=True), basic=basic)
+    for bad in (None, 1, 'false'):
+        with pytest.raises(ValueError, match='webui must be a boolean'):
+            build_argv(binary, model, dict(base, webui=bad), basic=basic)
+
+
+def test_guided_starter_is_plain_text_on_both_platforms(inputs):
+    from lmdash.engine import (LlamaCapabilities, STARTER_VERSION, pinned_cpu_starter_argv,
+                               windows_cpu_starter_argv, supports_windows_cpu_starter)
+    binary, model = inputs
+    flags = (*CORE_FLAGS, *STARTER_FLAGS, '--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj')
+    assert not supports_windows_cpu_starter(LlamaCapabilities(STARTER_VERSION, flags, False))
+    checked = LlamaCapabilities(STARTER_VERSION, (*flags, '--reasoning', '--webui'), True)
+    argv = pinned_cpu_starter_argv(binary, model, port=30991)
+    assert argv == windows_cpu_starter_argv(binary, model, port=30991, checked=checked)
+    assert argv[argv.index('--reasoning') + 1] == 'off'
+    assert '--no-webui' in argv and '--webui' not in argv and '--spec-type' not in argv

@@ -11,7 +11,7 @@ Push-Location web
 npm.cmd exec -- playwright install chromium
 # Choose a spare loopback port. The browser comparison uses synthetic models, not the GPU.
 $env:LMDASH_PLAYWRIGHT_PORT = '47483'
-npm.cmd exec -- playwright test windows-workspace.spec.ts -g "inventory|submits all 17"
+npm.cmd exec -- playwright test windows-workspace.spec.ts -g "inventory|submits all [0-9]+ settings"
 Remove-Item Env:LMDASH_PLAYWRIGHT_PORT
 Pop-Location
 uv sync --locked --python 3.12
@@ -46,7 +46,11 @@ uv run --locked python -m lmdash serve --profile "$reviewProfile" --port 17878
 
 Open <http://127.0.0.1:17878/> in a browser. Choose **Get started → Run a model on this computer → Download CPU starter → Verify / Use starter engine → Add starter model → Review starter arguments → Start CPU starter**. Verify that the launch preview shows an argument array, not a command to paste into a terminal. Wait for Ready, then choose **Test starter** and **Stop starter**. Confirm a nonempty model response and release of the owned IPv4 port. Closing the tab does not stop the dashboard; on this source build, exit with Ctrl+C in the console.
 
-The pinned `llama-b12359-bin-win-cpu-x64.zip` and `qwen2.5-0.5b-instruct-q4_k_m.gguf` are separate explicit downloads. Verify checks the engine files and runs that Windows binary's `--version` and `--help`. The exact upstream binaries import `MSVCP140.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`; those files are not in the ZIP. A hosted runner can have those runtimes already. On clean Windows, record missing runtime DLLs or any security policy blocks before changing the machine. LMDash does not install the runtime or bypass Windows protections. For the separately qualified frozen entry point, see the [Windows installer rehearsal](windows-installer-pilot.md); the source gate does not qualify the installer or its child DLL search.
+The pinned `llama-b12359-bin-win-cpu-x64.zip` and [Unsloth’s `Qwen3.5-0.8B-Q4_K_M.gguf`](windows-parity.md#opt-in-fixtures-not-inference-results) (549,698,976 bytes, Apache-2.0) are separate explicit downloads. The guide runs text-only with thinking and MTP off. The new starter preset uses the same defaults. To try MTP, stop the starter and choose this model in the Launch workspace with a verified compatible engine. The source smoke checks the MTP preview, not actual drafting.
+
+If you already have the previous starter, **Download CPU starter** checks and reuses the cached engine and adds the new GGUF alongside the old one. Use **Add starter model** to register it. Older models and presets remain available in the library. For a rejected cache, move only the exact destination named by **Show recovery steps**; the previous GGUF is not a failed download.
+
+**Verify / Use starter engine** checks the engine files and runs that Windows binary's `--version` and `--help`. The exact upstream binaries import `MSVCP140.dll`, `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`; those files are not in the ZIP. A hosted runner can have those runtimes already. On clean Windows, record missing runtime DLLs or any security policy blocks before changing the machine. LMDash does not install the runtime or bypass Windows protections. For the separately qualified frozen entry point, see the [Windows installer rehearsal](windows-installer-pilot.md); the source gate does not qualify the installer or its child DLL search.
 
 Follow the [source workspace instructions](../SETUP.md#windows-source-preview-only) in the same dashboard. For Vulkan, use the separately pinned b12359 engine and verify/choose a usable hardware device before preview. With both modes, change a preset without disturbing the active run and review exact argv before confirming Switch. Restart and confirm the library and preset survive, verification resets, and no prior process is adopted. The default profile is `%LOCALAPPDATA%\LMDash\Profile`, separate from the app files. Dashboard lifecycle logs rotate in `logs\dashboard.log`; workspace diagnostics are held in memory. Keep the test profile separate from the normal one.
 

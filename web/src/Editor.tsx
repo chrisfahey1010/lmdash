@@ -63,7 +63,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
   const custom=!!options&&placement(options.gpu_layers)==='custom';
   const selected=options&&placement(options.gpu_layers)==='cpu'?windows?.workspace?.cpu:windows?.workspace?.gpu;
   const features=selected?.state==='verified'?selected.features:undefined;
-  const effective=windows?{...engine,basic:true,mtp:features?.mtp,reasoning_effort:features?.reasoning_effort}:engine;
+  const effective=windows?{...engine,basic:true,webui:features?.webui,mtp:features?.mtp,reasoning_effort:features?.reasoning_effort}:engine;
   const issue=options?optionIssue(options,model,effective):'';
   const previewBlock=engine.basic?(libraryError?'Library status is stale. Refresh the model library.':
     !engine.available?'Check engine compatibility in Help → Setup to preview the command.':''):'';
@@ -73,7 +73,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
   const layerIssue=options&&custom&&(!/^[1-9]\d{0,3}$/.test(options.gpu_layers)||maxLayers&&Number(options.gpu_layers)>maxLayers)?
     `Enter a layer count from 1 to ${maxLayers??9999} without leading zeros.`:'';
   const presetIssue=options&&(windows||previewIssue)?basicPresetIssue(options)||layerIssue||
-    optionIssue(options,model,{...engine,basic:true,mtp:true,reasoning_effort:true}):issue;
+    optionIssue(options,model,{...engine,basic:true,webui:true,mtp:true,reasoning_effort:true}):issue;
   const saveBlock=presetIssue||(!model.available?'This model file is unavailable.':!windows&&!previewIssue&&!engine.available?'llama-server is unavailable.':'');
   const engineKey=options&&workspaceEngineKey(windows?.workspace,options.gpu_layers), runKey=windowsRunKey(run);
   const windowsBlock=controlIssue||saveBlock||(libraryError?'Library status is stale. Refresh the model library.':'')||
@@ -143,7 +143,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
     </div><p id={modeHelp} className="field-help">{engine.basic?'Engine default leaves the setting unchanged. ':''}Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
     <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':windows&&!features?'Verify the chosen engine to check effort support.':!effective.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p></div>
     {previewIssue&&presetIssue&&<p className="field-help">{presetIssue}</p>}
-    <AdvancedSettings options={options}
+    <AdvancedSettings options={options} webui={effective.webui}
       placement={windows||previewIssue?<>
         <label className="field">GPU layers<select aria-label="GPU layers" value={custom?'custom':options.gpu_layers} disabled={locked} onChange={e=>{
           setCustomInput(undefined);edit({gpu_layers:e.target.value==='custom'?'':e.target.value});

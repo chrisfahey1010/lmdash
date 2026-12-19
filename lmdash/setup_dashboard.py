@@ -475,7 +475,7 @@ class SetupDashboard:
         with self._transaction:
             assets = self.starter_access()
             signature = assets.verify_model()
-            model = self.library.add(str(assets.model_path))
+            model = self.library.add(str(assets.model_path), starter=True)
             if not self._starter_model(model) or signature != assets.model_signature():
                 raise RuntimeError('The starter model changed during registration.')
             self._verified_starter_model = signature

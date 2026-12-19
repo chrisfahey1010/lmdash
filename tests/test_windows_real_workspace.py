@@ -130,6 +130,10 @@ def test_native_imported_cpu_workspace_browser_switch_restore_stop(tmp_path):
         assert dash.json('/api/setup/status')['workspace']['cpu']['state'] == 'unchecked'
         assert setup_asset(dash)['state'] == 'verified'
         assert saved in dash.json('/api/presets/' + saved['model_id'])['presets']
+        # SmolLM2, not the MTP-capable guided Qwen, is the no-tensor negative.
+        rejected = dash.json('/api/preview', {'model_id': saved['model_id'], 'engine': 'llama.cpp',
+                             'options': {**saved['options'], 'mtp': True}}, status=422)
+        assert 'MTP' in rejected['detail']
         receipt = browser_workspace(dash, paths[0], first_port, saved['id'])
         first = wait_ready(dash, first_port)
         assert first['mode'] == 'cpu' and first['run_id'] == receipt['run_id']

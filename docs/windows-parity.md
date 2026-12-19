@@ -27,7 +27,7 @@ Only after separate approval, use the same reviewed revision and locked frontend
 
 ### Opt-in fixtures, not inference results
 
-Use the two Apache-2.0 SmolLM2 imports pinned in `tests/workspace_fixture_models.py` for ordinary CPU and Switch. Keep the guided starter separate as a no-MTP negative. The following Apache-2.0 repository metadata and LFS digests identify candidates only. Verify every local file with `Get-FileHash -Algorithm SHA256` or `sha256sum` before use. Never commit weights, fetch them on application startup or substitute a different quantization.
+Use the two Apache-2.0 SmolLM2 imports pinned in `tests/workspace_fixture_models.py` for ordinary CPU, Switch and the no-MTP-tensors negative. The Windows and Linux guided starter now uses the Qwen3.5 file below (549,698,976 bytes), without a projector. The fixed CPU test keeps thinking and MTP off and rejects overrides. Test MTP separately in the Launch workspace using the same GGUF and a verified engine. The following Apache-2.0 repository metadata and LFS digests identify candidates only. Verify every local file with `Get-FileHash -Algorithm SHA256` or `sha256sum` before use. Never commit weights, fetch them on application startup or substitute a different quantization.
 
 | Case | Repository at exact revision · filename | Published SHA-256 |
 |---|---|---|

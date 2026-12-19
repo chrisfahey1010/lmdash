@@ -19,13 +19,14 @@ from lmdash.adapters import EngineCatalog
 from lmdash.api import create_app
 from lmdash.engine import STARTER_VERSION
 from lmdash.library import Library
+from test_library import gguf
 from test_windows_runtime import _gguf, _portable_local_file
 
 PORT = 18788
 ORIGIN = f'http://127.0.0.1:{PORT}'
 HEADERS = {'X-LMDash-Request': '1', 'Origin': ORIGIN}
 FLAGS = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
-         '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+         '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui', '--reasoning')
 LOG_FLAGS = ('--verbosity', '--no-log-prefix', '--no-log-timestamps', '--log-colors')
 
 
@@ -34,7 +35,7 @@ class Pair:
         self.engine_path = root / 'engine & tools' / 'llama-server.exe'
         self.engine_path.parent.mkdir()
         self.engine_path.write_bytes(b'engine')
-        self.model_path = _gguf(root / 'qwen2.5-0.5b-instruct-q4_k_m.gguf')
+        self.model_path = gguf(root / 'Qwen3.5-0.8B-Q4_K_M.gguf', layers=1, tensors=('blk.24.nextn.eh_proj.weight',))
         self.held = 0
         self.guarded = False
         self.job = lambda: None
@@ -210,6 +211,22 @@ def prepare(s):
     request = {**status['starter']['launch'], 'starter_port': s.port}
     preview = ok(c.post('/api/preview', json=request))
     return request, preview
+
+
+def test_starter_preset_matches_guide_but_workspace_can_opt_in_to_mtp(setup):
+    s = setup
+    s.config.probe = lambda argv, cwd, timeout: (STARTER_VERSION if argv[-1] == '--version' else
+        '\n'.join((*FLAGS, *LOG_FLAGS, '--spec-type none,draft-mtp', '--spec-draft-n-max')))
+    request, preview = prepare(s)
+    [preset] = s.library.presets(request['model_id'])
+    opts = preset['options']
+    assert opts['reasoning'] == 'off' and opts['mtp'] is False
+    assert '--spec-type' not in preview['argv']
+    assert s.client.post('/api/preview', json={**request, 'options': {'mtp': True}}).status_code == 422
+    workspace = {'model_id': request['model_id'], 'options': {**opts, 'mtp': True}}
+    argv = ok(s.client.post('/api/preview', json=workspace))['argv']
+    assert argv[argv.index('--spec-type') + 1] == 'draft-mtp'
+    assert not s.launches
 
 
 def test_windows_cpu_starter_runs_the_reviewed_argv_and_stops_only_its_worker(setup):

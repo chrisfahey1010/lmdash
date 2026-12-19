@@ -325,7 +325,8 @@ def test_native_workflows_require_advanced_results():
     for name in ('test_windows_frozen_workspace_inventory', 'test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu',
                  'test_fresh_candidate_profile_and_served_ui'):
         assert f"'{name}'" in release
-    assert 'v0.1.2-beta.1' in release and '4cd573c4b00cf59e1b0ecbbfbdc5a41c241afaab' in release
+    assert 'v0.1.3-beta.1' in release and 'a826ebb666a04f902e5d2fe88c64e28121e213a1' in release
+    assert '50288213348' in release
 
 
 def test_windows_frozen_workspace_inventory(monkeypatch):
