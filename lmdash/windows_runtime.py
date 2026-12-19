@@ -474,7 +474,7 @@ class WindowsSetup:
 
     def add_starter_model(self) -> dict:
         with self.assets.hold_model() as signature:
-            model = self.library.add(str(self.assets.model_path))
+            model = self.library.add(str(self.assets.model_path), starter=True)
             if not self._starter_model(model) or self.assets.model_signature() != signature:
                 raise RuntimeError('The starter model changed during registration.')
         return self.status()

@@ -481,11 +481,11 @@ def test_all_workspace_overrides_and_reset_match_basic_adapter(gpu, tmp_path):
              '-ctk':'f16', '-ctv':'f16', '--temp':'0', '--top-k':'0', '--top-p':'0.8',
              '--min-p':'0.05', '--repeat-penalty':'1.1'}
     options = dict(alias='Advanced λ', context=4096, port=int(flags['--port']), gpu_layers='12',
-                   reasoning='auto', reasoning_effort='low', reasoning_budget=0, mtp=True, draft_max=6,
+                   reasoning='auto', reasoning_effort='low', reasoning_budget=0, mtp=True, draft_max=6, webui=True,
                    projector=str(projector), cache_k='f16', cache_v='f16', temperature=0, top_k=0,
                    top_p=0.8, min_p=0.05, repeat_penalty=1.1)
     extra = (*[f for f in flags if f not in FLAGS and f != '--spec-type'],
-             '--spec-type none,draft-mtp', '--mmproj-device')
+             '--spec-type none,draft-mtp', '--mmproj-device', '--cors-origins', '--ui,  --webui, --no-ui, --no-webui')
     s.gpu_flags = (*GPU_FLAGS, *extra)
     verify(s)
     help_text = '\n'.join((*FLAGS, *LOG_FLAGS, *extra))
@@ -524,6 +524,10 @@ def test_all_workspace_overrides_and_reset_match_basic_adapter(gpu, tmp_path):
                 body = {'model_id':model_id, 'options':saved['options'], 'engine':'llama.cpp'}
                 review = ok(client.post('/api/preview', json=body))
                 argv = review['argv']
+                assert argv.count('--webui') == int(not reset)
+                if not reset:
+                    assert argv[argv.index('--cors-origins') + 1] == 'localhost'
+                assert argv.count('--no-webui') == int(reset)
                 expected = flags
                 if reset:
                     expected = {'--alias':defaults['alias'], '-c':'2048', '--port':str(s.port), '-ngl':'0'}

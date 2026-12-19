@@ -10,6 +10,7 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   if(!Number.isInteger(o.context)||Number(o.context)<1)return 'Context length must be a positive whole number.';
   if(!Number.isInteger(o.port)||Number(o.port)<1||Number(o.port)>65535)return 'Port must be a whole number from 1 to 65535.';
   if(!/^(all|\d+)$/.test(o.gpu_layers))return 'GPU layers must be “all” or a nonnegative whole number.';
+  if(o.webui&&!engine.webui)return 'Verify a llama.cpp build with WebUI support or turn WebUI off.';
   if(o.mtp&&(m.mtp!=='present'||!engine.mtp))return 'This model and engine do not both have confirmed MTP support. Turn MTP off.';
   if(!Number.isInteger(o.draft_max)||Number(o.draft_max)<1||Number(o.draft_max)>64)return 'Draft maximum must be a whole number from 1 to 64.';
   if(o.projector&&!m.projectors.includes(o.projector))return 'The saved projector is unavailable. Refresh projectors or choose None.';
@@ -27,11 +28,11 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   return '';
 }
 
-type Props={model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean;preview?:ReactNode;placement?:ReactNode;setup?:ReactNode};
+type Props={webui?:boolean;model:LlamaModel;options:Options;edit:(o:Partial<Options>)=>void;issue:string;previewBlock:string;locked:boolean;refresh:()=>Promise<void>;basic:boolean;preview?:ReactNode;placement?:ReactNode;setup?:ReactNode};
 const basename=(path:string)=>path.split(/[\\/]/).at(-1)||path;
 
-export default function AdvancedSettings({model,options:o,edit,issue,previewBlock,locked,refresh,basic,placement,setup,preview}:Props){
-  const heading=useId(),projectorHelp=useId(),budgetHelp=useId();
+export default function AdvancedSettings({webui,model,options:o,edit,issue,previewBlock,locked,refresh,basic,placement,setup,preview}:Props){
+  const heading=useId(),webuiHelp=useId(),projectorHelp=useId(),budgetHelp=useId();
   const [scanning,setScanning]=useState(false),[scanIssue,setScanIssue]=useState(''),[scanNote,setScanNote]=useState('');
   async function rescan(){
     setScanning(true);setScanIssue('');setScanNote('');
@@ -54,7 +55,13 @@ export default function AdvancedSettings({model,options:o,edit,issue,previewBloc
       <p className="field-help" id={projectorHelp}>{model.projectors.length?'Choose a matching projector to enable images. Nothing is attached automatically.':'No projector found for this model. Put a matching projector GGUF beside the model, then refresh.'}</p>
       {scanNote&&<p className="field-help" role="status">{scanNote}</p>}{scanIssue&&<Alert>{scanIssue}</Alert>}
     </div>
-    <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" disabled={locked} value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div></fieldset>
+    <fieldset><legend>Server</legend><div className="field-grid"><label className="field">Served alias<input type="text" disabled={locked} value={o.alias} onChange={e=>edit({alias:e.target.value})}/></label>{num('port','Port','1')}</div>
+      <div className="webui-option">
+        <label>llama.cpp WebUI<input className="switch" type="checkbox" role="switch" aria-describedby={webuiHelp}
+          checked={!!o.webui} disabled={locked||(!webui&&!o.webui)} onChange={e=>edit({webui:e.target.checked||undefined})}/></label>
+        <p id={webuiHelp} className="field-help">{webui?'Chat on this computer using the inference port. Choose Open chat when the model is ready.':webui===false?'This llama.cpp build does not advertise WebUI support.':'Verify the selected engine to check WebUI support.'}</p>
+      </div>
+    </fieldset>
     <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}{placement??<label className="field">GPU layers<input disabled={locked} value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>}{num('draft_max','Draft maximum','1')}</div>{setup}</fieldset>
     <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
     {preview!==undefined?preview:<CommandPreview options={o} model={model} issue={issue} previewBlock={previewBlock}/>}

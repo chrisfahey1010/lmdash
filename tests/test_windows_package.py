@@ -21,7 +21,7 @@ from time import monotonic, sleep
 
 import pytest
 
-from lmdash.windows_starter_assets import _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
+from lmdash.windows_starter_assets import MODEL, _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
 from test_windows_builder import builder
 from test_windows_real_starter import assert_settled, listeners_on, poll, track_listener
 from test_windows_real_workspace import import_request, real_completion, review_start, setup_asset, stop_and_track, wait_ready
@@ -483,6 +483,9 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             verified = dash.json('/api/setup/starter/engine', {}, timeout=40)
             assert verified['starter']['engine_verified']
             launch = dash.json('/api/setup/starter/model', {}, timeout=40)['starter']['launch']
+            original_route = '/api/presets/' + launch['model_id']
+            original_presets = dash.json(original_route)['presets']
+            assert original_presets
             model = dash.json('/api/library/add', {'path': str(_gguf(tmp_path / 'Existing 空.gguf'))})['model']
             presets = f"/api/presets/{model['id']}"
             opts = {'alias': 'Upgrade fixture', 'context': 3072, 'gpu_layers': '0'}
@@ -529,15 +532,31 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             lab.apply(old_setup, succeeds=False, reason=downgrade_denial)
             lab.check_payload(expected)
             lab.check_registered()
-            # Qualify the new executable too, not just the predecessor that
-            # produced the profile. No asset downloads are needed here.
+            # Qualify the new executable too. A new starter pin requires
+            # explicit approval; never treat the previous GGUF as a bad cache.
             with lab.launch() as child:
                 dash = lab.ready(child)
                 lab.check_served(new_ui, child)
                 assert preset in dash.json(presets)['presets']
-                updated = dash.json('/api/setup/starter/engine', {}, timeout=40)['starter']['launch']
+                starter = dash.json('/api/setup/starter/engine', {}, timeout=40)['starter']
+                assert starter['engine_verified'] and starter['model'] == MODEL.public()
+                if initial['model']['filename'] != MODEL.filename:
+                    assert not starter['model_downloaded'] and starter['model_id'] is None and starter['launch'] is None
+                    job = dash.json('/api/setup/starter/download', {'asset_ids': [MODEL.id]}, status=202)
+                    final = poll(lambda: dash.json('/api/setup/starter/job'),
+                                 lambda result: result['state'] in {'complete', 'failed', 'cancelled'}, 480)
+                    assert final['id'] == job['id'] and final['state'] == 'complete', final
+                    assert final['received'] == final['total'] == MODEL.size
+                    starter = dash.json('/api/setup/starter/model', {}, timeout=40)['starter']
+                    assert starter['model_id'] != launch['model_id']
+                    retained[store / MODEL.filename] = MODEL.sha256
+                    assert_retained(lab, retained)
+                else:
+                    assert starter['model_id'] == launch['model_id']
+                assert dash.json(original_route)['presets'] == original_presets
+                launch = starter['launch']
                 new_port = _private_port()
-                dash.json('/api/launch', {**updated, 'starter_port': new_port}, timeout=45)
+                dash.json('/api/launch', {**launch, 'starter_port': new_port}, timeout=45)
                 run = poll(lambda: dash.json('/api/status')['run'], lambda r: r['state'] in {'ready', 'failed'}, 125)
                 assert run['state'] == 'ready', run
                 audit_engine_modules(new_port, directory, lab.system)
@@ -598,6 +617,8 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             assert dash.json('/api/status')['run']['state'] == 'idle'
             assert preset in dash.json(presets)['presets']
             assert saved_gpu in dash.json(workspace_presets)['presets']
+            assert dash.json(original_route)['presets'] == original_presets
+            assert any(m['id'] == original_presets[0]['model_id'] and m['available'] for m in dash.json('/api/library')['models'])
             starter = dash.json('/api/setup/status')['starter']
             assert starter['engine_downloaded'] and starter['model_downloaded'] and starter['model_id'] == launch['model_id']
             lab.quit(child)

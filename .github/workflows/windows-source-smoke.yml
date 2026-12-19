@@ -34,7 +34,7 @@ jobs:
         working-directory: web
         env:
           LMDASH_PLAYWRIGHT_PORT: '47483'
-        run: npm.cmd exec -- playwright test windows-workspace.spec.ts -g "inventory|submits all 17"
+        run: npm.cmd exec -- playwright test windows-workspace.spec.ts -g "inventory|submits all [0-9]+ settings"
       - name: Install locked Python dependencies
         run: uv sync --locked --python 3.12
       - name: Boot the real dashboard and exercise the private NTFS profile

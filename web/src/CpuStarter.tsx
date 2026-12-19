@@ -50,7 +50,7 @@ tar --no-same-owner -xzf ${quote(engine.filename)} -C "$data/lmdash/engines"
 function ModelRecipe({model}:{model:StarterAsset}){
   return <>
     <p><Source href={model.url}>Download the starter GGUF</Source> from <Source href={model.source_url}>the publisher</Source>: <code>{model.filename}</code> ({model.size.toLocaleString()} bytes; {model.license}). Save it in a local folder, then add its path to the Model library.</p>
-    <p>A short CPU inference test peaked at about 680 MiB and passed with 2 GiB and 4 GiB inference limits, without swap. This is not a whole-system RAM requirement; allow more room for your desktop and other apps.</p>
+    <p>The download size is not a RAM requirement. Allow extra RAM for the engine and context, as well as your desktop and other apps.</p>
     <details className="setup-instructions">
       <summary>Check the model download</summary>
       <p>Run this in the folder where you saved the file:</p>
@@ -264,6 +264,8 @@ export default function CpuStarter({starter,windows=false,locked,visible,refresh
   return <section className="tour-stop" aria-labelledby="cpu-starter-title">
     <h4 id="cpu-starter-title">CPU starter</h4>
     <p>{windows?'A small text model and a CPU-only engine for the Windows x64 preview. No GPU driver is needed.':'A small text model and a CPU-only engine tested on Ubuntu 24.04 (64-bit Intel or AMD). No GPU driver is needed.'}</p>
+    <p>Thinking and MTP are off for this test. To try multi-token prediction (MTP), use the Launch workspace with a verified compatible engine.</p>
+    {starter.engine_downloaded&&!starter.model_downloaded&&<p>Downloading this starter keeps your previous model and presets. The cached engine is checked and reused.</p>}
     <ul className="observed-models">
       <li><strong>Engine:</strong> <code>{engine.filename}</code> · {size(engine.size)} · {engine.license} · <Source href={engine.source_url}>Engine source</Source></li>
       <li><strong>Model:</strong> <code>{model.filename}</code> · {size(model.size)} · {model.license} · <Source href={model.source_url}>Model source</Source></li>

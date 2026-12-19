@@ -658,10 +658,10 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
     binary = settings.data / 'engines/llama-b12359/llama-server'
     binary.parent.mkdir(parents=True)
     marker = profile / 'pinned engine calls'
-    fake_build(binary, CORE_FLAGS + STARTER_FLAGS + ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'],
+    fake_build(binary, CORE_FLAGS + STARTER_FLAGS + ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj', '--reasoning'],
                version=engine.STARTER_VERSION, marker=marker)
     binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
-    path = gguf(profile / 'folder with spaces' / 'qwen2.5-0.5b-instruct-q4_k_m.gguf')
+    path = gguf(profile / 'folder with spaces' / 'Qwen3.5-0.8B-Q4_K_M.gguf')
     unrelated = gguf(profile / 'other' / path.name, layers=2)
 
     def fixture_identity(file):
@@ -681,7 +681,7 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
             added = client.post('/api/library/add', json={'path': str(path)})
             assert added.is_success, added.text
             model = added.json()['model']
-            options = {'alias': path.stem, 'context': 2048, 'gpu_layers': '0'}
+            options = {'alias': path.stem, 'context': 2048, 'gpu_layers': '0', 'reasoning': 'off'}
             preview = client.post('/api/preview', json={'model_id': model['id'], 'options': options})
             assert preview.is_success, preview.text
             manual = client.get('/api/setup/status').json()['manual_command']

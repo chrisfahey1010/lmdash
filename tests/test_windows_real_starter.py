@@ -129,19 +129,24 @@ def test_native_pinned_cpu_download_response_stop_shutdown_and_crash(tmp_path):
         launch = dash.json('/api/setup/starter/model', {}, timeout=25)['starter']['launch']
         assert launch is not None
         port = _private_port()
-        # The fixed starter rejects overrides independently of the tensor check
-        # for the same pinned GGUF imported into the normal workspace.
+        # The fixed recipe rejects overrides. The verified workspace may opt
+        # into drafting with this same GGUF; a preview isn't proof of drafting.
         dash.json('/api/preview', {**launch, 'options': {'mtp': True}}, status=422)
-        rejected = dash.json('/api/preview', {'model_id': launch['model_id'], 'engine': 'llama.cpp', 'options': {
-            'alias': 'No drafting', 'context': 2048, 'gpu_layers': '0', 'port': port, 'mtp': True}}, status=422)
-        assert 'MTP' in rejected['detail']
+        [preset] = dash.json('/api/presets/' + launch['model_id'])['presets']
+        options = preset['options']
+        assert options['reasoning'] == 'off' and options['mtp'] is False
+        workspace = dash.json('/api/preview', {'model_id': launch['model_id'], 'engine': 'llama.cpp',
+                              'options': {**options, 'port': port, 'mtp': True}})['argv']
+        assert workspace[workspace.index('--spec-type') + 1] == 'draft-mtp'
+        assert workspace[workspace.index('--spec-draft-n-max') + 1] == str(options['draft_max'])
         request = {**launch, 'starter_port': port}
         preview = dash.json('/api/preview', request)
         argv = preview['argv']
         assert preview['command_format'] == 'argv' and 'command' not in preview
         assert '--spec-type' not in argv and '--spec-draft-n-max' not in argv
         assert Path(argv[0]).parent == Path(preview['working_directory'])
-        expected = {'--host': '127.0.0.1', '--port': str(port), '--alias': initial['model']['filename'].removesuffix('.gguf')}
+        expected = {'--host': '127.0.0.1', '--port': str(port), '--reasoning': 'off',
+                    '--alias': initial['model']['filename'].removesuffix('.gguf')}
         assert {flag: argv[argv.index(flag) + 1] for flag in expected} == expected
         for option in (('--offline',), ('--no-op-offload',), ('--no-mmproj',), ('--no-kv-offload', '-nkvo')):
             assert any(flag in argv for flag in option), option

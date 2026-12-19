@@ -606,8 +606,9 @@ Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
   needs the system's [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
   (`MSVCP140.dll`, `VCRUNTIME140.dll`, and `VCRUNTIME140_1.dll`). LMDash does not
   fetch or install these system dependencies, or package them with this engine.
-- The [Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67)
-  is downloaded from the pinned upstream Hugging Face revision (Apache-2.0).
+- The [Unsloth Qwen3.5-0.8B-MTP GGUF](https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/tree/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c)
+  (`Qwen3.5-0.8B-Q4_K_M.gguf`, Apache-2.0) is a quantization of
+  [Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B).
 
 These assets are not installed by APT or Windows Setup, or fetched when the
 dashboard opens. The manifests in `lmdash/starter_assets.py`,

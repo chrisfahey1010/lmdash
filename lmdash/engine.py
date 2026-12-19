@@ -34,6 +34,10 @@ def _help_options(output: str, *, pinned: bool) -> tuple[set[str], bool]:
     return flags, mtp_type and '--spec-draft-n-max' in flags
 
 
+_WEBUI_ON = ('--webui', '--ui')
+_WEBUI_OFF = ('--no-webui', '--no-ui')
+
+
 class LlamaCapabilities(NamedTuple):
     version: str
     flags: tuple[str, ...]
@@ -46,6 +50,7 @@ class LlamaCapabilities(NamedTuple):
             # to a fresh dashboard; keep the original only for internal policy.
             version = ''
         return dict(available=True, version=version, flags=list(self.flags), mtp=self.mtp,
+                    webui=not set(self.flags).isdisjoint(_WEBUI_ON),
                     reasoning_effort='--reasoning-effort' in self.flags)
 
 
@@ -118,7 +123,7 @@ def validate_options(options: dict, *, basic: bool = False, default_port: int = 
     """Strict JSON types and bounded values, shared with preset storage."""
     if not isinstance(options, dict):
         raise ValueError('Options must be an object.')
-    extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort'})
+    extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort', 'webui'})
     missing = (_BASIC_REQUIRED if basic else _REQUIRED) - options.keys()
     if extra or missing:
         raise ValueError(('Unknown options: ' + ', '.join(sorted(map(str, extra)))) if extra else
@@ -139,6 +144,8 @@ def validate_options(options: dict, *, basic: bool = False, default_port: int = 
             continue
         if o[key] not in values:
             raise ValueError(f'{key} must be one of: {", ".join(values)}.')
+    if type(o.get('webui', False)) is not bool:
+        raise ValueError('webui must be a boolean.')
     if type(o['mtp']) is not bool:
         raise ValueError('mtp must be a boolean.')
     if not isinstance(o['alias'], str) or not re.fullmatch(r'[\w][\w .:/+\-]{0,127}', o['alias']):
@@ -220,6 +227,12 @@ class _BasicFlag(NamedTuple):
     required: bool = True
 
 
+def _webui_flag(options: dict) -> _BasicFlag:
+    if options.get('webui'):
+        return _BasicFlag('enable WebUI', _WEBUI_ON)
+    return _BasicFlag('disable WebUI', _WEBUI_OFF, required=False)
+
+
 def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | None = None,
                  options: dict | None = None) -> Iterator[_BasicFlag]:
     """Semantic flags, in launch order. Registration checks the same requirements."""
@@ -245,7 +258,9 @@ def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | 
     yield _BasicFlag('batch threads', ('-tb', '--threads-batch'), 4, False)
     yield _BasicFlag('HTTP threads', ('--threads-http',), 2, False)
     yield _BasicFlag('offline mode', ('--offline',), required=pinned)
-    yield _BasicFlag('disable bundled web UI', ('--no-webui', '--no-ui'), required=False)
+    yield _webui_flag(o)
+    if o.get('webui'):
+        yield _BasicFlag('same-origin WebUI', ('--cors-origins',), 'localhost', required=pinned)
 
 
 def supports_basic_cpu_launch(caps: LlamaCapabilities) -> bool:
@@ -270,7 +285,8 @@ _OVERRIDES = (
 def windows_features(checked: LlamaCapabilities) -> dict[str, bool]:
     flags = set(checked.flags)
     result = {key: not flags.isdisjoint(names) for key, _, *names in _OVERRIDES}
-    return dict(result, mtp=checked.mtp, reasoning_effort='--reasoning-effort' in flags,
+    return dict(result, mtp=checked.mtp, webui=not flags.isdisjoint(_WEBUI_ON),
+                reasoning_effort='--reasoning-effort' in flags,
                 reasoning_budget='--reasoning-budget' in flags, projector='--mmproj' in flags and not flags.isdisjoint(('--mmproj-device', '-mmdev')),
                 flash_attention=not flags.isdisjoint(('--flash-attn', '-fa')))
 
@@ -328,26 +344,28 @@ def _validate_model_files(model, o):
             raise ValueError('The selected projector has changed since inspection. Rescan before launching.')
 
 
+def _starter_options(model: dict) -> dict:
+    return {'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0', 'reasoning': 'off'}
+
+
 def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str]:
     """Format the tested foreground command after the caller checks both asset hashes."""
-    o = validate_options({'alias': Path(model['path']).stem, 'context': 2048, 'gpu_layers': '0'},
-                         basic=True, default_port=port)
+    o = validate_options(_starter_options(model), basic=True, default_port=port)
     _validate_model_files(model, o)
     # These exact spellings were checked against the b12359 Linux x64 CPU bundle.
     # Do not use this static capability set for other builds or advanced options.
     flags = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
-             '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui')
+             '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui', '--reasoning')
     return _basic_argv(str(binary.resolve()), model, o, {'version': STARTER_VERSION, 'flags': flags})
 
 
 def supports_windows_cpu_starter(checked: LlamaCapabilities) -> bool:
     return (checked.version == STARTER_VERSION and supports_basic_cpu_launch(checked)
-            and not {'--no-webui', '--no-ui'}.isdisjoint(checked.flags))
+            and '--reasoning' in checked.flags and not set(checked.flags).isdisjoint(_WEBUI_OFF))
 
 
 def windows_cpu_starter_argv(binary: Path, model: dict, *, port: int, checked: LlamaCapabilities) -> list[str]:
-    return windows_cpu_argv(binary, model, {'alias': Path(model['path']).stem, 'context': 2048,
-                                           'gpu_layers': '0'}, port=port, checked=checked)
+    return windows_cpu_argv(binary, model, _starter_options(model), port=port, checked=checked)
 
 
 def windows_placement(layers: str) -> str:
@@ -436,6 +454,11 @@ def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
             str(o['min_p']), '--repeat-penalty', str(o['repeat_penalty']), '-fa',
             'on', '--metrics', '--cors-origins', 'localhost', '--host', '127.0.0.1',
             '--port', str(o['port'])]
+    ui = _webui_flag(o)
+    if flag := next((name for name in ui.names if name in caps['flags']), None):
+        argv.append(flag)
+    elif ui.required:
+        raise UnsupportedLlamaFeature('This llama-server build does not advertise WebUI support.')
     for _, flag, value in _model_options(model, o, caps, basic=False):
         argv.extend([flag, str(value)])
     missing = [s for s in argv if s.startswith('-') and s not in caps['flags']]

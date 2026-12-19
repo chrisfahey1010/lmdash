@@ -37,13 +37,13 @@ def test_manifest_is_the_pinned_cpu_pair():
         'size': 23311084, 'license': 'MIT',
     }
     assert MODEL.public() == {
-        'id': 'qwen-cpu', 'filename': 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
-        'url': 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf?download=true',
-        'source_url': 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67',
-        'revision': '9217f5db79a29953eb74d5343926648285ec7e67',
-        'source_revision': '9217f5db79a29953eb74d5343926648285ec7e67',
-        'sha256': '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db',
-        'size': 491400032, 'license': 'Apache-2.0',
+        'id': 'qwen-cpu', 'filename': 'Qwen3.5-0.8B-Q4_K_M.gguf',
+        'url': 'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/resolve/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c/Qwen3.5-0.8B-Q4_K_M.gguf?download=true',
+        'source_url': 'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/tree/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c',
+        'revision': 'cf8a611f6ed2c2060046219a19f12cd3d5ecd67c',
+        'source_revision': 'cf8a611f6ed2c2060046219a19f12cd3d5ecd67c',
+        'sha256': 'ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86',
+        'size': 549698976, 'license': 'Apache-2.0',
     }
     control = Path(__file__).resolve().parents[1] / 'packaging/deb/control'
     assert 'libgomp1' in next(line for line in control.read_text().splitlines() if line.startswith('Depends: '))
@@ -582,16 +582,53 @@ def local_starter(profile, monkeypatch):
     assets.engine_path.parent.mkdir(mode=0o700)
     marker = profile / 'approved compatibility calls'
     binary = fake_build(assets.engine_path, CORE_FLAGS + STARTER_FLAGS +
-                        ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj'],
+                        ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj', '--reasoning'],
                         version=engine.STARTER_VERSION, marker=marker)
     binary.write_text(binary.read_text().replace('/usr/bin/env python3', sys.executable, 1))
     binary.chmod(0o700)
-    path = gguf(assets.model_path)
+    path = gguf(assets.model_path, layers=1, tensors=('blk.24.nextn.eh_proj.weight',))
     path.chmod(0o600)
     monkeypatch.setattr(starter, '_ENGINE_MEMBERS', {binary.name: (binary.stat().st_size, sha256(binary.read_bytes()).hexdigest())})
     monkeypatch.setattr(starter, 'MODEL', replace(starter.MODEL, size=path.stat().st_size,
                                                 sha256=sha256(path.read_bytes()).hexdigest()))
     return settings, assets, marker
+
+
+def test_new_starter_download_preserves_previous_model_and_presets(local_starter, monkeypatch):
+    from lmdash import starter_assets as starter
+
+    settings, assets, marker = local_starter
+    payload = assets.model_path.read_bytes()
+    assets.model_path.unlink()
+    old = gguf(assets.root / 'qwen2.5-0.5b-instruct-q4_k_m.gguf', arch='qwen2')
+    old.chmod(0o600)
+    before = (starter._file_identity(old.stat()), old.read_bytes())
+    library = backend_for(settings, default_port=spare_port()).library
+    previous = library.add(str(old))
+    library.save_preset(previous['id'], 'My CPU settings', {'alias': 'Keep me', 'context': 3072, 'gpu_layers': '0'})
+    presets = library.presets(previous['id'])
+    fetched = []
+
+    def fetch(asset, _budget):
+        fetched.append(asset.filename)
+        yield payload
+
+    monkeypatch.setattr(starter, '_https_chunks', fetch)
+    backend = backend_for(settings, default_port=spare_port())
+    with client_for(backend, settings) as client:
+        status = client.get('/api/setup/status').json()['starter']
+        assert status['engine_downloaded'] and not status['model_downloaded']
+        assert status['model_id'] is None and not fetched
+        assets.start([starter.ENGINE.id, starter.MODEL.id])
+        assert finished(assets)['state'] == 'complete'
+        assert fetched == ['Qwen3.5-0.8B-Q4_K_M.gguf']
+        assert client.get('/api/setup/status').json()['starter']['model_id'] is None
+        added = client.post('/api/setup/starter/model', json={}).json()['starter']
+        assert added['model_id'] and added['model_id'] != previous['id']
+        assert not marker.exists()
+    reopened = backend_for(settings, default_port=spare_port()).library
+    assert previous in reopened.models() and reopened.presets(previous['id']) == presets
+    assert (starter._file_identity(old.stat()), old.read_bytes()) == before
 
 
 def test_explicit_starter_engine_verify_can_retry_after_hash_timeout(local_starter, delay_final_hash):
@@ -814,6 +851,26 @@ def test_starter_recovery_denies_persisted_unresolved_claim(local_starter, monke
         assert approved.status_code == 200
         assert approved.json() == {**body, 'folder': str(assets.root), 'name': assets.model_path.name}
         assert assets.model_path.read_bytes() == corrupt
+
+
+def test_verified_starter_seeds_thinking_off_only_on_first_add(local_starter):
+    settings, assets, _ = local_starter
+    backend = backend_for(settings, default_port=spare_port())
+    library = backend.library
+    other = settings.data / 'imports' / assets.model_path.name
+    other.parent.mkdir()
+    shutil.copy2(assets.model_path, other)
+    imported = library.add(str(other))
+    assert library.presets(imported['id'])[0]['options']['reasoning'] is None
+    with client_for(backend, settings) as client:
+        endpoint = '/api/setup/starter/model'
+        model_id = client.post(endpoint, json={}).json()['starter']['model_id']
+        [preset] = library.presets(model_id)
+        opts = preset['options']
+        assert opts['reasoning'] == 'off' and opts['mtp'] is False
+        changed = library.update_preset(model_id, preset['id'], {**opts, 'reasoning': 'on', 'mtp': True})
+        assert client.post(endpoint, json={}).json()['starter']['model_id'] == model_id
+        assert library.presets(model_id) == [changed]
 
 
 def test_starter_registers_only_the_pinned_pair_after_separate_approvals(local_starter, monkeypatch):

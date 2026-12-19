@@ -156,7 +156,7 @@ def test_manager_constructor_and_job_validation_are_passive(tmp_path):
     manager = WindowsStarterAssets(tmp_path / 'not created')
     assert manager.job() is None
     assert manager.engine_path.name == 'llama-server.exe'
-    assert manager.model_path.name == 'qwen2.5-0.5b-instruct-q4_k_m.gguf'
+    assert manager.model_path.name == 'Qwen3.5-0.8B-Q4_K_M.gguf'
     assert manager.engine_path.is_relative_to(tmp_path) and manager.model_path.is_relative_to(tmp_path)
     with pytest.raises(ValueError, match='distinct built-in'):
         manager.start(['made-up'])

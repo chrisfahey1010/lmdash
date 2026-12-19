@@ -14,3 +14,6 @@
   .runtime.runtime-with-ram{grid-template-columns:repeat(2,minmax(0,1fr))}
   .runtime-with-ram .endpoint{grid-column:1/-1}
 }
+
+
+.endpoint .open-chat{color:var(--light-green);font-size:.85rem;font-weight:600;text-underline-offset:.18em}

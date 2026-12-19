@@ -13,7 +13,7 @@ from threading import Lock
 from time import monotonic
 import uuid
 
-from .engine import REASONING_LEVELS, file_signature, validate_options
+from .engine import REASONING_LEVELS, _starter_options, file_signature, validate_options
 from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
 
@@ -242,11 +242,11 @@ def _projectors(model_stem, candidates, models):
     return compatible
 
 
-def _seed(stem, model, *, basic, default_port):
+def _seed(stem, model, *, basic, default_port, starter):
     fallback = re.sub(r'[^\w.+\-]+', '-', stem).strip('-.+')[:128] or 'local-model'
     if basic:
-        return {_CPU_STARTER: validate_options(dict(alias=fallback, context=2048, gpu_layers='0'),
-                                               basic=True, default_port=default_port)}
+        options = _starter_options(model) if starter else dict(alias=fallback, context=2048, gpu_layers='0')
+        return {_CPU_STARTER: validate_options(options, basic=True, default_port=default_port)}
     verified = stem == _VERIFIED and model['architecture'] == 'qwen35' and model['mtp'] == 'absent'
     alias = _ALIASES.get(stem, (stem, fallback))[1]
     options = dict(alias=alias,
@@ -318,15 +318,17 @@ class Library:
         with self._open_local_file(path) as checked:
             return read(checked)
 
-    def add(self, path: str) -> dict:
-        model = self._index(path)
+    def add(self, path: str, *, starter: bool = False) -> dict:
+        # Only guided Add after asset verification opts into the starter defaults.
+        # A matching filename alone must not change an imported model's preset.
+        model = self._index(path, starter=starter)
         assert model is not None  # Explicit Add always indexes, including removed models.
         return model
 
     def recheck(self, path: str, model_id: str) -> dict | None:
         return self._index(path, expected_id=model_id)
 
-    def _index(self, path: str, *, discover=False, expected_id=None) -> dict | None:
+    def _index(self, path: str, *, discover=False, expected_id=None, starter=False) -> dict | None:
         if self._open_local_file is None:
             # Preserve logical filenames of GGUF snapshots symlinked to blobs.
             p = Path(path).expanduser()
@@ -342,11 +344,11 @@ class Library:
             source = self._open_local_file(path)
         try:
             with source as file:
-                return self._index_file(file, discover, expected_id)
+                return self._index_file(file, discover, expected_id, starter=starter)
         except (OSError, RuntimeError) as exc:
             raise ValueError(f'Unable to inspect GGUF: {exc}') from exc
 
-    def _index_file(self, file, discover, expected_id, *, siblings=None, deadline=None):
+    def _index_file(self, file, discover, expected_id, *, siblings=None, deadline=None, starter=False):
         _, selected = _info(file)
         if _projector(file, selected):
             raise ValueError('A projector is an attachment, not a launchable model.')
@@ -429,7 +431,8 @@ class Library:
                 db.execute('UPDATE models SET data=? WHERE id=?', (json.dumps(model), model_id))
             else:
                 db.execute('INSERT INTO models VALUES (?, ?)', (model_id, json.dumps(model)))
-                for label, options in _seed(name, model, basic=self.basic, default_port=self.default_port).items():
+                seeds = _seed(name, model, basic=self.basic, default_port=self.default_port, starter=starter)
+                for label, options in seeds.items():
                     db.execute('INSERT INTO presets(id, model_id, name, options) VALUES (?, ?, ?, ?)',
                                (str(uuid.uuid4()), model_id, label, json.dumps(options)))
             if removed:

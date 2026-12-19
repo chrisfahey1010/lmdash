@@ -8,7 +8,7 @@ export type Model = LlamaModel|StrataModel|MayaModel;
 export function isLlamaModel(model:Model|undefined):model is LlamaModel{
   return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
 }
-export type Engine = {available:boolean;can_verify?:boolean; version:string|null; mtp?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
+export type Engine = {available:boolean;can_verify?:boolean; version:string|null; mtp?:boolean; webui?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
 export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
 export type Library = {models:Model[];model_entries?:ModelEntry[];root:string|null;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
 export function catalogEntries(data:Library|null):ModelEntry[]{
@@ -86,7 +86,7 @@ export function launchSupervisorIssue(supervisor?:Supervisor){
 // A basic preset uses null (engine default) for optional server overrides.
 // The backend chooses the launch policy; options never select it.
 type OptionalNumber = number|''|null;
-export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto'|null;reasoning_effort?:string|null;mtp:boolean;draft_max:number|'';cache_k:string|null;cache_v:string|null;gpu_layers:string;temperature:OptionalNumber;top_k:OptionalNumber;top_p:OptionalNumber;min_p:OptionalNumber;repeat_penalty:OptionalNumber;projector:string;port:number|'';reasoning_budget?:OptionalNumber; [key:string]:unknown};
+export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto'|null;reasoning_effort?:string|null;mtp:boolean;webui?:boolean;draft_max:number|'';cache_k:string|null;cache_v:string|null;gpu_layers:string;temperature:OptionalNumber;top_k:OptionalNumber;top_p:OptionalNumber;min_p:OptionalNumber;repeat_penalty:OptionalNumber;projector:string;port:number|'';reasoning_budget?:OptionalNumber; [key:string]:unknown};
 export type StrataOverrides = {context?:number;kv?:'fp16'|'int8'|'q4_0'|'k8v4';parallel?:number;drafting?:'off'|'auto'|'dflash2'|'mtp';port?:number;vram_reserve_mib?:number;conversation_cache_mib?:number};
 export type StrataOptions = StrataOverrides & {revision:string};
 export type StrataPreset = {id:string;name:string;options:StrataOverrides};
@@ -114,7 +114,8 @@ export function defaults(m:LlamaModel,basic=false,port=8080):Options{
 }
 export function sameOptions(a:Options,b:Options){
   // Launch fields are scalars; absent and null optional values use the engine default.
-  return [...new Set([...Object.keys(a),...Object.keys(b)])].every(k=>(a[k]??null)===(b[k]??null));
+  return [...new Set([...Object.keys(a),...Object.keys(b)])].every(k=>
+    k==='webui'?!!a.webui===!!b.webui:(a[k]??null)===(b[k]??null));
 }
 export const errorText=(e:unknown)=>e instanceof Error?e.message:String(e);
 export async function api<T=unknown>(path:string, body?:unknown, signal?:AbortSignal):Promise<T>{
