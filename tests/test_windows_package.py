@@ -22,7 +22,7 @@ from time import monotonic, sleep
 
 import pytest
 
-from lmdash.windows_starter_assets import MODEL, _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
+from lmdash.windows_starter_assets import ENGINE, ENGINE_DIR, MODEL, _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
 from test_windows_builder import builder
 from test_windows_real_starter import assert_settled, listeners_on, poll, track_listener
 from test_windows_real_workspace import import_request, real_completion, review_start, setup_asset, stop_and_track, wait_ready
@@ -391,7 +391,45 @@ def settle_upgrade_context(rehearsal):
     return rehearsal
 
 
-def audit_engine_modules(port, directory, system):
+# Test-only installed CPU members from v0.1.5-beta.1. Never accept these for
+# the upgraded app, even if an old cache still exists beside the new one.
+_PREVIOUS_CPU = {
+    'LICENSE-LLVM-OpenMP': 'fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4',
+    'ggml-base.dll': '20e4986ec6fd88eb61630433ff172e08885f8fecfbd0c1960a5d55c8854019e3',
+    'ggml-cpu-alderlake.dll': 'f4bd2a5bd4c99669a5efcbc0edf5326c6f51cf556c3301ae5c8fc2994b913440',
+    'ggml-cpu-cannonlake.dll': 'b6a69981682c6e9dfb5fefcfc3677b9e17c112c3c33fc9d59405daa618e63304',
+    'ggml-cpu-cascadelake.dll': '488337fb896ac54ec8a74a5e8163b48d8ec4c8e082da4bbb62ebe52139d3b3d8',
+    'ggml-cpu-cooperlake.dll': '7d30660f15d288d6da7c1d99ae8418c46f61d1d5036e0082aad6fbf4e461d2bb',
+    'ggml-cpu-haswell.dll': '26dbcf80225fe3c56aa750501247cebdc99b791f323c33d0d8fcd2ed7c4bafcb',
+    'ggml-cpu-icelake.dll': '0a35f7a655bb74ce2d64cbb64e6817b17f62964b060c6a503d3267b2133199bc',
+    'ggml-cpu-ivybridge.dll': '2e83b2aa5ad108445a599fcdd46fafcb227a3d2d66743994434b0bcaacb5a714',
+    'ggml-cpu-piledriver.dll': '851474816a574847b264e018de02410f5905359934c2fa2411f7ff3d7706620c',
+    'ggml-cpu-sandybridge.dll': '86b1c9114249492b8d39a1a3d9f9717c8969334a4bd12c279b91248a553cb254',
+    'ggml-cpu-sapphirerapids.dll': 'b049b5672c3c246bb320ec011c735981628a9369687cfd64a4628c5bad238b3b',
+    'ggml-cpu-skylakex.dll': '183413744426f596c67fb206daf2cab17d666e22076e4a6b9a25d301de871d85',
+    'ggml-cpu-sse42.dll': '5b2f04b3ab1e76b09d887c496eb61b09a0ee4fc77b28c0602e45411906946ccd',
+    'ggml-cpu-x64.dll': '375434294cb7d22de0bf5da68fe67569fb5f8ca2c11e925850c8be3f52d052fe',
+    'ggml-cpu-zen4.dll': 'dae5d12772f0213b6d70a3c4db032146b504dea32b1b35bbcc9dff769edf57f7',
+    'ggml.dll': '92b081cfb031e2efe5cd2a8c71c872e8a92cb1d4a43619ad6614dc30ad357b80',
+    'libomp.dll': 'a12116ba72d1d6820407cf30be23da04ce79d6bb8a71a5ee71759c5a1faa6f1c',
+    'llama-common.dll': 'a0e0b993dede7c95eb1ca79cdcc2a003f2f79ff59fc129cb46ec5daac80fd057',
+    'llama-server-impl.dll': 'c81c23738405831cacda737e64ce8f08870d4f44beb63e3aa9515b3ad2e4286e',
+    'llama-server.exe': '38c5affb81c9a8f88f5538c7d11bc445e13bc46a2c6eda05694b8b31a8d45995',
+    'llama.dll': '17b0063b06c4561f46929a809a60bf60c857783bb22f593528145cc1e1108d7d',
+    'mtmd.dll': '558d7c41475cc6f54d6da41eea23876cd35cfd2e9d8f2b3e637b8c49c9928ed5',
+}
+
+
+def engine_inventory(directory, *, baseline=None):
+    if baseline == 'b12359':
+        assert directory.name == 'llama-b12359-win-cpu-x64'
+        return _PREVIOUS_CPU
+    assert baseline in (None, ENGINE.revision) and directory.name == ENGINE_DIR
+    return {name: _ZIP_MEMBERS[name][1] for name in _INSTALLED_ZIP_NAMES}
+
+
+def audit_engine_modules(port, directory, system, *, baseline=None):
+    inventory = engine_inventory(directory, baseline=baseline)
     rows = listeners_on(port)
     assert len(rows) == 1 and rows[0].local == ('127.0.0.1', port), rows
     directory = directory.resolve(strict=True)
@@ -406,7 +444,7 @@ def audit_engine_modules(port, directory, system):
     for name, path, native in paths:
         diagnostic = ascii((str(path), native))
         if path.parent == directory:
-            assert name in _INSTALLED_ZIP_NAMES and digest(path) == _ZIP_MEMBERS[name][1], diagnostic
+            assert name in inventory and digest(path) == inventory[name], diagnostic
         else:
             assert path.is_relative_to(system / 'System32') or path.is_relative_to(system / 'WinSxS'), diagnostic
         if name in vc:
@@ -507,7 +545,7 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
             run = poll(lambda: dash.json('/api/status')['run'], lambda r: r['state'] in {'ready', 'failed'}, 125)
             assert run['state'] == 'ready', run
             assert run['managed'] and run['port'] == port
-            audit_engine_modules(port, directory, lab.system)
+            audit_engine_modules(port, directory, lab.system, baseline=initial['engine']['revision'] if old else None)
             proof = {'expected_run_id': run['run_id'], 'expected_invocation_id': run['starter_invocation']}
             assert dash.json('/api/setup/starter/test', proof, timeout=30)['response'].strip()
             with track_listener(port) as tracked:
@@ -539,6 +577,19 @@ def test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu(tmp_path)
                 dash = lab.ready(child)
                 lab.check_served(new_ui, child)
                 assert preset in dash.json(presets)['presets']
+                current = dash.json('/api/setup/status')['starter']
+                assert current['engine'] == ENGINE.public()
+                if initial['engine']['revision'] != ENGINE.revision:
+                    assert not current['engine_downloaded'] and not current['engine_verified']
+                    assert current['launch'] is None and not (store / ENGINE_DIR).exists()
+                    job = dash.json('/api/setup/starter/download', {'asset_ids': [ENGINE.id]}, status=202)
+                    final = poll(lambda: dash.json('/api/setup/starter/job'),
+                                 lambda result: result['state'] in {'complete', 'failed', 'cancelled'}, 480)
+                    assert final['id'] == job['id'] and final['state'] == 'complete', final
+                    assert final['received'] == final['total'] == ENGINE.size
+                    assert_retained(lab, retained)
+                    directory = store / ENGINE_DIR
+                    retained.update({path: digest(path) for path in directory.iterdir()})
                 starter = dash.json('/api/setup/starter/engine', {}, timeout=40)['starter']
                 assert starter['engine_verified'] and starter['model'] == MODEL.public()
                 if initial['model']['filename'] != MODEL.filename:
