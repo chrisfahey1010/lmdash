@@ -4,6 +4,7 @@ import {api,placement,defaults,errorText,gib,preferred,presetPath,sameOptions,ty
 import {Alert,Modal,titleCase} from './components';
 import AdvancedSettings,{optionIssue} from './AdvancedSettings';
 import LaunchBar from './LaunchBar';
+import DFlash from './DFlash';
 import {ExactArguments} from './ExactCommand';
 import {previewWindows,runtimeIssue,windowsRunKey,workspaceDevices,workspaceEngineKey,type LaunchRequest} from './launch';
 function launchPreset(config:LaunchConfiguration, fallback:Options, presets:Preset[]){
@@ -23,7 +24,7 @@ function basicPresetIssue({alias,context,port}:Options){
   return '';
 }
 export default function Editor({model,modelName,engine,run,observedPort,locked,controlIssue,previewIssue,libraryError,refreshModel,onLaunch,engineChoice,rememberedDraft,onDraft,findEngine,windows}:Props){
-  const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId();
+  const modeHelp=useId(),effortHelp=useId(),mtpHelp=useId(),suggestionHelp=useId();
   const [initialLaunch]=useState(()=>(run?.engine??'llama.cpp')==='llama.cpp'&&run?.configuration?.model_id===model.id?run.configuration:undefined);
   const [presets,setPresets]=useState<Preset[]>([]),[presetId,setPresetId]=useState(''),[options,setOptions]=useState<Options|null>(null),[problem,setProblem]=useState(''),[retry,setRetry]=useState(0),[saveAs,setSaveAs]=useState(false),[name,setName]=useState(''),[saveError,setSaveError]=useState(''),[saving,setSaving]=useState(false);
   const [initialDraft]=useState(()=>rememberedDraft);
@@ -64,7 +65,9 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
   const custom=!!options&&placement(options.gpu_layers)==='custom';
   const selected=options&&placement(options.gpu_layers)==='cpu'?windows?.workspace?.cpu:windows?.workspace?.gpu;
   const features=selected?.state==='verified'?selected.features:undefined;
-  const effective=windows?{...engine,basic:true,webui:features?.webui,mtp:features?.mtp,reasoning_effort:features?.reasoning_effort}:engine;
+  const draftFeatures=windows?features:engine.available?engine:undefined;
+  const effective=windows?{...engine,basic:true,webui:features?.webui,mtp:features?.mtp,reasoning_effort:features?.reasoning_effort,
+    dflash:features?.dflash,dflash2:features?.dflash2,draft_sampling:features?.draft_sampling}:engine;
   const issue=options?optionIssue(options,model,effective):'';
   const previewBlock=engine.basic?(libraryError?'Library status is stale. Refresh the model library.':
     !engine.available?'Check engine compatibility in Help → Setup to preview the command.':''):'';
@@ -74,7 +77,7 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
   const layerIssue=options&&custom&&(!/^[1-9]\d{0,3}$/.test(options.gpu_layers)||maxLayers&&Number(options.gpu_layers)>maxLayers)?
     `Enter a layer count from 1 to ${maxLayers??9999} without leading zeros.`:'';
   const presetIssue=options&&(windows||previewIssue)?basicPresetIssue(options)||layerIssue||
-    optionIssue(options,model,{...engine,basic:true,webui:true,mtp:true,reasoning_effort:true}):issue;
+    optionIssue(options,model,{...effective,basic:true,webui:true,mtp:true,reasoning_effort:true}):issue;
   const saveBlock=presetIssue||(!model.available?'This model file is unavailable.':!windows&&!previewIssue&&!engine.available?'llama-server is unavailable.':'');
   const engineKey=options&&workspaceEngineKey(windows?.workspace,options.gpu_layers), runKey=windowsRunKey(run);
   const windowsBlock=controlIssue||saveBlock||(libraryError?'Library status is stale. Refresh the model library.':'')||
@@ -95,7 +98,8 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
     return()=>{clearTimeout(timer);controller.abort();};
   },[model.id,previewInput,reviewKey]);
   const shown=reviewKey&&review?.key===reviewKey?review:null;
-  const mtpSupport=model.mtp==='present'&&effective.mtp;
+  const mtpSupport=model.mtp==='present'&&effective.mtp&&options?.dflash===undefined;
+  const suggestion=model.suggestion;
   const effort=model.reasoning_effort;
   const levels=effective.reasoning_effort?effort?.levels??[]:[];
   const savedEffort=options?.reasoning_effort;
@@ -139,10 +143,20 @@ export default function Editor({model,modelName,engine,run,observedPort,locked,c
           const max=options.draft_max;
           edit({mtp:e.target.checked,draft_max:typeof max==='number'&&Number.isInteger(max)&&max>=1&&max<=64?max:2});
         }}/></span></label>
-        <p id={mtpHelp} className="field-help">{model.mtp==='absent'?'No MTP tensors in this file.':model.mtp==='unknown'?'File capability is unverified.':windows&&!features?'Verify the chosen engine to check MTP.':!effective.mtp?'This build lacks MTP support.':'MTP support detected.'}</p>
+        <p id={mtpHelp} className="field-help">{options.dflash!==undefined&&model.mtp==='present'?'Turn DFlash off to use MTP.':model.mtp==='absent'?'No MTP tensors in this file.':model.mtp==='unknown'?'File capability is unverified.':windows&&!features?'Verify the chosen engine to check MTP.':!effective.mtp?'This build lacks MTP support.':'MTP support detected.'}</p>
       </div>
     </div><p id={modeHelp} className="field-help">{engine.basic?'Engine default leaves the setting unchanged. ':''}Auto follows the chat template; On and Off set the server’s default thinking mode.</p>
-    <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':windows&&!features?'Verify the chosen engine to check effort support.':!effective.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p></div>
+    <p id={effortHelp} className="field-help">{options.reasoning==='off'?'Enable thinking (Auto or On) to set an effort.':windows&&!features?'Verify the chosen engine to check effort support.':!effective.reasoning_effort?'This llama.cpp build does not support setting a default effort.':!levels.length?'No explicit effort levels detected in this model’s chat template.':'Used when a client omits effort. Hermes or Codex can override it per request if configured to send an effort.'}</p>
+    <DFlash value={options} refresh={refreshModel} drafters={model.drafters} features={draftFeatures}
+      edit={edit} locked={locked} offMax={base?.options.draft_max||fallback.draft_max}/>
+    {suggestion&&<div className="draft-row suggestion">
+      <button type="button" disabled={locked||!!libraryError} aria-describedby={suggestionHelp} onClick={()=>{
+        setCustomInput(undefined);
+        edit({...suggestion.options,mtp:false,reasoning_budget:undefined,port:options.port});
+      }}>Apply {suggestion.label}</button>
+      <p id={suggestionHelp} className="field-help">Full GPU offload (24 GB class) with DFlash and vision. Edits this draft only. Check the preview before launching.</p>
+    </div>}
+    </div>
     {previewIssue&&presetIssue&&<p className="field-help">{presetIssue}</p>}
     <AdvancedSettings options={options} webui={effective.webui}
       placement={windows||previewIssue?<>

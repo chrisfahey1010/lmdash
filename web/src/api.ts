@@ -1,14 +1,17 @@
 export type EngineId = 'llama.cpp'|'strata'|'maya';
 export const engineIds:readonly EngineId[]=['llama.cpp','strata','maya'];
 export const engineLabel:Record<EngineId,string>={'llama.cpp':'llama.cpp',strata:'Strata',maya:'Maya'};
-export type LlamaModel = { engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; block_count?:number; mtp:'present'|'absent'|'unknown'; available:boolean; error?:string; file_issue?:'missing'|'changed'|'unreadable'; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
+export type Drafter = {path:string;variant:'dflash'|'dflash2';max_tokens:number};
+export type DraftFeatures = {dflash?:boolean;dflash2?:boolean;draft_sampling?:boolean};
+export type DraftOptions = {mtp:boolean;dflash?:string;draft_sampling?:'greedy'|'probabilistic';draft_max:number|''};
+export type LlamaModel = { drafters?:Drafter[]; suggestion?:{label:string;options:Partial<Options>}; engine?:'llama.cpp'; id:string; name:string; path:string; size_bytes:number; architecture:string; block_count?:number; mtp:'present'|'absent'|'unknown'; available:boolean; error?:string; file_issue?:'missing'|'changed'|'unreadable'; projectors:string[]; reasoning_effort?:{levels:string[];default:string}|null };
 export type StrataModel = { engine:'strata'; id:string; name:string; profile:string; revision:string|null; available:boolean; error?:string };
 export type MayaModel = {engine:'maya';id:string;name:string;revision:string|null;available:boolean;error?:string;profiles:Partial<Record<MayaProfile,MayaSettings>>};
 export type Model = LlamaModel|StrataModel|MayaModel;
 export function isLlamaModel(model:Model|undefined):model is LlamaModel{
   return !!model&&(model.engine??'llama.cpp')==='llama.cpp';
 }
-export type Engine = {available:boolean;can_verify?:boolean; version:string|null; mtp?:boolean; webui?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
+export type Engine = DraftFeatures & {available:boolean;can_verify?:boolean; version:string|null; mtp?:boolean; webui?:boolean; reasoning_effort?:boolean; detail?:string; error?:string; basic?:boolean; default_port?:number};
 export type ModelEntry = {id:string;name:string;targets:Partial<Record<EngineId,string[]>>;gguf_path?:string;incompatible?:Partial<Record<EngineId,string>>};
 export type Library = {models:Model[];model_entries?:ModelEntry[];root:string|null;engine:Engine;engines?:Partial<Record<EngineId,Engine>>};
 export function catalogEntries(data:Library|null):ModelEntry[]{
@@ -91,7 +94,11 @@ export function launchSupervisorIssue(supervisor?:Supervisor){
 // A basic preset uses null (engine default) for optional server overrides.
 // The backend chooses the launch policy; options never select it.
 type OptionalNumber = number|''|null;
-export type Options = {alias:string;context:number|'';reasoning:'off'|'on'|'auto'|null;reasoning_effort?:string|null;mtp:boolean;webui?:boolean;draft_max:number|'';cache_k:string|null;cache_v:string|null;gpu_layers:string;temperature:OptionalNumber;top_k:OptionalNumber;top_p:OptionalNumber;min_p:OptionalNumber;repeat_penalty:OptionalNumber;projector:string;port:number|'';reasoning_budget?:OptionalNumber; [key:string]:unknown};
+type LaunchTuning = {
+  batch_size?:number;ubatch_size?:number;cache_ram?:number;image_max_tokens?:number;
+  load_mode?:'dio'|'mmap';flash_attention?:true;fit_off?:true;jinja?:true;auto_threads?:true;
+};
+export type Options = DraftOptions & LaunchTuning & {alias:string;context:number|'';reasoning:'off'|'on'|'auto'|null;reasoning_effort?:string|null;webui?:boolean;cache_k:string|null;cache_v:string|null;gpu_layers:string;temperature:OptionalNumber;top_k:OptionalNumber;top_p:OptionalNumber;min_p:OptionalNumber;repeat_penalty:OptionalNumber;projector:string;port:number|'';reasoning_budget?:OptionalNumber; [key:string]:unknown};
 export type StrataOverrides = {context?:number;kv?:'fp16'|'int8'|'q4_0'|'k8v4';parallel?:number;drafting?:'off'|'auto'|'dflash2'|'mtp';port?:number;vram_reserve_mib?:number;conversation_cache_mib?:number};
 export type StrataOptions = StrataOverrides & {revision:string};
 export type StrataPreset = {id:string;name:string;options:StrataOverrides};

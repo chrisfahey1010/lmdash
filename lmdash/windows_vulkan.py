@@ -1,4 +1,4 @@
-"""Device and startup evidence from the pinned b12359 llama.cpp Vulkan build."""
+"""Device and startup evidence from the pinned b13504 llama.cpp Vulkan build."""
 from collections import Counter
 from dataclasses import dataclass
 import re
@@ -11,7 +11,7 @@ class VulkanDevice:
     total_mib: int
 
 
-# b12359 excludes CPU Vulkan devices during backend enumeration. Also reject
+# b13504 excludes CPU Vulkan devices during backend enumeration. Also reject
 # unknown or emulated implementations rather than inferring hardware from a
 # Vulkan ordinal. Keep free memory out of identities; it varies during Switch.
 _HARDWARE = re.compile(r'\b(?:AMD|ATI|Radeon|NVIDIA|GeForce|Quadro|Intel|Adreno|Qualcomm)\b', re.I)
@@ -57,8 +57,31 @@ class Placement:
     total: int | None = None
 
 
-def hardware_offload(lines: list[str], device: VulkanDevice, requested: str = 'all') -> Placement:
+DRAFT_LOADING = 'Loading draft model'
+
+
+def hardware_offload(lines: list[str], device: VulkanDevice, requested: str = 'all', *, dflash: bool = False) -> Placement:
     """Inspect startup-only output. Never infer offload from a health reply."""
+    if not dflash:
+        return _model_offload(lines, device, requested)
+
+    # With --fit off b13504 loads the target first. Never pool device,
+    # layer or buffer evidence, even when both models have the same depth.
+    boundary = lines.index(DRAFT_LOADING) if DRAFT_LOADING in lines else len(lines)
+    target = _model_offload(lines[:boundary], device, requested)
+    if target.state == 'invalid':
+        return target
+    if boundary == len(lines):
+        return Placement('invalid' if 'Model loaded' in lines else 'pending')
+    if target.state != 'verified' or lines.count(DRAFT_LOADING) != 1:
+        return Placement('invalid')
+    draft = _model_offload(lines[boundary + 1:], device, 'all')
+    if draft.state != 'verified':
+        return Placement('invalid' if 'Model loaded' in lines else draft.state)
+    return target
+
+
+def _model_offload(lines: list[str], device: VulkanDevice, requested: str) -> Placement:
     used = []
     layer_counts = []
     buffers = []

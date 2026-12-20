@@ -375,7 +375,8 @@ for(const platform of ['Windows','Linux'])test(`${platform} uses the shared llam
   }
   await expect(e.getByText('Preset settings', {exact: true})).toHaveCount(0);
   await expect(e.locator('fieldset legend')).toHaveText(['Server','Memory & offload','Sampling & token limits']);
-  await expect(e.locator('input,select').filter({visible:true})).toHaveCount(20); // 18 settings + preset and engine
+  await expect(e.locator('input,select').filter({visible:true})).toHaveCount(21); // 19 settings + preset and engine
+  await expect(e.getByRole('switch',{name:'DFlash'})).toBeVisible();
   await expect(e.getByLabel('Inference engine',{exact:true})).toBeVisible();
   await expect(e.getByRole('switch', {name: 'MTP'})).toBeVisible();
   for (const name of ['Context length', 'Thinking mode', 'Default reasoning effort',
@@ -677,7 +678,7 @@ test('Windows local engine review does not execute before Verify',async({page})=
   await page.route('**/api/setup/workspace/local',route=>{
     const data=route.request().postDataJSON();expect(data.backend).toBe('cpu');
     if(data.review_id===reviewId){imports++;Object.assign(w.workspace.cpu,{state:'unchecked'});}
-    return route.fulfill({json:{review_id:reviewId,directory:data.path,files:['llama-server.exe','ggml.dll'],build:'b12359'}});
+    return route.fulfill({json:{review_id:reviewId,directory:data.path,files:['llama-server.exe','ggml.dll'],build:'b13504'}});
   });
   await page.goto('/');await addModel(page);
   await page.getByLabel('GPU layers',{exact:true}).selectOption('0');
@@ -738,4 +739,36 @@ test('WebUI follows the verified engine and chat requires fresh ownership',async
   w.statusFail=false; f.run.managed=false;
   await page.waitForResponse(r=>r.url().endsWith('/api/status')&&r.ok());
   await expect(chat).toHaveCount(0);
+});
+
+test('Windows DFlash follows verified placement and never downgrades saved sampling',async({page})=>{
+  const {f,w}=await workspaceFixture(page);
+  const path='C:\\My Models\\draft λ.gguf';
+  const model={...large,drafters:[{path,variant:'dflash2',max_tokens:8}]};
+  f.models.push(model);
+  Object.assign(f.engine,{available:true,dflash:true,dflash2:true,draft_sampling:true});
+  Object.assign(w.workspace.cpu.features,{dflash:true,dflash2:true,draft_sampling:false});
+  Object.assign(w.workspace.gpu.features,{dflash:true,dflash2:true,draft_sampling:true});
+  w.workspace.gpu.state='unchecked';
+  await page.goto('/');
+  const e=editor(page),toggle=e.getByRole('switch',{name:'DFlash'}),layers=e.getByLabel('GPU layers');
+  const sampling=e.getByLabel('Draft sampling'),launch=e.getByRole('button',{name:'Launch model'});
+  await expect(toggle).toBeDisabled();await expect(toggle).toHaveAccessibleDescription(/Verify/);
+  await layers.selectOption('0');await toggle.check();await expect(sampling).toHaveCount(0);
+  await expect(launch).toBeEnabled();
+  const preview=()=>w.requests.filter(r=>r.path==='/preview').at(-1)?.data.options;
+  expect(preview()).toMatchObject({dflash:path,draft_max:7,gpu_layers:'0'});
+  expect(preview()).not.toHaveProperty('draft_sampling');
+  w.workspace.gpu.state='verified';await page.reload();
+  await toggle.check();await expect(sampling).toHaveValue('probabilistic');
+  await layers.selectOption('0');await expect(toggle).toBeChecked();await expect(launch).toBeDisabled();
+  await expect(e.locator('.command')).toHaveCount(0);await expect(sampling.locator('option:checked')).toContainText('Unavailable');
+  await sampling.selectOption('');await expect(launch).toBeEnabled();
+  await layers.selectOption('all');await sampling.selectOption('probabilistic');await expect(launch).toBeEnabled();
+  expect(preview()).toMatchObject({dflash:path,draft_sampling:'probabilistic',gpu_layers:'all'});
+  await launch.click();await expect(e.getByRole('button',{name:'Switch model'})).toBeDisabled();
+  expect(w.requests.find(r=>r.path==='/launch')?.data.options).toEqual(preview());
+  Object.assign(w.workspace.gpu.features,{dflash2:false});await page.reload();
+  await expect(toggle).toBeChecked();await expect(e.locator('.command')).toHaveCount(0);
+  await toggle.uncheck();await expect(toggle).toBeDisabled();await expect(e.getByRole('button',{name:'Switch model'})).toBeEnabled();
 });

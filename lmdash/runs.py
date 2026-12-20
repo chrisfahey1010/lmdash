@@ -246,7 +246,7 @@ def _validate(argv, name, port, engine):
     exe = Path(argv[0])
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
         raise ValueError(f"Server executable not found or not executable: {exe}")
-    model_flags = ("-m", "--model", "--mmproj") if engine == LLAMA_CPP else ()
+    model_flags = ("-m", "--model", "--mmproj", "-md") if engine == LLAMA_CPP else ()
     for index, flag in enumerate(argv[1:], 2):
         if flag not in (*model_flags, "--port", "--host", "--alias"):
             continue

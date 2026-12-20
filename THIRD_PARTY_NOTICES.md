@@ -585,19 +585,19 @@ Copyright (C) 1995-2017 Jean-loup Gailly and Mark Adler
 
 ## Optional downloads, not redistributed by LMDash
 
-- The [llama.cpp CPU starter](https://github.com/ggml-org/llama.cpp/releases/tag/b12359)
+- The [llama.cpp CPU starter](https://github.com/ggml-org/llama.cpp/releases/tag/b13504)
   comes from the upstream release. LMDash identifies llama.cpp under its
-  [MIT license at the pinned revision](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/LICENSE).
+  [MIT license at the pinned revision](https://github.com/ggml-org/llama.cpp/blob/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee/LICENSE).
   The upstream binary archive is subject to its own bundled notices and dependencies.
-- The [llama.cpp Windows x64 Vulkan workspace engine](https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-vulkan-x64.zip)
+- The [llama.cpp Windows x64 Vulkan workspace engine](https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-win-vulkan-x64.zip)
   is a separate download from the same upstream release. The ZIP contains the
   same 52 files as the Windows CPU ZIP plus `ggml-vulkan.dll`. LMDash caches only
   the server, its reviewed DLLs, the pinned llama.cpp MIT `LICENSE`, and the
   archive's original `LICENSE-LLVM-OpenMP` for `libomp.dll` (LLVM 20.1.8,
   Apache-2.0 with LLVM exceptions and supplemental notices). The upstream
-  server also incorporates [cpp-httplib](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/vendor/cpp-httplib/LICENSE)
-  and [BoringSSL](https://github.com/google/boringssl/blob/0.20261105.0/LICENSE).
-  The [upstream build](https://github.com/ggml-org/llama.cpp/blob/b1b770d90d94cad9e9ea5b993bdbc383a522fb28/.github/workflows/release.yml)
+  server also incorporates [cpp-httplib](https://github.com/ggml-org/llama.cpp/blob/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee/vendor/cpp-httplib/LICENSE)
+  and [BoringSSL](https://github.com/google/boringssl/blob/0.20261208.0/LICENSE).
+  The [upstream build](https://github.com/ggml-org/llama.cpp/blob/53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee/.github/workflows/release.yml)
   uses SDK headers with their own notices: [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers/blob/vulkan-sdk-1.4.357.0/LICENSE.md)
   and [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers/blob/vulkan-sdk-1.4.357.0/LICENSE).
   The Vulkan backend dynamically loaded by ggml imports `vulkan-1.dll`, which

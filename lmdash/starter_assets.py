@@ -48,12 +48,12 @@ class Asset:
 
 
 _ENGINE_RELEASES = 'https://github.com/ggml-org/llama.cpp/releases'
-_ENGINE_TAG = 'b12359'
+_ENGINE_TAG = 'b13504'
 _ENGINE_ARCHIVE = f'llama-{_ENGINE_TAG}-bin-ubuntu-x64.tar.gz'
 ENGINE = Asset(
     'llama-cpu', _ENGINE_ARCHIVE, f'{_ENGINE_RELEASES}/download/{_ENGINE_TAG}/{_ENGINE_ARCHIVE}',
-    f'{_ENGINE_RELEASES}/tag/{_ENGINE_TAG}', _ENGINE_TAG, 'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',
-    '0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e', 23311084, 'MIT',
+    f'{_ENGINE_RELEASES}/tag/{_ENGINE_TAG}', _ENGINE_TAG, '53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee',
+    '651c6e2004520c31a3dd2ef6dd37cf89c5ce434c28249bb85bc88e287000e354', 24788858, 'MIT',
     ('github.com', 'release-assets.githubusercontent.com'),
 )
 _MODEL_REPO = 'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF'
@@ -74,32 +74,32 @@ _STAGING = '.lmdash-incomplete-download'
 if os.name == 'posix':
     _FILE_FLAGS = os.O_NOFOLLOW | os.O_NOCTTY | os.O_NONBLOCK
 
-# From the checksum-verified b12359 archive. Install the text server, its
+# From the checksum-verified b13504 archive. Install the text server, its
 # $ORIGIN dependencies, CPU backends, and license; not the other tools or RPC.
 # Install versioned libraries as regular files under their exact ELF SONAME.
 _ENGINE_MEMBERS = {
     'LICENSE': (1078, '94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d'),
-    'libggml-base.so.1.0.0': (937456, '10abbb3b99f8f6bc661ce371f1cd53a8c8b2ea5d487f5c6c66362c6c06825572'),
-    'libggml-cpu-alderlake.so': (1455560, '8b658da18abbf3e00035f094e3577308e17fe94537876e3311be17324a673913'),
-    'libggml-cpu-cannonlake.so': (1614480, 'ce45be654d6a9db4fd703cb9471838b41ee446279600686acceb0220668239d0'),
-    'libggml-cpu-cascadelake.so': (1630568, '79ba6d0ada8f6e687310b2f9bb4ec5e5e801c36c2df0d7df311da3c9f2f605f1'),
-    'libggml-cpu-cooperlake.so': (1630640, 'ecbc9949341f86ffcb9a03ae120edde0743f17d69a935159d29099745214a102'),
-    'libggml-cpu-haswell.so': (1455560, '84cd6665e5159ec4bfeab4396be4f7376eb6a900d1c85e4e9b71651712d624d4'),
-    'libggml-cpu-icelake.so': (1630568, '4d2dcb98a9767959877c17313658819b902ebf795926a7d3f96b8dd693c91fa6'),
-    'libggml-cpu-ivybridge.so': (1395272, 'a241343bdc775bb4b5dfbcd5a2a3b8e480483c3e7e3f85b0e3a04da13f84c2d5'),
-    'libggml-cpu-piledriver.so': (1391176, 'e68c0afcc09c6f5686f1bea4d549b914f5c85e50becce3c0efacc403519d03fe'),
-    'libggml-cpu-sandybridge.so': (1364536, '1a3aa7e65ccd2a01c73aea01c8d83bcff7cd4e5997dc7c408e30df6988de1052'),
-    'libggml-cpu-sapphirerapids.so': (1896936, '8439c84e7a8a8cad054b742744891e3aacc4253d8a92cf7e08104f035039449d'),
-    'libggml-cpu-skylakex.so': (1614480, '5a4bca5870a4fe3ed4baa9086336ae42c99c21e0e2edc3ed26ec09e688427ab9'),
-    'libggml-cpu-sse42.so': (976272, '1b049bc190a616c4bf8fbb8c401d90c233d8ec352d1271440980f186f9e82eb1'),
-    'libggml-cpu-x64.so': (972296, 'e848c48a412f32144b5b4db23f1650f9f3bb93a35a03df1d1dab05795011f821'),
-    'libggml-cpu-zen4.so': (1630640, '652efed2a8a93680bb3bfc9ee0cd95a0689d125e5304964252dd81b7aa97561a'),
-    'libggml.so.1.0.0': (51040, '405441c70127eb7fbf000ee9681a8ef9e4a540f151bed57d1475b8115b6b46d4'),
-    'libllama-common.so.1.0.0': (6910288, '815245fc1f463a246c57e0a852c2a28603d83105c8796b2aec1649897ec92763'),
-    'libllama-server-impl.so': (8498728, 'a2341ad7ef080e98ea20370f853f18179c5280f717c5c074a793089484083159'),
-    'libllama.so.1.0.0': (5470920, '68afafad948a419d573717ff9c0de1571fcb5abd15349ddf2d2389b760a9e905'),
-    'libmtmd.so.1.0.0': (2341720, 'b37cbea062e56075038662fb255c9ab2cc2f6a96f643ceb970e45648d58f51cf'),
-    ENGINE_BIN: (17864, 'cf07a7d6b6d2c61064105cc0a81360cb5830aacd3d1a949b80eaea3a96fa409f'),
+    'libggml-base.so.1.3.0': (969144, '4c1de8fa0fea0a1d593ecb63782f540b07320103e87674a98db6219b674fa9e7'),
+    'libggml-cpu-alderlake.so': (1511224, '97ed513fb17ea25a8f770d597cbc5271edf3683b257cc8dab92e83a49447772e'),
+    'libggml-cpu-cannonlake.so': (1682224, '59911653bc4db0a3e7dd81b114a6b0cd5de0b213adc442f7413126a2211809c2'),
+    'libggml-cpu-cascadelake.so': (1698312, 'e93be8060bc5252041dc053a8a719b728452490613312f39855e6757992e1378'),
+    'libggml-cpu-cooperlake.so': (1698384, '612ab3330ca31bd9d109e1d32c436c585470a942d44e7052f2d0774844017107'),
+    'libggml-cpu-haswell.so': (1519200, 'de37d7d09d4fbd426c3017f1d8be5cc28a464d29ada5649783e8a3f55507851a'),
+    'libggml-cpu-icelake.so': (1698312, '497a9c0337ad63c2c769810ac652d0aada0e767132b4429fe242d48fac8210b9'),
+    'libggml-cpu-ivybridge.so': (1454824, '01978f7e21afab793e668a2288fdb7d55f7cb223addea49795f0a4745249362e'),
+    'libggml-cpu-piledriver.so': (1450728, '2051051bd81d9f6a289b0bf43cec24b6410eaa94ed3eb841cd0f64c5546a068b'),
+    'libggml-cpu-sandybridge.so': (1428072, '2308a1937e6b0291f4b32e71343991cfae80f60d105c337597fd5eba9741165a'),
+    'libggml-cpu-sapphirerapids.so': (1960584, 'aa71833035e01f4a1b316f6404f0522c592fb19e792a48b56ecdcd7fb1b81a2f'),
+    'libggml-cpu-skylakex.so': (1682224, '15faaf6d580498960715a5fb2e8cbc5651b5ad2136a7d5f14b4a72ce08cc7bab'),
+    'libggml-cpu-sse42.so': (1031624, 'a9a2977a6f46f9dbc59511de0a2d47c4a83ce4c62d7690d33a57e750d778d83e'),
+    'libggml-cpu-x64.so': (1031856, 'b9ac161f6a2d91bafaab3d64b883483f335256dd8e54829a3d93f3d2fa346d8c'),
+    'libggml-cpu-zen4.so': (1698384, 'b2a5a2308b2b2684bc418075e814ea915b15746906a6861ee325b08d897a531f'),
+    'libggml.so.1.3.0': (51040, '82d16a3d9bb1e29b6d909d70741651369dc0b14d9663e5c4365b2d46387a3972'),
+    'libllama-common.so.1.2.0': (7599088, '2999a948762bc20ce752311a530dd96b13adb0e42d4538b220735de58ffbb465'),
+    'libllama-server-impl.so': (8793208, 'aac2f0da23aff67555456d19484789d61433f576e044eb97f44057155d012855'),
+    'libllama.so.1.2.0': (6385808, '83959fe6fa81d3a359ffa25c7f3f32e8e8b8a848d898e179b035598b5b95d1e6'),
+    'libmtmd.so.1.2.0': (3643472, '91e718b93f5883b5a0cd7e91ade720ddd6eed1b7b1ecd9b9604b7fb527af3a0b'),
+    ENGINE_BIN: (30840, '927455836ee08f35f4394431691f9324b6c5f78a2f3f08aa6cdcf0de115dc0de'),
 }
 MANUAL_ENGINE = _ENGINE_MEMBERS[ENGINE_BIN]
 MANUAL_MODEL = MODEL.size, MODEL.sha256
@@ -112,8 +112,11 @@ _IGNORED_FILES = frozenset('''
     llama-mtmd-debug llama-perplexity llama-quantize llama-qwen2vl-cli llama-results
     llama-tokenize llama-tts
 '''.split())
-_IGNORED_LINKS = {name: target for base in ('libggml', 'libggml-base', 'libllama', 'libllama-common', 'libmtmd')
-                  for name, target in ((base + '.so', base + '.so.1'), (base + '.so.1', base + '.so.1.0.0'))}
+_IGNORED_LINKS = {
+    name: target for real in _ENGINE_MEMBERS if '.so.1.' in real
+    for base in [real.partition('.so.')[0]]
+    for name, target in ((base + '.so', base + '.so.1'), (base + '.so.1', real))
+}
 
 
 class _Rejected(RuntimeError):
@@ -276,12 +279,12 @@ def _valid_url_text(value: str) -> bool:
 
 
 def _soname(name: str) -> str:
-    return name.removesuffix('.0.0') if name.endswith('.so.1.0.0') else name
+    return name.rsplit('.', 2)[0] if '.so.1.' in name else name
 
 
 class _ArchiveReader:
     def __init__(self, source, budget: _Budget):
-        self.source, self.budget, self.remaining = source, budget, 60 * 1024 * 1024
+        self.source, self.budget, self.remaining = source, budget, 61 * 1024 * 1024
 
     def read(self, size: int) -> bytes:
         self.budget.check()

@@ -23,6 +23,8 @@ import sys
 import threading
 import time
 
+from .windows_vulkan import DRAFT_LOADING, _FATAL
+
 
 # Windows LLP64 / fixed-width types (including when imported for Linux tests).
 DWORD = C.c_uint32
@@ -458,7 +460,7 @@ class EngineDependencyError(OSError):
 
 
 # The managed argv never enables verbose prompts, and the clean environment
-# excludes logging overrides. Even then, b12359 can log request-derived text
+# excludes logging overrides. Even then, b13504 can log request-derived text
 # in exception messages. Retain known diagnostics, not arbitrary engine output.
 _STARTUP_DIAGNOSTIC = re.compile(
     r"ggml_vulkan: .*"
@@ -483,9 +485,21 @@ _LOG_DIAGNOSTIC = re.compile(
 _SLOT_CONTEXT = re.compile(
     r"srv +load_model: initializing, n_slots = 1, n_ctx_slot = ([1-9][0-9]{0,7}), kv_unified = '(?:true|false)'"
 )
-_MTP_FAILURE = re.compile(
-    r"srv +load_model: (?:speculative decoding not supported by this context|failed to create MTP context|"
-    r"failed to initialize speculative decoding context:.*)"
+# b13504 common/speculative.cpp loads the external draft after the target.
+# Its path and free-form errors must never reach either snapshot.
+_DFLASH_IMPL = 'DFlash implementation'
+_SPEC_INITIALIZED = 'Speculative context initialized'
+DFLASH_STARTUP = (DRAFT_LOADING, _DFLASH_IMPL, _SPEC_INITIALIZED)
+_SPECULATIVE_DIAGNOSTICS = (
+    (re.compile(r"common_speculative_init_result: loading draft model '.+'"), DRAFT_LOADING),
+    (re.compile(r"common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2?'"), _DFLASH_IMPL),
+    (re.compile(r"srv +load_model: speculative decoding context initialized"), _SPEC_INITIALIZED),
+    (re.compile(r"(?:srv +load_model|common_speculative_init_result): failed to load draft model, '.*'"),
+     'DFlash startup error'),
+    (re.compile(r"init: requested draft size .* -- clamping to [0-9]+"), 'DFlash startup error'),
+    (re.compile(r"(?:srv +load_model|common_speculative_init_result): (?:failed to create MTP context|"
+                r"speculative decoding not supported by this context|"
+                r"failed to initialize speculative decoding context:.*)"), 'MTP startup error'),
 )
 _MODEL_LOADED = re.compile(r"srv +[A-Za-z_]+: model loaded")
 _VULKAN_EXCEPTION = re.compile(
@@ -550,15 +564,18 @@ class _RunOutput:
         context = _SLOT_CONTEXT.fullmatch(line)
         if context:
             line = f'Slot context: {context[1]}'
-        mtp_error = _MTP_FAILURE.fullmatch(line)
-        if mtp_error:
-            line = 'MTP startup error'
-        evidence = bool(error or context or mtp_error or _STARTUP_DIAGNOSTIC.fullmatch(line))
+        speculative = next((label for pattern, label in _SPECULATIVE_DIAGNOSTICS if pattern.fullmatch(line)), None)
+        if speculative:
+            line = speculative
+        evidence = bool(error or context or speculative or _STARTUP_DIAGNOSTIC.fullmatch(line))
         if not evidence and not _LOG_DIAGNOSTIC.fullmatch(line):
             return
         with self._lock:
             if self._model_loaded and not line.startswith('slot '):
                 return
+            # The server also calls the external draft context "MTP" on failure.
+            if line == 'MTP startup error' and DRAFT_LOADING in self._startup:
+                line = 'DFlash startup error'
             if line.startswith('llama_model_load_from_file_impl: error loading model:'):
                 line = 'llama.cpp: error loading model. Check the GGUF and available memory.'
             elif line.startswith('load_backend:'):
@@ -569,7 +586,6 @@ class _RunOutput:
                 line = 'srv load_model: failed to load model'
             elif line.startswith('ggml_vulkan:') and not re.fullmatch(
                     r'ggml_vulkan: (?:Found [0-9]+ Vulkan devices:|loaded)', line):
-                from .windows_vulkan import _FATAL
                 if code := re.search(r'VK_ERROR_(?:DEVICE_LOST|OUT_OF_DEVICE_MEMORY|OUT_OF_HOST_MEMORY|INITIALIZATION_FAILED)\b', line):
                     line = f'Vulkan startup error: {code[0]}'
                 elif _FATAL.search(line):

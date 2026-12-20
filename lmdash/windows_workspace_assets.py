@@ -5,25 +5,25 @@ from time import monotonic
 
 from . import starter_assets as shared
 from .windows_starter_assets import (
-    _B12359_COMMON_MEMBERS, _B12359_SERVER_NAMES, _WindowsAssetStore,
+    _REVIEWED_COMMON_MEMBERS, _REVIEWED_SERVER_NAMES, _WindowsAssetStore,
     _cpu_zip_metadata, _extract_reviewed_zip,
 )
 
-_ARCHIVE = 'llama-b12359-bin-win-vulkan-x64.zip'
+_ARCHIVE = 'llama-b13504-bin-win-vulkan-x64.zip'
 VULKAN_ENGINE = replace(
     shared.ENGINE, id='llama-vulkan', filename=_ARCHIVE,
-    url=f'https://github.com/ggml-org/llama.cpp/releases/download/b12359/{_ARCHIVE}',
-    sha256='e8d18c6e4210cca87e7307c2ea78363ac8d158e4e1397358ec96ab70b53a0d5e', size=38_090_643,
+    url=f'https://github.com/ggml-org/llama.cpp/releases/download/b13504/{_ARCHIVE}',
+    sha256='f3901a2d52d93a5f22b30925da3c676938cd695b7c7534fba349d97ea161a608', size=31_038_366,
 )
 
 # All 53 entries were reviewed. The 52 shared member hashes match the CPU
 # archive; only this DLL is new. No RPC plugin, other tools or driver DLLs are
 # installed. ggml loads this backend dynamically; it imports vulkan-1.dll.
 _VULKAN_DLL = 'ggml-vulkan.dll'
-_ZIP_MEMBERS = _B12359_COMMON_MEMBERS | {
-    _VULKAN_DLL: (42138624, '9cc0d9416bf032caa58af66fc7fe700e35a476b74cab94fcb45e08f4eca8213c'),
+_ZIP_MEMBERS = _REVIEWED_COMMON_MEMBERS | {
+    _VULKAN_DLL: (7913984, '2d881c1d4d36500855480ebf5624cd42e094f12da853340b01201a2d9a5a737a'),
 }
-_INSTALLED_ZIP_NAMES = _B12359_SERVER_NAMES | {_VULKAN_DLL}
+_INSTALLED_ZIP_NAMES = _REVIEWED_SERVER_NAMES | {_VULKAN_DLL}
 
 
 def _vulkan_zip_metadata(entry):

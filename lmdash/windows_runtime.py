@@ -23,11 +23,11 @@ from .adapters import LLAMA_CPP, EngineCatalog, LaunchSpec, PreparedPolicy
 from .endpoints import LoopbackEndpoint, owned_starter_ready, read_starter_completion
 from .engine import (LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, supports_windows_vulkan,
                      validate_model_options, windows_cpu_argv, windows_cpu_starter_argv, windows_features, windows_placement,
-                     windows_vulkan_argv, windows_workspace_options)
+                     windows_vulkan_argv, windows_workspace_options, with_launch_suggestions)
 from .library import Library, _parts
 from .runtime_capabilities import Feature, RuntimeCapabilities
 from .settings import CONFIG_VERSION, PUBLIC_SERVICES, ReservationBusy, Settings, validate_port
-from .windows_process import EngineDependencyError, LaunchCleanupError
+from .windows_process import DFLASH_STARTUP, EngineDependencyError, LaunchCleanupError
 from .windows_maya import BLOCKER as MAYA_BLOCKER
 from .windows_strata import BLOCKER as STRATA_BLOCKER, WindowsStrata
 from .windows_vulkan import GPU_FAILURE, Placement, VulkanDevice, hardware_offload, parse_devices
@@ -121,7 +121,14 @@ class WindowsSetup:
                 'detail': None if state == 'verified' else 'Set up or verify the pinned Windows CPU engine.'}
 
     def models(self) -> list[dict]:
-        return self.library.models()
+        models = self.library.models()
+        gpu = self._gpu_checked
+        if (self._runtime_supported and gpu and gpu.selected and self.gpu is not None
+                and any(m.get('drafters') for m in models)
+                and gpu.signature == self._signature(self.gpu.engine_signature)):
+            caps = dict(gpu.capabilities.describe(), basic=True)
+            return list(with_launch_suggestions(models, caps, windows=True))
+        return models
 
     @staticmethod
     def _public_device(check: _GPUCheck, device: VulkanDevice) -> dict:
@@ -260,6 +267,8 @@ class WindowsSetup:
             if Path(projector).parent != Path(model['path']).parent:
                 raise ValueError('Refresh projectors and select a sibling of the model.')
             paths.append(projector)
+        if drafter := options.get('dflash'):
+            paths.append(drafter)
         with ExitStack() as stack:
             identities = []
             for path in paths:
@@ -408,7 +417,7 @@ class WindowsSetup:
         elif 'unchecked' in (cpu, gpu):
             hint = 'Verify the selected engine in the Launch workspace for this session.'
         else:
-            hint = 'Download or import the matching b12359 engine and Verify it in the Launch workspace.'
+            hint = 'Download or import the matching b13504 engine and Verify it in the Launch workspace.'
         blocked = {'maya': MAYA_BLOCKER}
         if self.strata is None:
             blocked['strata'] = STRATA_BLOCKER
@@ -809,8 +818,11 @@ class WindowsRuns:
                 if run.unsettled:
                     return run.view('failed', run.unsettled)
                 startup = getattr(run.process, 'startup_lines', lambda: [])()
-                mtp = not run.prepared and run.snapshot and run.snapshot.configuration['options'].get('mtp')
-                if (mtp or run.device) and 'Incomplete startup evidence' in startup:
+                options = run.snapshot.configuration['options'] if run.snapshot and not run.prepared else {}
+                mtp, dflash = options.get('mtp'), options.get('dflash')
+                if dflash and ('DFlash startup error' in startup or 'MTP startup error' in startup):
+                    return self._failed(run, 'The engine rejected DFlash. Check the target and drafter or turn DFlash off.')
+                if (mtp or dflash or run.device) and 'Incomplete startup evidence' in startup:
                     return self._failed(run, 'Incomplete startup evidence. Recheck the Windows engine and retry.')
                 if mtp and 'MTP startup error' in startup:
                     return self._failed(run, 'The engine rejected MTP. Turn MTP off or verify a compatible build and GGUF.')
@@ -822,18 +834,23 @@ class WindowsRuns:
                     return self._failed(run, f'{detail} {GPU_FAILURE}' if run.device else detail)
                 placement = None
                 if run.device and run.snapshot:
-                    requested = run.snapshot.configuration['options']['gpu_layers']
-                    placement = hardware_offload(startup, run.device, requested)
+                    requested = options['gpu_layers']
+                    placement = hardware_offload(startup, run.device, requested, dflash=bool(dflash))
                     if placement.state == 'invalid':
                         detail = (f'Requested {requested} layers; reported {placement.placed}/{placement.total}. '
                                   if placement.placed is not None else '')
+                        if dflash:
+                            detail += 'The target and all DFlash drafter layers must use the selected device. '
                         return self._failed(run, detail + GPU_FAILURE)
                 owns_port = run.process.owns_listener(run.port)
                 proven = not run.device or placement is not None and placement.state == 'verified'
-                if mtp and 'Model loaded' not in startup:
+                if (mtp or dflash) and 'Model loaded' not in startup:
                     if monotonic() >= run.deadline:
-                        return self._failed(run, 'Missing MTP startup evidence. Recheck the Windows engine and retry.')
+                        mode = 'DFlash' if dflash else 'MTP'
+                        return self._failed(run, f'Missing {mode} startup evidence. Recheck the Windows engine and retry.')
                     return run.view('loading')
+                if dflash and tuple(line for line in startup if line in DFLASH_STARTUP) != DFLASH_STARTUP:
+                    return self._failed(run, 'DFlash initialization could not be verified. Check the target and drafter.')
                 if not run.ready and owns_port and monotonic() < run.deadline and proven:
                     try:
                         def connected(peer):

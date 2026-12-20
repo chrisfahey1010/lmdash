@@ -20,80 +20,80 @@ from . import windows_profile as ntfs
 from .settings import CHECKOUT, UnsafeProfile
 
 MODEL = shared.MODEL
-_ENGINE_ARCHIVE = 'llama-b12359-bin-win-cpu-x64.zip'
+_ENGINE_ARCHIVE = 'llama-b13504-bin-win-cpu-x64.zip'
 ENGINE = WINDOWS_ENGINE = replace(
     shared.ENGINE, filename=_ENGINE_ARCHIVE,
-    url=f'https://github.com/ggml-org/llama.cpp/releases/download/b12359/{_ENGINE_ARCHIVE}',
-    sha256='837c1655e87df3b66989f4be33a792a1399c785bf259038dc75c900096683e69', size=25_097_509,
+    url=f'https://github.com/ggml-org/llama.cpp/releases/download/b13504/{_ENGINE_ARCHIVE}',
+    sha256='f8647c89d4667cfcde779ac2b748cf200972604cb6e3ecda672c04af958f2226', size=27_716_421,
 )
 ENGINE_DIR = f'llama-{ENGINE.revision}-win-cpu-x64'
 ENGINE_BIN = 'llama-server.exe'
 
 # All 52 flat entries in the verified CPU ZIP, also present byte-for-byte in
-# the b12359 Vulkan ZIP. The two stores never share installed files.
-_B12359_COMMON_MEMBERS = {
-    'ggml-base.dll': (832000, '20e4986ec6fd88eb61630433ff172e08885f8fecfbd0c1960a5d55c8854019e3'),
-    'ggml-cpu-alderlake.dll': (1459200, 'f4bd2a5bd4c99669a5efcbc0edf5326c6f51cf556c3301ae5c8fc2994b913440'),
-    'ggml-cpu-cannonlake.dll': (1692160, 'b6a69981682c6e9dfb5fefcfc3677b9e17c112c3c33fc9d59405daa618e63304'),
-    'ggml-cpu-cascadelake.dll': (1666048, '488337fb896ac54ec8a74a5e8163b48d8ec4c8e082da4bbb62ebe52139d3b3d8'),
-    'ggml-cpu-cooperlake.dll': (1675264, '7d30660f15d288d6da7c1d99ae8418c46f61d1d5036e0082aad6fbf4e461d2bb'),
-    'ggml-cpu-haswell.dll': (1464320, '26dbcf80225fe3c56aa750501247cebdc99b791f323c33d0d8fcd2ed7c4bafcb'),
-    'ggml-cpu-icelake.dll': (1672192, '0a35f7a655bb74ce2d64cbb64e6817b17f62964b060c6a503d3267b2133199bc'),
-    'ggml-cpu-ivybridge.dll': (1345536, '2e83b2aa5ad108445a599fcdd46fafcb227a3d2d66743994434b0bcaacb5a714'),
-    'ggml-cpu-piledriver.dll': (1338880, '851474816a574847b264e018de02410f5905359934c2fa2411f7ff3d7706620c'),
-    'ggml-cpu-sandybridge.dll': (1314304, '86b1c9114249492b8d39a1a3d9f9717c8969334a4bd12c279b91248a553cb254'),
-    'ggml-cpu-sapphirerapids.dll': (1952256, 'b049b5672c3c246bb320ec011c735981628a9369687cfd64a4628c5bad238b3b'),
-    'ggml-cpu-skylakex.dll': (1686016, '183413744426f596c67fb206daf2cab17d666e22076e4a6b9a25d301de871d85'),
-    'ggml-cpu-sse42.dll': (937472, '5b2f04b3ab1e76b09d887c496eb61b09a0ee4fc77b28c0602e45411906946ccd'),
-    'ggml-cpu-x64.dll': (930304, '375434294cb7d22de0bf5da68fe67569fb5f8ca2c11e925850c8be3f52d052fe'),
-    'ggml-cpu-zen4.dll': (1681920, 'dae5d12772f0213b6d70a3c4db032146b504dea32b1b35bbcc9dff769edf57f7'),
-    'ggml-rpc-server.exe': (117248, '7906482c2d5e3414128027fdb686e623810874361b9de1a88d6307bdf1e02c16'),
-    'ggml-rpc.dll': (234496, '2e23f2c0782f5e61428dcc98b905d80fd28c3b9b70304b75c53490c13e1b76d4'),
-    'ggml.dll': (78848, '92b081cfb031e2efe5cd2a8c71c872e8a92cb1d4a43619ad6614dc30ad357b80'),
-    'libomp.dll': (768000, 'a12116ba72d1d6820407cf30be23da04ce79d6bb8a71a5ee71759c5a1faa6f1c'),
+# the b13504 Vulkan ZIP. The two stores never share installed files.
+_REVIEWED_COMMON_MEMBERS = {
+    'ggml-base.dll': (889856, 'fabafba32a6b6b6e535bbd20ccfcc6351344729c8474e1f370ca3b902091f3a1'),
+    'ggml-cpu-alderlake.dll': (1545216, '4fde5c357d86ec6e10bb834eb4a33753da564ac14a6763165b45e1884c0a6144'),
+    'ggml-cpu-cannonlake.dll': (1782784, '107d76c35b00c62f48ff9371b21b367a9c70b6de46505d70faefdae879d11c31'),
+    'ggml-cpu-cascadelake.dll': (1750016, '9af2f0034f662973ce03088093d8279beeed029b4116105dac313146b6f71470'),
+    'ggml-cpu-cooperlake.dll': (1759744, '70c23c6dfd20d536492cbca60c93e596d05eb1015179e07085e14e20b600a38d'),
+    'ggml-cpu-haswell.dll': (1553920, '73c740a58a3c735dc5e831585af6811bc5a9669a28736143cc7156966bb9c224'),
+    'ggml-cpu-icelake.dll': (1761280, '3be91255e051f3c7dfaa5946dd93ccef737b27e5e2cbab3838dd18e3d69d1de5'),
+    'ggml-cpu-ivybridge.dll': (1419264, 'f5b89e54b8cd317ba552d8ebbadbf36a56e6c19818e74054253b4af5152db066'),
+    'ggml-cpu-piledriver.dll': (1415168, 'c3e2d0603b55e117fe765edb207d7b27e0eb5809601b794cd368bce8bdbae3e9'),
+    'ggml-cpu-sandybridge.dll': (1391616, '41f31766e34f9c964b663390b73326544eeecf26baf0454e67323a93e005ad0c'),
+    'ggml-cpu-sapphirerapids.dll': (2039808, '6c2b216c9dd035333d0978ec0670f6954b0c52124b7631a76cfaa82278f33050'),
+    'ggml-cpu-skylakex.dll': (1774592, '6dad67bc6db49ea269a507a6993b3f4f49d6972431f6f6e8c57abd8c75e499b6'),
+    'ggml-cpu-sse42.dll': (1013760, '866b9aeca3b9a50911485350e804479e50b9d0fbb75df74a6f00951943919ef7'),
+    'ggml-cpu-x64.dll': (1001472, '5795b913334b0854e22b4510ffb94ba931c7d2fb4ee0b87fe350479625e810fa'),
+    'ggml-cpu-zen4.dll': (1770496, '3676c4c12b3c1df4c055a4fb968d96bd0f5cc877637d9de86450e2d0f4e0a2a9'),
+    'ggml-rpc-server.exe': (121344, '2ad7220a40c7f40b0fbc7c97e70e37a3582a3aa064ee16d51cdb0ff27107e686'),
+    'ggml-rpc.dll': (253952, '729ed8d93758e6daecf94243218f8c260768bcc5bb0055027d4baacf695ce6a5'),
+    'ggml.dll': (78848, '5dd529a69cfdd9cc4a57c78a0cbaa82c508bd506a9c72858ed26c18f99692e5f'),
+    'libomp.dll': (856064, '1e4222f195d84e7355109d778e751dfe3c085e42c947f7fe3d7853181329dd40'),
     'LICENSE-LLVM-OpenMP': (19741, 'fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4'),
-    'llama-batched-bench-impl.dll': (62464, '85d22b25ca93b0cb313d69a05b945bf7775940d1074adff45bd0103cc4e070d7'),
-    'llama-batched-bench.exe': (9728, '974412d639276c492e175a670a8bb09fc9c79eeb85e55c645a07c7a1ae3e8078'),
-    'llama-bench-impl.dll': (406016, 'a95e01d0445dfeea1ecc64633adeba15189b02a6a1b6f04e003a654d4b7c6a31'),
-    'llama-bench.exe': (9728, '0330f44af741f79f6abd1be26b899e55ed129241927a8bacdd2a2f293a000eee'),
-    'llama-cli-impl.dll': (3398656, '67ede23b0e9abd29bbfdd5440df5085c55727344f77d1b8959bcec26fa67f813'),
-    'llama-cli.exe': (9728, 'a4d649a308ce2fed0b6ca3f37df7619560624bcd55d26206835dec3ed86c83ab'),
-    'llama-common.dll': (8507904, 'a0e0b993dede7c95eb1ca79cdcc2a003f2f79ff59fc129cb46ec5daac80fd057'),
-    'llama-completion-impl.dll': (139264, 'f81f830e1e862a955cccbcc64bb24239794251a548b8d0a6147d33db16f25463'),
-    'llama-completion.exe': (9728, '6d2307f83c00985e7105737b7e3e2e37cba4063b1bbdd789c96ef17bb2850c18'),
-    'llama-connect.exe': (11473920, '9f2bdd778f96971995a80add8d6b2478c156f799933337a19dbf80cdaad21b1d'),
-    'llama-fit-params-impl.dll': (48128, 'b2f8f12f59f7176adc0269a94dde0bc42209ad8d8ea853917695a304dfbf99f1'),
-    'llama-fit-params.exe': (9728, '1ea5c78d2d4aaf2081b09c03d83d3864e241d037e434906f9fc5e889fba025a8'),
-    'llama-gemma3-cli.exe': (27648, 'ff8b136d5453a7b7eb843a05d72a7d0961263d9e60e706bf392f20e97032821a'),
-    'llama-gguf-split.exe': (61952, '096fa81179f12dec159ea4ace5df056305f1aa7e6d642f8fd51214ccdb945009'),
-    'llama-imatrix.exe': (254976, 'ebf45c280fb0cfacf0eb93d52e0211d0aaaf1605187632a2456cd7cfe5d9f83d'),
-    'llama-llava-cli.exe': (27648, 'ff8b136d5453a7b7eb843a05d72a7d0961263d9e60e706bf392f20e97032821a'),
-    'llama-minicpmv-cli.exe': (27648, 'ff8b136d5453a7b7eb843a05d72a7d0961263d9e60e706bf392f20e97032821a'),
-    'llama-mtmd-cli.exe': (97792, '609cd70a580ed6c8401c208003d83fa151110a8d556d881c842c372a406d3b7a'),
-    'llama-mtmd-debug.exe': (56832, '2c4cd8795c8af6284f09e37c3e48dc39bbeb0478e2249e18551458e29925edcd'),
-    'llama-perplexity-impl.dll': (198144, '14862a589913098cb341c7588783cba38053f774f2ec9933374f5609a542dd07'),
-    'llama-perplexity.exe': (9728, '288779eb5664d3a2e799cb244ecd026b2d5d6fdcdfbf22da598cfe4999f7c6a8'),
-    'llama-quantize-impl.dll': (141312, '4007bb641487b7baa431ba120eefb6240d0c7c1930c3908aa4587c8f4fdb6fa3'),
-    'llama-quantize.exe': (9728, 'a06664ce55936ce41330ad2d485a6c48f93c4dda6454aa54201d68390164f16a'),
-    'llama-qwen2vl-cli.exe': (27648, 'ff8b136d5453a7b7eb843a05d72a7d0961263d9e60e706bf392f20e97032821a'),
-    'llama-results.exe': (47616, '5753d3ff0cbb0801a933e95caf0e93cb9432c6f2c6988ce9064acdcc0d5ff571'),
-    'llama-server-impl.dll': (10343424, 'c81c23738405831cacda737e64ce8f08870d4f44beb63e3aa9515b3ad2e4286e'),
-    'llama-server.exe': (9728, '38c5affb81c9a8f88f5538c7d11bc445e13bc46a2c6eda05694b8b31a8d45995'),
-    'llama-tokenize.exe': (59904, '43c535d461c8d083d2afaf5048c7cf5ac4023c27724cf3faba1939f2cc5c6ea6'),
-    'llama-tts.exe': (47104, 'e63d82173a8801b7de074b42bcd088779036c40e4ec0bb0f6e32e3f72d742145'),
-    'llama.dll': (3868672, '17b0063b06c4561f46929a809a60bf60c857783bb22f593528145cc1e1108d7d'),
-    'llama.exe': (105984, 'a6a7f3c019f109fea420be864b9aa8f4d6e891d98d467ea5247b45d347f92fef'),
-    'mtmd.dll': (2244096, '558d7c41475cc6f54d6da41eea23876cd35cfd2e9d8f2b3e637b8c49c9928ed5'),
+    'llama-batched-bench-impl.dll': (62976, 'b9074ba3f8ffab846364cdc9ae0ef062de2636601b9c1b2ef95851b1b2df4a87'),
+    'llama-batched-bench.exe': (10240, 'cb824a2a93978d6c50e3d27b8c673c4f4ef5f42dfce364316a004e60300a38cd'),
+    'llama-bench-impl.dll': (409088, 'e4f038d1d3788b1a23de576b86c9b3ce00e7820f9e157b640a83b97bca3848f0'),
+    'llama-bench.exe': (9728, '08d2c2feeb15e19f9eb7b466b2015e0faad034cf99ac2560ca17eeb26eb857f3'),
+    'llama-cli-impl.dll': (3441152, '936f9269bb6efb0803c3e038f60a12b5b39d372802ecdb84c73bd3ff4b608b28'),
+    'llama-cli.exe': (9728, '7d713f836a876f204c60d32dabb6760cade1b99d0969d488f1ee48069b06a566'),
+    'llama-common.dll': (8945152, 'd3c60a1559caa4a87966d2d713e9814dfade07d27bb097b144a1c70e7c1c30a4'),
+    'llama-completion-impl.dll': (142848, '3c0ff84b1949c50065a312715e15ad47c5fdf4a04d8fe0e974bfb0455cccb6bf'),
+    'llama-completion.exe': (10240, 'c544c9a7bc39f017f986897d4d28c24a52709863e350f08dceec9452a2aabe7a'),
+    'llama-connect.exe': (11804160, 'b3d08d4e2fdc4e27722903bf7716c47b2caad6fa9790d211f172acaf0055a82b'),
+    'llama-fit-params-impl.dll': (48640, 'a954fe9c184b60bec3bafc95dbd74ccdfc7b2349636ad18c9b50d439ba85027e'),
+    'llama-fit-params.exe': (10240, '64e048c2c1688e3dec0207dbcc3caaf9071f2ae6629a919994d4870c72cb6445'),
+    'llama-gemma3-cli.exe': (27648, '74574034b22a869e68816162740ffcb259d75ee74e7fbfdfddc2507fa8d37a80'),
+    'llama-gguf-split.exe': (61952, 'aead789e1c6d540df8e572cf65bb9e5294983f78d1cc0af288b4952ca1f711a6'),
+    'llama-imatrix.exe': (337920, '1eb8290f8c1f6ede5485c21a36bd4d00e45236e93ce4bdb1695b8be774c1e880'),
+    'llama-llava-cli.exe': (27648, '74574034b22a869e68816162740ffcb259d75ee74e7fbfdfddc2507fa8d37a80'),
+    'llama-minicpmv-cli.exe': (27648, '74574034b22a869e68816162740ffcb259d75ee74e7fbfdfddc2507fa8d37a80'),
+    'llama-mtmd-cli.exe': (99840, '1d8418b94d2a2a4ef90910b703f3302adbf600c54344fd330af685ad512db2cd'),
+    'llama-mtmd-debug.exe': (57856, '224a4437695363b171e48ebb7d0a1b11a54686597060fa94179ca77af5975ce0'),
+    'llama-perplexity-impl.dll': (199168, '93c58ff45109cc25155b574b0e25962204f417925f029e819e5e8a7c4651a956'),
+    'llama-perplexity.exe': (10240, '28ac1c65c266081d022e727b478a7d7f5ae08969e8e1f25c7f51d63275aadf12'),
+    'llama-quantize-impl.dll': (175104, 'e80b0994e5e8754712174b46e748920a9614502b05e8161991b9af1fcc1783ee'),
+    'llama-quantize.exe': (10240, '5e7511659ce17374764c3bcaf6bbec94e9122100d647777881f46de08170df57'),
+    'llama-qwen2vl-cli.exe': (27648, '74574034b22a869e68816162740ffcb259d75ee74e7fbfdfddc2507fa8d37a80'),
+    'llama-results.exe': (48640, '9bb3cbfa8da2502eac6cc4d7b087b570be1c6dbe4b22df4dc1b6b91745b5ada1'),
+    'llama-server-impl.dll': (10650112, 'a2638c37743c1480b6070a673e6ed2244924e20cc0461160ecd02c0fced644ee'),
+    'llama-server.exe': (10240, '6a4ddfbfd79c64297df957d0cb8b7e5d51ef626b3594a0330b34486fa1b63552'),
+    'llama-tokenize.exe': (60928, '2e4f4046ec1993ca882a1e2da75f128c661b90bb0ef4e9e6d190c7775720e514'),
+    'llama-tts.exe': (50176, '960cb60d49bcc72d6d9134c0a8bb162b89adcfd5d5f6dde4c3bb8d06ffa335d1'),
+    'llama.dll': (4687360, '8e7f36644151ea3bd15ff5776e53a34845c2c568e08f5a5efd1a001b1a3e9be0'),
+    'llama.exe': (3521024, 'ece69740f203106f5f9fc51132ab5a13a318b1cc9cb87b4c723c8a8edf0438cd'),
+    'mtmd.dll': (3505664, '4980581fd06c26af8a548f794c00aff3b25cb05fae176f0c8e04bdae79ee3384'),
 }
 
 # llama-server's PE imports and the dynamically selected CPU backends. The
 # other tool launchers and their DLLs (including RPC) are checked but not saved.
-_B12359_SERVER_NAMES = frozenset(name for name in _B12359_COMMON_MEMBERS if name.startswith('ggml-cpu-')) | {
+_REVIEWED_SERVER_NAMES = frozenset(name for name in _REVIEWED_COMMON_MEMBERS if name.startswith('ggml-cpu-')) | {
     ENGINE_BIN, 'ggml-base.dll', 'ggml.dll', 'libomp.dll', 'llama-common.dll',
     'llama-server-impl.dll', 'llama.dll', 'mtmd.dll', 'LICENSE-LLVM-OpenMP',
 }
-_ZIP_MEMBERS = _B12359_COMMON_MEMBERS
-_INSTALLED_ZIP_NAMES = _B12359_SERVER_NAMES
+_ZIP_MEMBERS = _REVIEWED_COMMON_MEMBERS
+_INSTALLED_ZIP_NAMES = _REVIEWED_SERVER_NAMES
 
 # The ZIP only ships the LLVM OpenMP license. Also retain the exact upstream
 # MIT license from ENGINE.source_revision, without fetching another asset.

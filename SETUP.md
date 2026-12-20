@@ -5,7 +5,7 @@
 Choose **Use existing llama.cpp** on the welcome screen or in **Help → Setup → Run a model on this computer**. On Linux, **Find llama.cpp** beside the launch warning opens the same dialog. You don't need a model to do this. The search checks common installation and build folders and the dashboard's `PATH`, not your whole disk. It doesn't run a candidate, download files or start a server.
 
 - **Linux:** Choose the `llama-server` you trust and select **Verify & use**. If it isn't listed, paste a full file or folder path (for example `~/llama.cpp` or `/opt/llama.cpp/build/bin`) and choose **Find here**. The check runs `--version` and `--help` in place. A successful check saves that path for all llama.cpp models. Keep its libraries alongside it. Reverify after restarting LMDash or rebuilding the engine. If a location is rejected, check that the file is executable and that other users cannot modify the build or its parent folders.
-- **Windows x64:** Paste the extracted folder or `llama-server.exe` path if needed. Choose **Review CPU** or **Review Vulkan**, then **Import & verify**. Managed launch requires matching upstream b12359 files on local NTFS. LMDash checks the executable and required DLLs, copies only reviewed files to a private cache, then verifies the cached engine. No installer or new download is required. Set **GPU layers** to 0 for CPU or choose Vulkan in the workspace. After restarting, verify the cached engine again.
+- **Windows x64:** Paste the extracted folder or `llama-server.exe` path if needed. Choose **Review CPU** or **Review Vulkan**, then **Import & verify**. Managed launch requires matching upstream b13504 files on local NTFS. LMDash checks the executable and required DLLs, copies only reviewed files to a private cache, then verifies the cached engine. No installer or new download is required. Set **GPU layers** to 0 for CPU or choose Vulkan in the workspace. After restarting, verify the cached engine again.
 - **Already serving, or using a different Windows build?** Start your own server if needed. Choose **Connect a running server**, enter its local port, test it and connect. This shows the last checked model list; LMDash cannot launch, switch or stop an external server.
 
 For managed launch, choose **Add GGUF** or select a model already in your library. Review the launch settings before starting it. The guided CPU starter is separate and optional.
@@ -25,6 +25,16 @@ The guided CPU download uses [Unsloth’s Qwen3.5-0.8B-MTP Q4_K_M](https://huggi
 1. Stop the guided starter and select `Qwen3.5-0.8B-Q4_K_M.gguf` in the library. Verify the selected llama.cpp engine if prompted.
 2. For chat, enable **Launch workspace → Advanced settings → Server → llama.cpp WebUI**. For speculative decoding, independently enable **MTP** in **Common overrides**. Save the preset if you want to reuse these settings.
 3. Launch or confirm **Switch model**. Once **Ready**, choose **Open chat** under **Inference endpoint**. This opens the bundled llama.cpp UI in a new tab at `http://127.0.0.1:<inference-port>/`, not the dashboard port or the `/v1` API. Closing the tab does not stop the model. Editing a preset does not change the running server.
+
+### DFlash and DFlash-2
+
+Use a matching **drafter GGUF** from the target model's publisher. Unlike MTP, this is a separate file. LMDash does not download drafters or infer compatibility from a filename.
+
+1. Put the drafter beside the target GGUF or in its `dflash/` subfolder. Put an optional vision projector beside the target. Add the **target**, or refresh it if it was already indexed. A folder scan also works. Moving or replacing a file requires another refresh.
+2. Verify llama.cpp. The optional CPU and Windows Vulkan downloads now use **b13504**. Windows users upgrading from a previous pin must download or import the matching build and verify it. On Linux, verify your own GPU build for GPU offload. Existing binaries are not silently upgraded.
+3. Enable **DFlash**, choose a matching file if needed, and set the draft limit. The model metadata and the selected engine determine the available modes. Use either MTP or DFlash, not both. For plain inference leave both off. Review the command and save a named preset before launch if you want to reuse it.
+
+**Muse Glimmer 1.5 30B:** with one matching DFlash-2 drafter and one matching projector, **Glimmer 128K** fills in editable settings. It requests 131,072 tokens, full GPU offload, F16 caches, seven draft tokens with probabilistic sampling, high reasoning effort, vision and WebUI. It preserves your port. This is a high-memory recipe, not a hardware fit check. Stop any standalone server using the port or GPU first. If resources are tight, reduce context or use a smaller configuration instead.
 
 ### Starter recovery
 

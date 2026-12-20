@@ -317,6 +317,7 @@ def test_native_workflows_require_advanced_results():
     release = (workflows / 'release-windows.yml').read_text(encoding='utf-8')
     for job in (source, release):
         assert 'tests/test_windows_workspace_gpu.py' in job
+        assert 'tests/test_windows_dflash.py' in job and "'test_dflash_workspace_launch_binds_drafter_to_the_selected_device'" in job
         assert "'test_all_workspace_overrides_and_reset_match_basic_adapter'" in job
         assert 'not(skipped or failure or error)' in job
     for name in ('test_windows_workspace_browser_submission', 'test_workspace_trace_binds_native_submission_to_listener',
@@ -325,8 +326,8 @@ def test_native_workflows_require_advanced_results():
     for name in ('test_windows_frozen_workspace_inventory', 'test_exact_install_upgrade_reinstall_uninstall_and_real_frozen_cpu',
                  'test_fresh_candidate_profile_and_served_ui'):
         assert f"'{name}'" in release
-    assert 'v0.1.4-beta.1' in release and '12cdf4d9f90c30f00d73bfb6289d7f8ba16b361e' in release
-    assert "50439050529" in release and "$attempt = '2'" in release
+    assert 'v0.1.5-beta.1' in release and 'd81e1be9298ae060fc22f0b171d46d9bf25e4b30' in release
+    assert "50466464973" in release and "$attempt = '1'" in release
     assert '"LMDASH_BASELINE_ATTEMPT=$attempt"' in release
 
 

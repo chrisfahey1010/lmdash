@@ -59,12 +59,12 @@ def test_windows_manifest_pins_exact_upstream_bytes_and_model():
     from lmdash import starter_assets as shared, windows_starter_assets as starter
 
     assert starter.WINDOWS_ENGINE.public() == {
-        'id': 'llama-cpu', 'filename': 'llama-b12359-bin-win-cpu-x64.zip',
-        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-cpu-x64.zip',
-        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',
-        'revision': 'b12359', 'source_revision': 'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',
-        'sha256': '837c1655e87df3b66989f4be33a792a1399c785bf259038dc75c900096683e69',
-        'size': 25097509, 'license': 'MIT',
+        'id': 'llama-cpu', 'filename': 'llama-b13504-bin-win-cpu-x64.zip',
+        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-win-cpu-x64.zip',
+        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b13504',
+        'revision': 'b13504', 'source_revision': '53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee',
+        'sha256': 'f8647c89d4667cfcde779ac2b748cf200972604cb6e3ecda672c04af958f2226',
+        'size': 27716421, 'license': 'MIT',
     }
     assert starter.MODEL == shared.MODEL
     assert starter.ENGINE == starter.WINDOWS_ENGINE
@@ -125,7 +125,7 @@ def test_actual_upstream_zip_round_trip(tmp_path):
 
     archive = os.environ.get('LMDASH_WINDOWS_STARTER_ZIP')
     if not archive:
-        pytest.skip('set LMDASH_WINDOWS_STARTER_ZIP to the original b12359 ZIP')
+        pytest.skip('set LMDASH_WINDOWS_STARTER_ZIP to the original b13504 ZIP')
     body = Path(archive).read_bytes()
     assert (len(body), sha256(body).hexdigest()) == (starter.WINDOWS_ENGINE.size, starter.WINDOWS_ENGINE.sha256)
 

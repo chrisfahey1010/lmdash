@@ -3,7 +3,14 @@ import {RefreshCw} from 'lucide-react';
 import {api,errorText,type Engine,type LlamaModel,type Options,type Preview} from './api';
 import {Alert} from './components';
 import ExactCommand from './ExactCommand';
+import {draftIssue,draftLimit} from './DFlash';
 import './advanced.css';
+
+const tuningNumbers=[['batch_size','Batch size',1],['ubatch_size','Microbatch size',1],
+  ['cache_ram','Cache RAM (MiB)',0],['image_max_tokens','Image max tokens',1]] as const;
+const tuningSwitches=[['flash_attention','Flash attention'],['fit_off','Disable auto-fit'],
+  ['jinja','Jinja templates'],['auto_threads','Automatic threads']] as const;
+const tuningMax=1048576;
 
 export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   if(!o.alias?.trim())return 'Enter a served alias in Advanced settings.';
@@ -12,7 +19,15 @@ export function optionIssue(o:Options,m:LlamaModel,engine:Engine){
   if(!/^(all|\d+)$/.test(o.gpu_layers))return 'GPU layers must be “all” or a nonnegative whole number.';
   if(o.webui&&!engine.webui)return 'Verify a llama.cpp build with WebUI support or turn WebUI off.';
   if(o.mtp&&(m.mtp!=='present'||!engine.mtp))return 'This model and engine do not both have confirmed MTP support. Turn MTP off.';
-  if(!Number.isInteger(o.draft_max)||Number(o.draft_max)<1||Number(o.draft_max)>64)return 'Draft maximum must be a whole number from 1 to 64.';
+  const draftError=draftIssue(o,m.drafters,engine);
+  if(draftError)return draftError;
+  for(const [key,label,min] of tuningNumbers){
+    const value=o[key];
+    if(value!==undefined&&(!Number.isInteger(value)||value<min||value>tuningMax))
+      return `${label} must be a whole number from ${min} to ${tuningMax}, or blank.`;
+  }
+  if(o.batch_size!==undefined&&o.ubatch_size!==undefined&&o.ubatch_size>o.batch_size)
+    return 'Microbatch size cannot exceed batch size.';
   if(o.projector&&!m.projectors.includes(o.projector))return 'The saved projector is unavailable. Refresh projectors or choose None.';
   if(o.reasoning_effort&&(!engine.reasoning_effort||!m.reasoning_effort?.levels.includes(o.reasoning_effort)))return 'The saved effort is no longer supported. Choose Model default.';
   if(o.reasoning_budget!=null&&(!Number.isInteger(o.reasoning_budget)||Number(o.reasoning_budget)<0||Number(o.reasoning_budget)>Number(o.context)))return 'Reasoning budget must be between 0 and the context length, or blank.';
@@ -40,7 +55,11 @@ export default function AdvancedSettings({webui,model,options:o,edit,issue,previ
   }
   const num=(key:keyof Options,label:string,step='any')=>{
     const optional=basic&&key!=='port'&&key!=='draft_max';
-    return <label className="field">{label}<input type="number" step={step} disabled={locked||key==='draft_max'&&!o.mtp} min={key==='port'&&placement?1024:undefined} value={String(o[key]??'')} placeholder={optional?'Engine default':undefined} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined} onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:optional?null:''):Number(e.target.value)})}/></label>;
+    const draft=key==='draft_max';
+    return <label className="field">{label}<input type="number" step={step} disabled={locked||draft&&!o.mtp&&!o.dflash}
+      min={draft?1:key==='port'&&placement?1024:undefined} max={draft?draftLimit(model.drafters?.find(d=>d.path===o.dflash)):undefined}
+      value={String(o[key]??'')} placeholder={optional?'Engine default':undefined} aria-describedby={key==='reasoning_budget'?budgetHelp:undefined}
+      onChange={e=>edit({[key]:e.target.value===''?(key==='reasoning_budget'?undefined:optional?null:''):Number(e.target.value)})}/></label>;
   };
   const projectorName=(path:string)=>model.projectors.some(p=>p!==path&&basename(p)===basename(path))?path:basename(path);
   const caches=['f32','f16','bf16','q8_0','q5_0','q5_1','q4_0','q4_1','iq4_nl'];
@@ -64,8 +83,33 @@ export default function AdvancedSettings({webui,model,options:o,edit,issue,previ
     </fieldset>
     <fieldset><legend>Memory & offload</legend><div className="field-grid">{cache('cache_k','Key cache')}{cache('cache_v','Value cache')}{placement??<label className="field">GPU layers<input disabled={locked} value={o.gpu_layers} onChange={e=>edit({gpu_layers:e.target.value})}/></label>}{num('draft_max','Draft maximum','1')}</div>{setup}</fieldset>
     <fieldset><legend>Sampling & token limits</legend><div className="field-grid three">{num('temperature','Temperature')}{num('top_k','Top K','1')}{num('top_p','Top P')}{num('min_p','Min P')}{num('repeat_penalty','Repeat penalty')}{num('reasoning_budget','Reasoning budget (optional)','1')}</div><p id={budgetHelp} className="field-help">Reasoning budget caps thinking tokens, independently of effort. Leave blank for the engine default; 0 ends thinking immediately.</p></fieldset>
+    <LaunchTuning options={o} edit={edit} locked={locked}/>
     {preview!==undefined?preview:<CommandPreview options={o} model={model} issue={issue} previewBlock={previewBlock}/>}
   </section>;
+}
+
+function LaunchTuning({options:o,edit,locked}:Pick<Props,'options'|'edit'|'locked'>){
+  const count=[...tuningNumbers,...tuningSwitches].filter(([key])=>o[key]!==undefined).length+Number(!!o.load_mode);
+  return <details className="launch-tuning">
+    <summary>Launch tuning <span className="field-help">{count?`${count} override${count===1?'':'s'}`:'Defaults'}</span></summary>
+    <div className="field-grid">
+      {tuningNumbers.map(([key,label,min])=><label key={key} className="field">{label}
+        <input type="number" step="1" min={min} max={tuningMax} disabled={locked} value={o[key]??''} placeholder="Default"
+          onChange={e=>edit({[key]:e.target.value===''?undefined:Number(e.target.value)})}/>
+      </label>)}
+      <label className="field">Load mode<select aria-label="Load mode" disabled={locked} value={o.load_mode??''}
+        onChange={e=>edit({load_mode:(e.target.value||undefined) as Options['load_mode']})}>
+        <option value="">Default</option><option value="dio">Direct I/O</option><option value="mmap">mmap</option>
+      </select></label>
+    </div>
+    <div className="field-grid">
+      {tuningSwitches.map(([key,label])=><label key={key}>{label}
+        <input className="switch" type="checkbox" role="switch" checked={!!o[key]} disabled={locked}
+          onChange={e=>edit({[key]:e.target.checked||undefined})}/>
+      </label>)}
+    </div>
+    <p className="field-help">Blank fields and off switches leave defaults unchanged. Automatic threads lets the engine choose thread counts.</p>
+  </details>;
 }
 
 function CommandPreview({options:o,model,issue,previewBlock}:Pick<Props,'model'|'options'|'issue'|'previewBlock'>){

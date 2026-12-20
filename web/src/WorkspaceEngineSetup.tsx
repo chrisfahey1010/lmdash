@@ -100,7 +100,7 @@ export default function WorkspaceEngineSetup({recoveryKey,choice,setChoice,layer
     <p className="field-help" role="status">{description}</p>
     {state==='missing'&&asset&&<p className="field-help">{asset.asset.filename} · {(asset.asset.size/1048576).toFixed(1)} MiB</p>}
     {state==='missing'&&!active&&<details><summary>Use an existing llama.cpp installation</summary>
-      <p className="field-help">Select the extracted b12359 Windows x64 {isGpu?'Vulkan':'CPU'} folder. Only matching files are copied into the private cache. Verify separately to run the engine.</p>
+      <p className="field-help">Select the extracted b13504 Windows x64 {isGpu?'Vulkan':'CPU'} folder. Only matching files are copied into the private cache. Verify separately to run the engine.</p>
       <label className="field">Engine folder<input value={folder} disabled={locked||busy} onChange={e=>{setFolder(e.target.value);setReview(null);}}/></label>
       {review&&<p className="field-help">{review.build} · {review.directory} · {review.files.join(', ')}</p>}
       <button type="button" disabled={locked||busy||!folder.trim()} onClick={()=>void perform(async()=>{
