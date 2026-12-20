@@ -331,6 +331,26 @@ def test_native_workflows_require_advanced_results():
     assert '"LMDASH_BASELINE_ATTEMPT=$attempt"' in release
 
 
+def test_upgrade_audit_separates_previous_cpu_pin_from_candidate():
+    from lmdash.windows_starter_assets import ENGINE, ENGINE_DIR, _INSTALLED_ZIP_NAMES, _ZIP_MEMBERS
+    from test_windows_package import engine_inventory
+
+    current = engine_inventory(Path(ENGINE_DIR))
+    assert current == {name: _ZIP_MEMBERS[name][1] for name in _INSTALLED_ZIP_NAMES}
+    old = Path('llama-b12359-win-cpu-x64')
+    previous = engine_inventory(old, baseline='b12359')
+    assert previous.keys() == current.keys()
+    assert previous['llama-server.exe'] == '38c5affb81c9a8f88f5538c7d11bc445e13bc46a2c6eda05694b8b31a8d45995'
+    assert previous['llama-server.exe'] != current['llama-server.exe']
+    assert engine_inventory(Path(ENGINE_DIR), baseline=ENGINE.revision) == current
+    with pytest.raises(AssertionError):
+        engine_inventory(old)
+    with pytest.raises(AssertionError):
+        engine_inventory(Path(ENGINE_DIR), baseline='b12359')
+    with pytest.raises(AssertionError):
+        engine_inventory(Path(ENGINE_DIR), baseline='unknown')
+
+
 def test_windows_frozen_workspace_inventory(monkeypatch):
     # Execute the real spec against a controlled Analysis result, without installing PyInstaller.
     import runpy
