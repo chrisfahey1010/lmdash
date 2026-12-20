@@ -678,7 +678,7 @@ test('Windows local engine review does not execute before Verify',async({page})=
   await page.route('**/api/setup/workspace/local',route=>{
     const data=route.request().postDataJSON();expect(data.backend).toBe('cpu');
     if(data.review_id===reviewId){imports++;Object.assign(w.workspace.cpu,{state:'unchecked'});}
-    return route.fulfill({json:{review_id:reviewId,directory:data.path,files:['llama-server.exe','ggml.dll'],build:'b12359'}});
+    return route.fulfill({json:{review_id:reviewId,directory:data.path,files:['llama-server.exe','ggml.dll'],build:'b13504'}});
   });
   await page.goto('/');await addModel(page);
   await page.getByLabel('GPU layers',{exact:true}).selectOption('0');

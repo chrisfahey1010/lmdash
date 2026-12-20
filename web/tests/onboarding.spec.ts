@@ -4,7 +4,7 @@ import type {Observation,Service,SetupStatus,Starter,StarterJob,StarterLaunch} f
 
 const cpuPreset={id:'cpu',name:'CPU starter',options:{alias:'fixture-starter',context:2048,gpu_layers:'0',port:8222}};
 const starterManifest:Starter={
-  engine:{id:'fixture-engine',filename:'llama-b12359-bin-ubuntu-x64.tar.gz',url:'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz',source_url:'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',revision:'b12359',source_revision:'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',sha256:'0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e',size:23_311_084,license:'MIT'},
+  engine:{id:'fixture-engine',filename:'llama-b13504-bin-ubuntu-x64.tar.gz',url:'https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-ubuntu-x64.tar.gz',source_url:'https://github.com/ggml-org/llama.cpp/releases/tag/b13504',revision:'b13504',source_revision:'53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee',sha256:'651c6e2004520c31a3dd2ef6dd37cf89c5ce434c28249bb85bc88e287000e354',size:24_788_858,license:'MIT'},
   model:{id:'fixture-model',filename:'Qwen3.5-0.8B-Q4_K_M.gguf',url:'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/resolve/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c/Qwen3.5-0.8B-Q4_K_M.gguf?download=true',source_url:'https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/tree/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c',revision:'cf8a611f6ed2c2060046219a19f12cd3d5ecd67c',sha256:'ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86',size:549_698_976,license:'Apache-2.0'},
   engine_downloaded:false,model_downloaded:false,engine_verified:false,model_id:null,blocked_engine:false,launch:null,
 };
@@ -148,7 +148,7 @@ async function setupFixture(page:Page, {legacy=false,engine=false,model=false,ro
   }
   if(windowsCpu){
     setup.engine={state:'not_configured',reason:'engine_not_configured',candidates:[]};
-    setup.starter={...starterManifest,engine:{...starterManifest.engine,id:'llama-cpu',filename:'llama-b12359-bin-win-cpu-x64.zip',url:starterManifest.engine.url.replace('ubuntu-x64.tar.gz','win-cpu-x64.zip'),size:25_097_509},model:{...starterManifest.model,id:'qwen-cpu'}};
+    setup.starter={...starterManifest,engine:{...starterManifest.engine,id:'llama-cpu',filename:'llama-b13504-bin-win-cpu-x64.zip',url:starterManifest.engine.url.replace('ubuntu-x64.tar.gz','win-cpu-x64.zip'),size:27_716_421},model:{...starterManifest.model,id:'qwen-cpu'}};
   }
   return {dashboard,setup,requests,setupPosts,libraryPosts,starterLaunchPosts,occupiedStarterPorts,integrations,setServicesBusy:(busy:boolean)=>{servicesBusy=busy;},setIntegrationCheck:(check:typeof integrationCheck)=>{integrationCheck=check;},failEngine:(failure:SetupStatus['engine']|null)=>{engineFailure=failure;},setProbe:(next:Observation)=>{probe=next;},reviewCommand:(command:string)=>{reviewedCommand=command;},setJob:(next:StarterJob)=>{job=next;},setStarterReply:(reply:typeof starterReply)=>{starterReply=reply;},setRun:(run:typeof dashboard.run&{starter?:boolean;starter_invocation?:string})=>{dashboard.run=run;}};
 }
@@ -166,7 +166,7 @@ test('Windows downloads, reviews literal arguments, tests and stops only the pin
   await page.goto('/');
   await open(page);
   const card=starterCard(page);
-  await expect(card).toContainText('llama-b12359-bin-win-cpu-x64.zip');
+  await expect(card).toContainText('llama-b13504-bin-win-cpu-x64.zip');
   await expect(card).toContainText('Qwen3.5-0.8B-Q4_K_M.gguf');
   await expect(card).toContainText('549.7 MB');
   await expect(card).toContainText('Thinking and MTP are off');
@@ -316,7 +316,7 @@ test('CPU starter shows manifest sources and sizes before an explicit mobile dow
   const card=starterCard(page);
   await expect(card.getByRole('link',{name:'Engine source'})).toHaveAttribute('href',starterManifest.engine.source_url);
   await expect(card.getByRole('link',{name:'Model source'})).toHaveAttribute('href',starterManifest.model.source_url);
-  await expect(card).toContainText('23.3 MB');
+  await expect(card).toContainText('24.8 MB');
   await expect(card).toContainText('549.7 MB');
   await expect(card).toContainText('Apache-2.0');
   const reads=new Set(['GET /api/setup/status','GET /api/setup/starter/job','GET /api/status','GET /api/library','GET /api/logs']);
@@ -406,7 +406,7 @@ for(const [source,settled] of [['download',false],['model',false],['download',tr
     await context.grantPermissions(['clipboard-read','clipboard-write']);
     await page.setViewportSize({width:390,height:844});
     const asset_id=source==='download'?'llama-cpu':'qwen-cpu';
-    const name=source==='download'?'llama-b12359':starterManifest.model.filename;
+    const name=source==='download'?'llama-b13504':starterManifest.model.filename;
     const folder='/test/private data/lmdash/starter-assets';
     const detail='The existing starter asset failed verification. LMDash left it untouched.';
     const recovery={asset_id} as const;
@@ -977,13 +977,13 @@ test('guides a missing engine and missing model independently, with pinned CPU s
   await tryStarter.click({timeout:4000});
   await expect(setup.locator('pre').filter({hasText:'/v1/chat/completions'})).toContainText('http://127.0.0.1:PORT/v1/chat/completions');
   await tryStarter.click();
-  await expect(setup.getByRole('link',{name:'Download llama.cpp b12359'})).toHaveAttribute('href','https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz');
+  await expect(setup.getByRole('link',{name:'Download llama.cpp b13504'})).toHaveAttribute('href','https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-ubuntu-x64.tar.gz');
   await expect(setup.getByRole('link',{name:'Download the starter GGUF'})).toHaveAttribute('href','https://huggingface.co/unsloth/Qwen3.5-0.8B-MTP-GGUF/resolve/cf8a611f6ed2c2060046219a19f12cd3d5ecd67c/Qwen3.5-0.8B-Q4_K_M.gguf?download=true');
   const command=(name:string)=>setup.locator('section.command').filter({has:page.getByRole('heading',{name,exact:true})}).locator('pre');
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
-  await expect(command('Check and unpack llama.cpp')).toContainText('0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e');
+  await expect(command('Check and unpack llama.cpp')).toContainText('651c6e2004520c31a3dd2ef6dd37cf89c5ce434c28249bb85bc88e287000e354');
   await expect(command('Check and unpack llama.cpp')).toContainText('tar --no-same-owner -xzf');
-  await expect(setup.getByText('~/.local/share/lmdash/engines/llama-b12359/',{exact:true})).toBeVisible();
+  await expect(setup.getByText('~/.local/share/lmdash/engines/llama-b13504/',{exact:true})).toBeVisible();
   await setup.getByText('Terminal instructions to check and unpack the download',{exact:true}).click();
   await setup.getByText('Check the model download',{exact:true}).click();
   await expect(command('Check the GGUF download')).toContainText('ac7c9d7a1b3e3695bb3bd50f8ceaa97f9c93e99ccc3d3d1a620301b6dd6d3d86');
@@ -1063,7 +1063,7 @@ test('rechecks a missing engine without starting anything and registers only an 
   await expect(setup.getByRole('heading',{name:'Get llama.cpp'})).toBeVisible();
   await expect(setup.getByRole('heading',{name:'Get a model'})).toHaveCount(0);
 
-  const starter={id:'pinned',label:'llama.cpp CPU starter (b12359)'}, alternate={id:'system',label:'System llama.cpp package'};
+  const starter={id:'pinned',label:'llama.cpp CPU starter (b13504)'}, alternate={id:'system',label:'System llama.cpp package'};
   f.setup.engine={state:'candidate',reason:'engine_candidate_found',candidates:[starter,alternate]};
   const start=f.requests.length;
   await setup.getByRole('button',{name:'Check again'}).click();
@@ -1935,14 +1935,14 @@ test('existing llama.cpp: review one Linux build and retry without a download',a
 test('existing llama.cpp: Windows discovery and import before adding a model',async({page})=>{
   const f=await setupFixture(page,{windowsCpu:true,connections:true});
   await page.setViewportSize({width:390,height:830});
-  const directory='C:\\Users\\Alex\\Downloads\\llama-b12359-bin-win-vulkan-x64';
+  const directory='C:\\Users\\Alex\\Downloads\\llama-b13504-bin-win-vulkan-x64';
   const files=['llama-server.exe','ggml-vulkan.dll'];
   const calls:unknown[]=[];
   const review_id='c'.repeat(64);
   await page.route('**/api/setup/llama/find',route=>route.fulfill({json:{configured:null,candidates:[{directory,path:directory+'\\llama-server.exe',backends:['cpu','vulkan']}]}}));
   await page.route('**/api/setup/workspace/local',route=>{
     calls.push(route.request().postDataJSON());
-    return route.fulfill({json:{directory,review_id,files,build:'llama-b12359-win-vulkan-x64'}});
+    return route.fulfill({json:{directory,review_id,files,build:'llama-b13504-win-vulkan-x64'}});
   });
   await page.route('**/api/setup/workspace/gpu/verify',route=>{
     calls.push('verify');

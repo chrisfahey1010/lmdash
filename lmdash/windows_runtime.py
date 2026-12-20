@@ -23,7 +23,7 @@ from .adapters import LLAMA_CPP, EngineCatalog, LaunchSpec, PreparedPolicy
 from .endpoints import LoopbackEndpoint, owned_starter_ready, read_starter_completion
 from .engine import (LlamaCapabilities, parse_capabilities, supports_windows_cpu_starter, supports_windows_vulkan,
                      validate_model_options, windows_cpu_argv, windows_cpu_starter_argv, windows_features, windows_placement,
-                     windows_vulkan_argv, windows_workspace_options)
+                     windows_vulkan_argv, windows_workspace_options, with_launch_suggestions)
 from .library import Library, _parts
 from .runtime_capabilities import Feature, RuntimeCapabilities
 from .settings import CONFIG_VERSION, PUBLIC_SERVICES, ReservationBusy, Settings, validate_port
@@ -121,7 +121,14 @@ class WindowsSetup:
                 'detail': None if state == 'verified' else 'Set up or verify the pinned Windows CPU engine.'}
 
     def models(self) -> list[dict]:
-        return self.library.models()
+        models = self.library.models()
+        gpu = self._gpu_checked
+        if (self._runtime_supported and gpu and gpu.selected and self.gpu is not None
+                and any(m.get('drafters') for m in models)
+                and gpu.signature == self._signature(self.gpu.engine_signature)):
+            caps = dict(gpu.capabilities.describe(), basic=True)
+            return list(with_launch_suggestions(models, caps, windows=True))
+        return models
 
     @staticmethod
     def _public_device(check: _GPUCheck, device: VulkanDevice) -> dict:
@@ -410,7 +417,7 @@ class WindowsSetup:
         elif 'unchecked' in (cpu, gpu):
             hint = 'Verify the selected engine in the Launch workspace for this session.'
         else:
-            hint = 'Download or import the matching b12359 engine and Verify it in the Launch workspace.'
+            hint = 'Download or import the matching b13504 engine and Verify it in the Launch workspace.'
         blocked = {'maya': MAYA_BLOCKER}
         if self.strata is None:
             blocked['strata'] = STRATA_BLOCKER

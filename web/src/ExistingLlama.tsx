@@ -78,7 +78,7 @@ export default function ExistingLlama({windows,workspace,change,onConnect,onClos
         <p>No model was started. {next==='Add GGUF'?'Add a GGUF model file to get started.':'Review your model settings before launching.'}</p>
         <div className="setup-actions"><button ref={done} onClick={onClose}>Done</button>{next&&<button className="primary" onClick={onNext}>{next}</button>}</div>
       </>:<>
-        {windows?<p>Use an extracted llama.cpp {workspace?.cpu.asset?.revision??'b12359'} x64 CPU or Vulkan folder. Review checks the files without running them. Other builds can be monitored if you start the server yourself.</p>:<p>Choose a build you trust. Verification runs <code>llama-server --version</code> and <code>--help</code>. LMDash saves the path for all models only if the check passes.</p>}
+        {windows?<p>Use an extracted llama.cpp {workspace?.cpu.asset?.revision??'b13504'} x64 CPU or Vulkan folder. Review checks the files without running them. Other builds can be monitored if you start the server yourself.</p>:<p>Choose a build you trust. Verification runs <code>llama-server --version</code> and <code>--help</code>. LMDash saves the path for all models only if the check passes.</p>}
         {review?<>
           <div className="transition"><strong>{review.build}</strong><code>{review.directory}</code>
             <details><summary>Verified files ({review.files.length})</summary><p>{review.files.join(', ')}</p></details>
