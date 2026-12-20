@@ -1,10 +1,12 @@
-"""Portable contract tests; rendered log fixtures are based on b12359 source, not GPU acceptance."""
+"""Portable contract tests; rendered logs from b13504 source, not GPU acceptance."""
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from lmdash.engine import STARTER_VERSION
+from lmdash.windows_process import _RunOutput
 from test_windows_cpu_starter import FLAGS, LOG_FLAGS, Pair, ok, setup, workspace_request
 
 
@@ -84,7 +86,7 @@ def test_gpu_all_previews_and_launches_verified_vulkan_argv(gpu):
 
 
 @pytest.mark.parametrize('missing', LOG_FLAGS)
-def test_gpu_verification_requires_the_b12359_startup_log_contract(gpu, missing):
+def test_gpu_verification_requires_the_pinned_startup_log_contract(gpu, missing):
     gpu.gpu_flags = tuple(flag for flag in GPU_FLAGS if flag != missing)
     assert verify(gpu)['state'] == 'failed'
     assert gpu.client.post('/api/preview', json=gpu_request(gpu)).status_code == 409
@@ -583,6 +585,183 @@ def test_limits_apply_to_save_as_well_as_preview(gpu):
     assert create.status_code == update.status_code == preview.status_code == 422
     assert create.json() == update.json() == preview.json() and '25' in preview.text
     assert ok(s.client.get(url)) == before and not s.launches
+
+
+# b13504 common/speculative.cpp:3319,1073 (both variants log from the base
+# constructor), then server-context.cpp:1641 at verbosity 4 and server.cpp:897.
+_DRAFT_LOADING = "common_speculative_init_result: loading draft model 'PRIVATE'"
+_DFLASH_IMPL = "common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'"
+_SPEC_READY = 'srv    load_model: speculative decoding context initialized'
+_MODEL_LOADED = 'srv  server_run_i: model loaded'
+_DRAFT_FULL = [FULL[0], 'load_tensors: offloaded 5/5 layers to GPU', FULL[2].replace('342.00', '73.00')]
+
+
+def _record_startup(output, *lines):
+    for line in lines:
+        output._record(line.encode())
+
+
+@pytest.mark.parametrize('variant', ['draft-dflash', 'draft-dflash2'])
+def test_b13504_dflash_startup_captures_initialization_without_paths(variant):
+    output = _RunOutput(None, None)
+    _record_startup(output, _DRAFT_LOADING, _DFLASH_IMPL.replace('draft-dflash2', variant),
+                    'init: DFlash target features via device buffer', _SPEC_READY, _MODEL_LOADED, _DRAFT_LOADING)
+    assert output.snapshot(startup=True) == ['Loading draft model', 'DFlash implementation',
+                                             'Speculative context initialized', 'Model loaded']
+    assert 'PRIVATE' not in str(output.snapshot())
+
+
+def _dflash_worker(s, layers='0'):
+    from lmdash.adapters import LLAMA_CPP, LaunchSpec
+    from lmdash.windows_vulkan import VulkanDevice
+    from test_library import gguf
+
+    # Supply the validated workspace contract directly; no engine or CLI probe.
+    target = s.assets.model_path
+    draft = gguf(target.parent / 'dflash' / 'Drafter λ.gguf', arch='dflash')
+    model = {'path': str(target), 'shards': [str(target)], 'file_signatures': {str(target): ()},
+             'drafters': [{'path': str(draft), 'variant': 'dflash2', 'max_tokens': 7}]}
+    options = {'gpu_layers': layers, 'mtp': False, 'projector': None, 'dflash': str(draft), 'draft_max': 7}
+    device = VulkanDevice('Vulkan0', DEVICE, 24560) if layers != '0' else None
+    assets = s.gpu_assets if device else s.assets
+
+    @contextmanager
+    def hold():
+        with assets.hold_engine(), s.config._hold_sources(model, options):
+            yield
+
+    spec = LaunchSpec(LLAMA_CPP, [str(assets.engine_path), '--port', str(s.port)], 'Fixture', s.port,
+                      settings=options, cwd=assets.engine_path.parent, before_claim=lambda: None,
+                      hold=hold, device=device, source_key='fixture')
+    s.runs.launch(spec.argv, spec.model_name, spec.port, None, engine=spec.engine, identity=None,
+                  configuration={'model_id': 'fixture'}, cwd=spec.cwd, before_claim=spec.before_claim,
+                  workspace_spec=spec)
+    worker = s.launches[-1][2]
+    output = _RunOutput(None, None)
+    worker.startup_lines = lambda: output.snapshot(startup=True)
+    worker.log_lines = output.snapshot
+    return output, worker
+
+
+def test_dflash_holds_selected_drafter_until_job_settlement(setup):
+    held = set()
+    original = setup.config._hold_model
+
+    @contextmanager
+    def track(path):
+        with original(path) as identity:
+            held.add(path)
+            try:
+                yield identity
+            finally:
+                held.remove(path)
+
+    setup.config._hold_model = track
+    _, worker = _dflash_worker(setup)
+    target = setup.assets.model_path
+    expected = {str(target), str(target.parent / 'dflash' / 'Drafter λ.gguf')}
+    assert held == expected
+    close = worker.close
+
+    def check_close():
+        assert held == expected
+        close()
+
+    worker.close = check_close
+    setup.runs.close()
+    assert not held and not worker.alive()
+
+
+@pytest.mark.parametrize('rejection', [
+    "common_speculative_init_result: failed to load draft model, 'PRIVATE'",
+    "srv    load_model: failed to load draft model, 'PRIVATE'",
+    'common_speculative_init_result: failed to create MTP context',
+    'srv    load_model: failed to create MTP context',
+    'srv    load_model: speculative decoding not supported by this context',
+    'srv    load_model: failed to initialize speculative decoding context: PRIVATE',
+    'init: requested draft size (n_max=7, n_min=0) '
+    'exceeds the trained block size 4 -- clamping to 3',
+])
+def test_dflash_rejection_overrides_healthy_listener_and_redacts_logs(setup, rejection):
+    log, worker = _dflash_worker(setup)
+    _record_startup(log, _DRAFT_LOADING, _DFLASH_IMPL, rejection, _SPEC_READY, _MODEL_LOADED)
+    failed = setup.runs.status()
+    assert failed['state'] == 'failed' and not failed['managed'] and 'DFlash' in failed['detail']
+    assert not worker.requests and not worker.alive()
+    logs = setup.runs.logs()
+    assert 'PRIVATE' not in str(logs)
+    assert 'DFlash startup error' in logs and 'MTP startup error' not in logs
+
+
+@pytest.mark.parametrize('finish', ['success', 'reject', 'timeout', 'eof'])
+def test_dflash_waits_for_complete_startup_before_probing(setup, finish, monkeypatch):
+    from lmdash import windows_runtime
+
+    log, worker = _dflash_worker(setup)
+    _record_startup(log, _DRAFT_LOADING, _DFLASH_IMPL, _SPEC_READY)
+    assert setup.runs.status()['state'] == 'loading' and not worker.requests
+    if finish == 'eof':
+        log._done.set()
+    elif finish == 'timeout':
+        monkeypatch.setattr(windows_runtime, 'monotonic', lambda: float('inf'))
+    else:
+        if finish == 'reject':
+            _record_startup(log, 'srv    load_model: failed to initialize speculative decoding context: PRIVATE')
+        _record_startup(log, _MODEL_LOADED)
+    run = setup.runs.status()
+    if finish == 'success':
+        assert run['state'] == 'ready' and worker.alive() and worker.requests == ['/health']
+    else:
+        assert run['state'] == 'failed' and not worker.alive() and not worker.requests
+
+
+@pytest.mark.parametrize('markers', [
+    (), (_DFLASH_IMPL, _SPEC_READY), (_DRAFT_LOADING, _DFLASH_IMPL),
+    (_DRAFT_LOADING, _DFLASH_IMPL.replace('draft-dflash2', 'draft-dspark'),
+     'init: DFlash target features via device buffer', _SPEC_READY),
+    (_DFLASH_IMPL, _DRAFT_LOADING, _SPEC_READY), (_DRAFT_LOADING, _DRAFT_LOADING, _DFLASH_IMPL, _SPEC_READY),
+])
+def test_model_loaded_does_not_prove_dflash_initialization(setup, markers):
+    log, worker = _dflash_worker(setup)
+    _record_startup(log, *markers, _MODEL_LOADED)
+    run = setup.runs.status()
+    assert run['state'] == 'failed' and 'DFlash' in run['detail']
+    assert not worker.requests and not worker.alive()
+
+
+@pytest.mark.parametrize('layers,placed', [('all', 25), ('12', 12)])
+def test_dflash_verifies_both_vulkan_loads_but_reports_only_target(gpu, layers, placed):
+    log, worker = _dflash_worker(gpu, layers)
+    target = [line.replace('25/25', f'{placed}/25') for line in FULL]
+    _record_startup(log, *target, _DRAFT_LOADING, *_DRAFT_FULL, _DFLASH_IMPL, _SPEC_READY)
+    assert gpu.runs.status()['state'] == 'loading' and not worker.requests
+    _record_startup(log, _MODEL_LOADED)
+    ready = gpu.runs.status()
+    assert ready['state'] == 'ready' and worker.requests == ['/health']
+    assert (ready['placed_layers'], ready['total_layers'], ready['full_offload']) == (placed, 25, layers == 'all')
+
+
+@pytest.mark.parametrize('target,draft', [
+    ([], _DRAFT_FULL), (FULL, []), (FULL[:2], FULL), (FULL, FULL[1:]), (FULL[1:], FULL), (FULL, FULL[:2]),
+    (FULL, [_DRAFT_FULL[0], _DRAFT_FULL[1].replace('5/5', '4/5'), _DRAFT_FULL[2]]),
+    (FULL, [line.replace('Vulkan0', 'Vulkan1') for line in _DRAFT_FULL]),
+    (FULL, [*_DRAFT_FULL, 'ggml_vulkan: device lost on Vulkan0']),
+])
+def test_dflash_never_borrows_vulkan_placement_from_the_other_model(gpu, target, draft):
+    log, worker = _dflash_worker(gpu, 'all')
+    _record_startup(log, *target, _DRAFT_LOADING, *draft, _DFLASH_IMPL, _SPEC_READY, _MODEL_LOADED)
+    failed = gpu.runs.status()
+    assert failed['state'] == 'failed' and 'Vulkan' in failed['detail']
+    assert 'DFlash' in failed['detail'] and 'reported' not in failed['detail']
+    assert not worker.requests and not worker.alive()
+
+
+def test_dflash_wrong_target_placement_fails_before_waiting_for_drafter(gpu):
+    log, worker = _dflash_worker(gpu, '12')
+    _record_startup(log, *FULL)
+    failed = gpu.runs.status()
+    assert failed['state'] == 'failed' and 'Requested 12 layers; reported 25/25' in failed['detail']
+    assert not worker.requests and not worker.alive()
 
 
 def mtp_worker(s, output):
