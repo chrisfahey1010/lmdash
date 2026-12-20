@@ -29,12 +29,12 @@ def test_manifest_is_the_pinned_cpu_pair():
     from lmdash.starter_assets import ENGINE, MODEL
 
     assert ENGINE.public() == {
-        'id': 'llama-cpu', 'filename': 'llama-b12359-bin-ubuntu-x64.tar.gz',
-        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-ubuntu-x64.tar.gz',
-        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',
-        'revision': 'b12359', 'source_revision': 'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',
-        'sha256': '0bc1f091e8916102b6d8f2cf944233a620e90a0f856c72d0ce41150c65c2e72e',
-        'size': 23311084, 'license': 'MIT',
+        'id': 'llama-cpu', 'filename': 'llama-b13504-bin-ubuntu-x64.tar.gz',
+        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-ubuntu-x64.tar.gz',
+        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b13504',
+        'revision': 'b13504', 'source_revision': '53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee',
+        'sha256': '651c6e2004520c31a3dd2ef6dd37cf89c5ce434c28249bb85bc88e287000e354',
+        'size': 24788858, 'license': 'MIT',
     }
     assert MODEL.public() == {
         'id': 'qwen-cpu', 'filename': 'Qwen3.5-0.8B-Q4_K_M.gguf',

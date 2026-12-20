@@ -191,7 +191,7 @@ esac
 ])
 def test_cli_engine_registration_matches_basic_launch_requirements(profile, pinned, missing):
     binary = profile / 'fixture-server'
-    version = ('version: 1.0.0-dev (build 12359, commit b1b770d90)' if pinned else
+    version = ('version: 1.2.0-dev (build 13504, commit 53e4a1aa6)' if pinned else
                'version: 0.1.2-dev (build 10523, commit d59d455fd)')
     gpu_flag = '-ngl' if pinned or missing else '--n-gpu-layers'
     flags = ['--model', '--alias', '--ctx-size', gpu_flag, '--host', '--port']
@@ -242,7 +242,7 @@ def test_browser_engine_candidates_do_not_trust_path_or_cli_receipts(profile):
     assert blocked.checks['llama_binary'].reason == 'engine_candidate_not_trusted'
     assert not marker.exists()
 
-    pinned = profile / 'data/lmdash/engines/llama-b12359/llama-server'
+    pinned = profile / 'data/lmdash/engines/llama-b13504/llama-server'
     pinned.parent.mkdir(parents=True, mode=0o700)
     pinned.symlink_to(binary)
     assert engine_candidates()['pinned'].reason == 'engine_candidate_not_trusted'
@@ -387,7 +387,7 @@ def test_browser_engine_probe_does_not_inherit_path_or_credentials(profile, monk
     from lmdash.setup import apply, plan_engine_candidate
 
     monkeypatch.setenv('EXAMPLE_API_KEY', 'synthetic-private-key')
-    pinned = profile / 'data/lmdash/engines/llama-b12359/llama-server'
+    pinned = profile / 'data/lmdash/engines/llama-b13504/llama-server'
     pinned.parent.mkdir(parents=True, mode=0o700)
     pinned.write_text(f'''#!/bin/sh
 if [ -n "$EXAMPLE_API_KEY" ] || [ "$PATH" = "{profile / 'bin'}" ]; then

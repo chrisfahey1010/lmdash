@@ -289,7 +289,7 @@ def test_runtime_matches_only_the_saved_listener_from_an_explicit_check(profile,
 @pytest.mark.parametrize('supported', [True, False])
 def test_engine_candidate_can_only_run_after_explicit_approval(profile, supported):
     settings = Settings.load()
-    binary = settings.data / 'engines/llama-b12359/llama-server'
+    binary = settings.data / 'engines/llama-b13504/llama-server'
     binary.parent.mkdir(parents=True)
     rejected = profile / 'candidate invoked'
     help_text = '\n'.join(flag + ' N' for flag in [*CORE_FLAGS, '-np'] if supported or flag != '--host')
@@ -467,7 +467,7 @@ def test_failed_check_only_discards_confirmation_for_the_attempted_engine(profil
     binary = fake_build(profile / 'configured engine', CORE_FLAGS)
     with registered_engine(profile, binary) as (client, preview):
         assert client.post('/api/setup/engine', json={'candidate_id': 'configured'}).json()['engine']['state'] == 'available'
-        alternate = Settings.load().data / 'engines/llama-b12359/llama-server'
+        alternate = Settings.load().data / 'engines/llama-b13504/llama-server'
         alternate.parent.mkdir(parents=True)
         fake_build(alternate, CORE_FLAGS[:-1])
         assert client.post('/api/setup/engine', json={'candidate_id': 'pinned'}).json()['engine']['reason'] == 'engine_candidate_unsupported'
@@ -655,7 +655,7 @@ def test_manual_command_is_the_exact_preview_only_for_the_pinned_cpu_assets(prof
     from test_engine import STARTER_FLAGS
 
     settings = Settings.load()
-    binary = settings.data / 'engines/llama-b12359/llama-server'
+    binary = settings.data / 'engines/llama-b13504/llama-server'
     binary.parent.mkdir(parents=True)
     marker = profile / 'pinned engine calls'
     fake_build(binary, CORE_FLAGS + STARTER_FLAGS + ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj', '--reasoning'],

@@ -23,14 +23,14 @@ def test_vulkan_cache_is_passive_and_independent_of_starter(tmp_path):
     vulkan = WindowsVulkanAssets(data)
     assert WindowsVulkanAssets.asset is vulkan.asset is VULKAN_ENGINE
     assert VULKAN_ENGINE.public() == {
-        'id': 'llama-vulkan', 'filename': 'llama-b12359-bin-win-vulkan-x64.zip',
-        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b12359/llama-b12359-bin-win-vulkan-x64.zip',
-        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b12359',
-        'revision': 'b12359', 'source_revision': 'b1b770d90d94cad9e9ea5b993bdbc383a522fb28',
-        'sha256': 'e8d18c6e4210cca87e7307c2ea78363ac8d158e4e1397358ec96ab70b53a0d5e',
-        'size': 38090643, 'license': 'MIT',
+        'id': 'llama-vulkan', 'filename': 'llama-b13504-bin-win-vulkan-x64.zip',
+        'url': 'https://github.com/ggml-org/llama.cpp/releases/download/b13504/llama-b13504-bin-win-vulkan-x64.zip',
+        'source_url': 'https://github.com/ggml-org/llama.cpp/releases/tag/b13504',
+        'revision': 'b13504', 'source_revision': '53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee',
+        'sha256': 'f3901a2d52d93a5f22b30925da3c676938cd695b7c7534fba349d97ea161a608',
+        'size': 31038366, 'license': 'MIT',
     }
-    assert vulkan.engine_path == data / 'workspace-assets' / 'llama-b12359-win-vulkan-x64' / 'llama-server.exe'
+    assert vulkan.engine_path == data / 'workspace-assets' / 'llama-b13504-win-vulkan-x64' / 'llama-server.exe'
     assert not vulkan.engine_path.is_relative_to(starter.root)
     for forbidden in ([], [ENGINE.id], [MODEL.id], [VULKAN_ENGINE.id, ENGINE.id], [VULKAN_ENGINE.id] * 2):
         with pytest.raises(ValueError, match='Vulkan'):
@@ -46,7 +46,7 @@ def test_actual_vulkan_zip_round_trip(tmp_path):
 
     archive = os.environ.get('LMDASH_WINDOWS_VULKAN_ZIP', '')
     if not archive:
-        pytest.skip('set LMDASH_WINDOWS_VULKAN_ZIP to the original b12359 Vulkan ZIP')
+        pytest.skip('set LMDASH_WINDOWS_VULKAN_ZIP to the original b13504 Vulkan ZIP')
     body = Path(archive).read_bytes()
     assert (len(body), sha256(body).hexdigest()) == (VULKAN_ENGINE.size, VULKAN_ENGINE.sha256)
     manager = WindowsVulkanAssets(tmp_path)

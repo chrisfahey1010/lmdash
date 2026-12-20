@@ -95,7 +95,7 @@ def test_pinned_cpu_build_requires_explicit_cpu_and_offline_flags(inputs, missin
     binary, model = inputs
     pinned = ['--device', '--no-kv-offload', '--no-op-offload', '--no-mmproj']
     fake_build(binary, [flag for flag in [*CORE_FLAGS, *STARTER_FLAGS, *pinned] if flag != missing])
-    binary.write_text(binary.read_text().replace('test (build 1)', '1.0.0-dev (build 12359, commit b1b770d90)'))
+    binary.write_text(binary.read_text().replace('test (build 1)', '1.2.0-dev (build 13504, commit 53e4a1aa6)'))
     options = dict(BASIC, gpu_layers=layers)
     if missing:
         with pytest.raises(ValueError, match=f'Unsupported.*{missing}'):

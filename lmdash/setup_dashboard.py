@@ -40,7 +40,7 @@ _CANDIDATE_LABELS = {
     'system_local': 'Locally installed llama.cpp',
 }
 
-# The basic foreground offer is for the tested b12359 Linux x64 CPU pair only.
+# The basic foreground offer is for the tested b13504 Linux x64 CPU pair only.
 _STARTER_ENGINE = starter_assets.MANUAL_ENGINE
 _STARTER_MODEL = starter_assets.MANUAL_MODEL
 

@@ -6,7 +6,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
-from .engine import EngineConfirmation, build_argv, capabilities
+from .engine import EngineConfirmation, build_argv, capabilities, validate_model_files, with_launch_suggestions
 
 if TYPE_CHECKING:
     from .windows_vulkan import VulkanDevice
@@ -143,7 +143,10 @@ class LlamaCpp:
         return {**info, 'basic': True, 'default_port': self.default_port} if self.basic else info
 
     def models(self):
-        return self.library.models()
+        models = self.library.models()
+        if self.basic and any(m.get('drafters') for m in models):
+            return list(with_launch_suggestions(models, self.describe()))
+        return models
 
     def spec(self, model, options):
         binary = self.binary
@@ -161,7 +164,14 @@ class LlamaCpp:
             argv = self.build(checked.path, model, options, checked=checked)
             if self.confirmed() is not checked:
                 raise ValueError(_CHECK_REQUIRED)
-        return LaunchSpec(self.id, argv, argv[argv.index('--alias') + 1], int(options.get('port', self.default_port)))
+
+        def recheck():
+            if checked is not None and self.confirmed() is not checked:
+                raise ValueError(_CHECK_REQUIRED)
+            validate_model_files(model, {'projector': '', **options})
+
+        return LaunchSpec(self.id, argv, argv[argv.index('--alias') + 1], int(options.get('port', self.default_port)),
+                          before_claim=recheck if options.get('dflash') else None)
 
 
 class EngineCatalog:

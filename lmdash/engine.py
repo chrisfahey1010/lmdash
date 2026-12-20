@@ -8,7 +8,10 @@ import stat
 import subprocess
 from typing import Any, NamedTuple
 
-STARTER_VERSION = 'version: 1.0.0-dev (build 12359, commit b1b770d90)'
+from .dflash import local_drafter
+
+_OLD_STARTER = 'version: 1.0.0-dev (build 12359, commit b1b770d90)'
+STARTER_VERSION = 'version: 1.2.0-dev (build 13504, commit 53e4a1aa6)'
 
 
 def _version_line(output: str) -> str:
@@ -16,22 +19,23 @@ def _version_line(output: str) -> str:
     return next((s for s in lines if s.startswith('version:')), lines[-1] if lines else '')
 
 
-def _help_options(output: str, *, pinned: bool) -> tuple[set[str], bool]:
-    flags, mtp_type = set(), False
+def _help_options(output: str, *, pinned: bool) -> tuple[set[str], set[str]]:
+    flags, types = set(), set()
     # A wrapped comma-separated type list can continue on an indented line.
     output = re.sub(r',\r?\n[ \t]+(?=[a-z])', ',', output)
     for line in output.splitlines():
-        # b12359 starts every declaration at column zero. Its wrapped help
+        # b13504 starts every declaration at column zero. Its wrapped help
         # descriptions can themselves begin with a flag at column 40.
-        if not pinned:
+        if not pinned and len(line) - len(line.lstrip()) <= 8:
             line = line.lstrip()
         if declaration := re.match(r'^(-[\w-]+(?:,\s*-[\w-]+)*)(?=\s|$)', line):
             names = re.findall(r'-[\w-]+', declaration[1])
             flags.update(names)
             if '--spec-type' in names:
                 choices = line[declaration.end():].strip().split()
-                mtp_type = bool(choices and 'draft-mtp' in choices[0].split(','))
-    return flags, mtp_type and '--spec-draft-n-max' in flags
+                if choices:
+                    types.update(choices[0].split(','))
+    return flags, types
 
 
 _WEBUI_ON = ('--webui', '--ui')
@@ -42,6 +46,12 @@ class LlamaCapabilities(NamedTuple):
     version: str
     flags: tuple[str, ...]
     mtp: bool
+    dflash: bool = False
+    dflash2: bool = False
+
+    def drafting(self):
+        return dict(dflash=self.dflash, dflash2=self.dflash2,
+                    draft_sampling='--spec-draft-sampling' in self.flags)
 
     def describe(self, *, verified: bool = False) -> dict:
         version = self.version
@@ -49,15 +59,19 @@ class LlamaCapabilities(NamedTuple):
             # A fork may print arbitrary text in --version. Never pass it through
             # to a fresh dashboard; keep the original only for internal policy.
             version = ''
-        return dict(available=True, version=version, flags=list(self.flags), mtp=self.mtp,
+        return dict(available=True, version=version, flags=list(self.flags), mtp=self.mtp, **self.drafting(),
                     webui=not set(self.flags).isdisjoint(_WEBUI_ON),
                     reasoning_effort='--reasoning-effort' in self.flags)
 
 
 def parse_capabilities(version_output: str, help_output: str) -> LlamaCapabilities:
     version = _version_line(version_output)
-    flags, mtp = _help_options(help_output, pinned=version == STARTER_VERSION)
-    return LlamaCapabilities(version, tuple(sorted(flags)), mtp)
+    flags, types = _help_options(help_output, pinned=version == STARTER_VERSION)
+    mtp = 'draft-mtp' in types and '--spec-draft-n-max' in flags
+    draft = {'-md', '--spec-draft-n-max', '--spec-draft-ngl', '--spec-draft-device', '-ctkd', '-ctvd'} <= flags
+    classic = draft and 'draft-dflash' in types
+    second = draft and 'draft-dflash2' in types
+    return LlamaCapabilities(version, tuple(sorted(flags)), mtp, classic, second)
 
 
 def file_identity(info: os.stat_result) -> tuple[int, int, int, int]:
@@ -121,6 +135,11 @@ _CACHES = 'f32 f16 bf16 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1'.split()
 _CHOICE = {'cache_k': _CACHES, 'cache_v': _CACHES, 'reasoning': ('off', 'on', 'auto')}
 REASONING_LEVELS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _REQUIRED = (_INTEGER.keys() | _REAL.keys() | _CHOICE.keys() | {'alias', 'gpu_layers', 'mtp', 'projector'}) - {'port'}
+_SIZES = {'batch_size': '-b', 'ubatch_size': '-ub', 'cache_ram': '--cache-ram',
+          'image_max_tokens': '--image-max-tokens'}
+_SWITCHES = {'webui', 'auto_threads', 'flash_attention', 'fit_off', 'jinja'}
+_OPTIONAL = _SIZES.keys() | _SWITCHES | {'port', 'reasoning_budget', 'reasoning_effort', 'load_mode',
+                                        'dflash', 'draft_sampling'}
 _BASIC_REQUIRED = {'alias', 'context', 'gpu_layers'}
 _ENGINE_DEFAULT_FIELDS = _REAL.keys() | _CHOICE.keys() | {'top_k'}
 
@@ -129,7 +148,7 @@ def validate_options(options: dict, *, basic: bool = False, default_port: int = 
     """Strict JSON types and bounded values, shared with preset storage."""
     if not isinstance(options, dict):
         raise ValueError('Options must be an object.')
-    extra = options.keys() - (_REQUIRED | {'port', 'reasoning_budget', 'reasoning_effort', 'webui'})
+    extra = options.keys() - (_REQUIRED | _OPTIONAL)
     missing = (_BASIC_REQUIRED if basic else _REQUIRED) - options.keys()
     if extra or missing:
         raise ValueError(('Unknown options: ' + ', '.join(sorted(map(str, extra)))) if extra else
@@ -150,10 +169,26 @@ def validate_options(options: dict, *, basic: bool = False, default_port: int = 
             continue
         if o[key] not in values:
             raise ValueError(f'{key} must be one of: {", ".join(values)}.')
-    if type(o.get('webui', False)) is not bool:
-        raise ValueError('webui must be a boolean.')
+    for key in _SWITCHES & o.keys():
+        if type(o[key]) is not bool:
+            raise ValueError(f'{key} must be a boolean.')
+    for key in _SIZES.keys() & o.keys():
+        minimum = 0 if key == 'cache_ram' else 1
+        if type(o[key]) is not int or not minimum <= o[key] <= 1_048_576:
+            raise ValueError(f'{key} must be an integer from {minimum} to 1048576.')
+    if o.get('ubatch_size', 0) > o.get('batch_size', 1_048_576):
+        raise ValueError('Micro-batch size must not exceed batch size.')
+    if 'load_mode' in o and o['load_mode'] not in ('dio', 'mmap'):
+        raise ValueError('Load mode must be dio or mmap.')
     if type(o['mtp']) is not bool:
         raise ValueError('mtp must be a boolean.')
+    if 'dflash' in o:
+        if not isinstance(o['dflash'], str) or not o['dflash'] or '\x00' in o['dflash']:
+            raise ValueError('DFlash requires a drafter path.')
+        if o['mtp']:
+            raise ValueError('Choose either MTP or DFlash, not both.')
+    if 'draft_sampling' in o and ('dflash' not in o or o['draft_sampling'] not in ('greedy', 'probabilistic')):
+        raise ValueError('DFlash sampling must be greedy or probabilistic and requires a drafter.')
     if not isinstance(o['alias'], str) or not re.fullmatch(r'[\w][\w .:/+\-]{0,127}', o['alias']):
         raise ValueError('alias must be a single model name (1–128 letters, numbers, spaces, or .:/+_-).')
     layers = o['gpu_layers']
@@ -197,7 +232,21 @@ class UnsupportedLlamaFeature(ValueError):
     """The executable could be probed but does not advertise a required option."""
 
 
+def _drafter(model, path):
+    if local_drafter(model['path'], path):
+        for draft in model.get('drafters', []):
+            if draft['path'] == path:
+                return draft
+    raise ValueError('Select a matching DFlash drafter for this model. Refresh the file list if it changed.')
+
+
 def validate_model_options(model, o):
+    if path := o.get('dflash'):
+        draft = _drafter(model, path)
+        if o['draft_max'] > draft['max_tokens']:
+            raise ValueError(f"This DFlash drafter supports at most {draft['max_tokens']} draft tokens.")
+        if o.get('draft_sampling') == 'probabilistic' and draft['variant'] != 'dflash2':
+            raise ValueError('Probabilistic draft sampling requires DFlash-2.')
     if o['mtp'] and model.get('mtp') != 'present':
         raise ValueError('MTP requires verified next-token prediction metadata and tensors for this model.')
     effort = o.get('reasoning_effort')
@@ -207,9 +256,11 @@ def validate_model_options(model, o):
         raise ValueError('Select an available projector listed for this model.')
 
 
-def _model_options(model, o, caps, *, basic):
+def _model_options(model, o, caps, *, basic, device=None):
     """File-specific opt-ins; preserve the legacy order and validation."""
     validate_model_options(model, o)
+    if caps.get('version') == _OLD_STARTER and model.get('pre_tokenizer') == 'inkling2':
+        raise UnsupportedLlamaFeature('This build predates the inkling2 tokenizer. Verify a newer llama-server.')
     if o['mtp']:
         if not caps['mtp']:
             message = 'This llama-server build does not advertise draft-mtp with --spec-draft-n-max.'
@@ -218,8 +269,33 @@ def _model_options(model, o, caps, *, basic):
             raise ValueError(message)
         yield 'MTP', '--spec-type', 'draft-mtp'
         yield 'MTP draft limit', '--spec-draft-n-max', o['draft_max']
+    if path := o.get('dflash'):
+        variant = _drafter(model, path)['variant']
+        if not caps.get(variant):
+            raise UnsupportedLlamaFeature('Verify a llama-server build that supports this DFlash drafter.')
+        cpu = o['gpu_layers'] != 'all' and int(o['gpu_layers']) == 0
+        yield 'DFlash drafter', '-md', path
+        yield 'DFlash mode', '--spec-type', 'draft-' + variant
+        yield 'DFlash layers', '--spec-draft-ngl', '0' if cpu else 'all'
+        if cpu or device:
+            yield 'DFlash device', '--spec-draft-device', device or 'none'
+        yield 'DFlash draft limit', '--spec-draft-n-max', o['draft_max']
+        if sampling := o.get('draft_sampling'):
+            yield 'DFlash sampling', '--spec-draft-sampling', sampling
+        yield 'DFlash key cache', '-ctkd', 'f16'
+        yield 'DFlash value cache', '-ctvd', 'f16'
     if o['projector']:
+        if (caps.get('version') == _OLD_STARTER and
+                model.get('projector_types', {}).get(o['projector']) == 'muse-glimmer-1.5'):
+            raise UnsupportedLlamaFeature('This build predates the Glimmer 1.5 projector. Select None for text only.')
         yield 'vision projector', '--mmproj', o['projector']
+    for key, flag in _SIZES.items():
+        if key in o:
+            yield key, flag, o[key]
+    if 'load_mode' in o:
+        yield 'loading mode', '--load-mode', o['load_mode']
+    if o.get('fit_off') and not device:
+        yield 'disable automatic fit', '--fit', 'off'
     if o.get('reasoning_budget') is not None:
         yield 'reasoning budget', '--reasoning-budget', o['reasoning_budget']
     if (effort := o.get('reasoning_effort')) is not None:
@@ -260,9 +336,10 @@ def _basic_flags(*, pinned: bool, cpu: bool, text_only: bool, model_path: str | 
     if pinned and text_only:
         yield _BasicFlag('text-only mode', ('--no-mmproj',))
     yield _BasicFlag('parallel slots', ('-np', '--parallel'), 1, False)
-    yield _BasicFlag('inference threads', ('-t', '--threads'), 4, False)
-    yield _BasicFlag('batch threads', ('-tb', '--threads-batch'), 4, False)
-    yield _BasicFlag('HTTP threads', ('--threads-http',), 2, False)
+    if not o.get('auto_threads'):
+        yield _BasicFlag('inference threads', ('-t', '--threads'), 4, False)
+        yield _BasicFlag('batch threads', ('-tb', '--threads-batch'), 4, False)
+        yield _BasicFlag('HTTP threads', ('--threads-http',), 2, False)
     yield _BasicFlag('offline mode', ('--offline',), required=pinned)
     yield _webui_flag(o)
     if o.get('webui'):
@@ -291,7 +368,7 @@ _OVERRIDES = (
 def windows_features(checked: LlamaCapabilities) -> dict[str, bool]:
     flags = set(checked.flags)
     result = {key: not flags.isdisjoint(names) for key, _, *names in _OVERRIDES}
-    return dict(result, mtp=checked.mtp, webui=not flags.isdisjoint(_WEBUI_ON),
+    return dict(result, mtp=checked.mtp, **checked.drafting(), webui=not flags.isdisjoint(_WEBUI_ON),
                 reasoning_effort='--reasoning-effort' in flags,
                 reasoning_budget='--reasoning-budget' in flags, projector='--mmproj' in flags and not flags.isdisjoint(('--mmproj-device', '-mmdev')),
                 flash_attention=not flags.isdisjoint(('--flash-attn', '-fa')))
@@ -326,23 +403,32 @@ def _basic_argv(executable, model, o, caps, *, device: str | None = None, window
         add('selected Vulkan device', device, '--device')
         add('disable multi-GPU splitting', 'none', '--split-mode')
 
-    if windows and o['cache_v'] not in (None, 'f32', 'f16', 'bf16'):
+    if o.get('jinja'):
+        add('Jinja template', None, '--jinja')
+    if o.get('flash_attention'):
+        add('Flash Attention', 'on', '-fa', '--flash-attn')
+    elif windows and o['cache_v'] not in (None, 'f32', 'f16', 'bf16'):
         add('Flash Attention for quantized value cache', 'on', '--flash-attn', '-fa')
     for key, label, *names in _OVERRIDES:
         if o[key] is not None:
-            add(label, o[key], *names)
-    for label, flag, value in _model_options(model, o, caps, basic=True):
+            value = float(o[key]) if o.get('dflash') and key in ('temperature', 'repeat_penalty') else o[key]
+            add(label, value, *names)
+    for label, flag, value in _model_options(model, o, caps, basic=True, device=device):
         add(label, value, flag)
     if windows and o['projector']:
         add('vision projector placement', device or 'none', '--mmproj-device', '-mmdev')
     return argv
 
 
-def _validate_model_files(model, o):
+def validate_model_files(model, o):
     if not model.get('available') or not all(_readable(p) for p in [model.get('path'), *model.get('shards', [])]):
         raise ValueError('Model unavailable: a model file or shard is missing, unreadable or invalid.')
     if not files_current(model.get('file_signatures', {})):
         raise ValueError('Model files have changed since inspection. Rescan before launching.')
+    if path := o.get('dflash'):
+        _drafter(model, path)  # Check membership before any client-selected file access.
+        if not _readable(path) or not files_current({path: model.get('drafter_signatures', {}).get(path)}):
+            raise ValueError('The DFlash drafter changed or is unreadable. Recheck the model.')
     if o['projector'] and (o['projector'] not in model.get('projectors', []) or not _readable(o['projector'])):
         raise ValueError('Select an available projector listed for this model.')
     if o['projector'] and 'projector_signatures' in model:
@@ -357,8 +443,8 @@ def _starter_options(model: dict) -> dict:
 def pinned_cpu_starter_argv(binary: Path, model: dict, *, port: int) -> list[str]:
     """Format the tested foreground command after the caller checks both asset hashes."""
     o = validate_options(_starter_options(model), basic=True, default_port=port)
-    _validate_model_files(model, o)
-    # These exact spellings were checked against the b12359 Linux x64 CPU bundle.
+    validate_model_files(model, o)
+    # These exact spellings were checked against the b13504 Linux x64 CPU bundle.
     # Do not use this static capability set for other builds or advanced options.
     flags = ('-m', '--alias', '--host', '--port', '-c', '-ngl', '--device', '--no-kv-offload',
              '--no-op-offload', '--no-mmproj', '-np', '-t', '-tb', '--threads-http', '--offline', '--no-webui', '--reasoning')
@@ -402,12 +488,12 @@ def windows_cpu_argv(binary: Path, model: dict, options: dict, *, port: int, che
     o = validate_options(options, basic=True, default_port=port)
     if windows_placement(o['gpu_layers']) != 'cpu':
         raise ValueError('The verified Windows CPU engine requires CPU-only settings.')
-    _validate_model_files(model, o)
+    validate_model_files(model, o)
     argv = _basic_argv(str(binary), model, o, checked.describe(), windows=True)
     return argv + _workspace_log_argv(checked) if diagnostics else argv
 
 
-# In b12359, GGML INFO (device, layer count and model buffer) is at
+# In b13504, GGML INFO (device, layer count and model buffer) is at
 # verbosity 4; the default also adds timestamps and level prefixes.
 _WINDOWS_WORKSPACE_LOG = (('--verbosity', '4'), ('--no-log-prefix', None),
                           ('--no-log-timestamps', None), ('--log-colors', 'off'))
@@ -433,7 +519,7 @@ def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: Ll
     o = validate_options(options, basic=True)
     if windows_placement(o['gpu_layers']) == 'cpu':
         raise ValueError('The verified Windows Vulkan engine requires positive GPU layers.')
-    _validate_model_files(model, o)
+    validate_model_files(model, o)
     argv = _basic_argv(str(binary), model, o, checked.describe(), device=device, windows=True)
     return argv + _workspace_log_argv(checked)
 
@@ -441,7 +527,7 @@ def windows_vulkan_argv(binary: Path, model: dict, options: dict, *, checked: Ll
 def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
                default_port: int = 8080, checked: EngineConfirmation | None = None) -> list[str]:
     o = validate_options(options, basic=basic, default_port=default_port)
-    _validate_model_files(model, o)
+    validate_model_files(model, o)
     if checked is not None:
         caps = checked.capabilities.describe()
         executable = str(checked.path)
@@ -471,3 +557,36 @@ def build_argv(binary: Path, model: dict, options: dict, *, basic: bool = False,
     if missing:
         raise ValueError('llama-server does not advertise: ' + ', '.join(missing))
     return argv
+
+
+def launch_suggestion(model, caps, *, windows=False):
+    """Offer an editable recipe, never an automatic preset or a launch override."""
+    if (not all(caps.get(k) for k in ('basic', 'dflash2', 'draft_sampling', 'webui', 'reasoning_effort'))
+            or model.get('architecture') != 'muse-glimmer' or model.get('gguf_name') != 'Muse-Glimmer-1.5-30B'
+            or 'high' not in (model.get('reasoning_effort') or {}).get('levels', ())
+            or len(model.get('drafters', [])) != 1 or len(model.get('projectors', [])) != 1):
+        return None
+    draft, projector = model['drafters'][0], model['projectors'][0]
+    if (draft['variant'] != 'dflash2' or draft['max_tokens'] < 7 or
+            model.get('projector_types', {}).get(projector) != 'muse-glimmer-1.5'):
+        return None
+    options = dict(alias='muse-glimmer-1.5-30b', context=131072, gpu_layers='all', cache_k='f16', cache_v='f16',
+                   webui=True, reasoning='auto', reasoning_effort='high', temperature=1.0, top_k=64, top_p=0.95,
+                   min_p=0, repeat_penalty=1.0, projector=projector, mtp=False, dflash=draft['path'], draft_max=7,
+                   draft_sampling='probabilistic', batch_size=512, ubatch_size=512, cache_ram=2048,
+                   image_max_tokens=2048, load_mode='dio', fit_off=True, flash_attention=True, jinja=True,
+                   auto_threads=True)
+    # Use the real flag policy, including features absent on older builds.
+    try:
+        _basic_argv('llama-server', model, validate_options(options, basic=True), caps,
+                    windows=windows, device='Vulkan0' if windows else None)
+    except ValueError:
+        return None
+    return dict(label='Glimmer 128K', options=options)
+
+
+def with_launch_suggestions(models, caps, *, windows=False):
+    for model in models:
+        if suggestion := launch_suggestion(model, caps, windows=windows):
+            model = dict(model, suggestion=suggestion)
+        yield model

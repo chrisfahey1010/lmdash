@@ -13,6 +13,7 @@ from threading import Lock
 from time import monotonic
 import uuid
 
+from . import dflash
 from .engine import REASONING_LEVELS, _starter_options, file_signature, validate_options
 from .strata import validate_overrides
 from .maya import validate_overrides as validate_maya_overrides
@@ -37,7 +38,7 @@ def _reasoning_effort(template):
     # Recognize an explicit template whitelist, not a name, architecture or
     # mention of reasoning_effort. Never execute templates during a scan.
     assignment = re.search(
-        r'''\{%-?\s*set\s+(\w+)\s*=\s*reasoning_effort\s*\|\s*default\(\s*(['"])(\w+)\2\s*\)\s*-?%\}''',
+        r'''\{%-?\s*set\s+(\w+)\s*=\s*reasoning_effort\s*\|\s*default\(\s*(['"])(\w+)\2\s*(?:,\s*true\s*)?\)\s*-?%\}''',
         template,
     )
     if not assignment:
@@ -47,10 +48,21 @@ def _reasoning_effort(template):
         rf'\{{%-?\s*if\s+{variable}\s+not\s+in\s*[(\[]([^\])]+)[)\]]\s*-?%\}}\s*\{{\{{-?\s*raise_exception\(',
         template,
     )
-    if not allowed:
-        return None
+    # Glimmer uses a validated name -> numeric strength map instead of a list.
+    mapped = not allowed
+    if mapped:
+        allowed = re.search(
+            r'\{%-?\s*set\s+reasoning_effort_map\s*=\s*\{([^{}]+)\}\s*-?%\}'
+            rf'\s*\{{%-?\s*if\s+not\s*\({variable} is string and {variable} in reasoning_effort_map\)'
+            r'\s*-?%\}\s*\{\{-?\s*raise_exception\(', template)
+        if not allowed:
+            return None
     declared = set()
     for item in allowed[1].split(','):
+        if mapped:
+            item, _, strength = item.partition(':')
+            if not strength.strip().isdecimal():
+                return None
         value = re.fullmatch(r'''\s*(['"])(\w+)\1\s*''', item)
         if not value:
             return None
@@ -96,12 +108,18 @@ class _Header:
             raise ValueError('oversized GGUF identifier')
         return self.take(n).decode('utf-8')
 
-    def skip_value(self, t):
+    def skip_value(self, t, info, key):
         if t == 8:
             self.skip(self.num(8))
         elif t == 9:
             element, count = self.num(4), self.num(8)
-            if element == 8:
+            if key == 'dflash.target_layers':
+                if element not in (4, 5) or not 1 <= count <= 1024:
+                    raise ValueError('invalid DFlash target layers')
+                info[key] = [self.num(4) for _ in range(count)]
+            elif element == 8:
+                if key == 'tokenizer.ggml.tokens':
+                    info['vocab_size'] = count
                 self.steps -= count
                 if self.steps < 0:
                     raise ValueError('GGUF array exceeds inspection limit')
@@ -127,7 +145,8 @@ class _Header:
             key, kind = self.text(), self.num(4)
             if key in ('split.count', 'split.no', 'split.tensors.count') and key in info:
                 raise ValueError('duplicate GGUF split metadata')
-            if kind == 8 and key in ('general.architecture', 'general.name', 'general.type'):
+            if kind == 8 and key in ('general.architecture', 'general.name', 'general.type', 'tokenizer.ggml.pre',
+                                       'clip.vision.projector_type'):
                 info[key] = self.text()
             elif kind == 8 and key == 'tokenizer.chat_template':
                 size = self.num(8)
@@ -135,19 +154,24 @@ class _Header:
                     info['reasoning_effort'] = _reasoning_effort(self.take(size).decode('utf-8', errors='replace'))
                 else:
                     self.skip(size)
-            elif kind == 4 and key.endswith(('.nextn_predict_layers', '.block_count')):
+            elif kind == 4 and (key in dflash.FIELDS or key.endswith(
+                    ('.nextn_predict_layers', '.block_count', '.embedding_length'))):
                 info[key] = self.num(4)
             elif kind == 2 and key in ('split.count', 'split.no'):
                 info[key] = self.num(2)
             elif kind == 5 and key == 'split.tensors.count':
                 info[key] = self.num(4)
             else:
-                self.skip_value(kind)
+                self.skip_value(kind, info, key)
         for _ in range(tensors):
             name, dims = self.text(), self.num(4)
             if not 1 <= dims <= 4:
                 raise ValueError('invalid tensor dimensions')
-            self.skip(dims * 8 + 12)
+            if name in dflash.SHAPES:
+                info[name] = [self.num(8) for _ in range(dims)]
+                self.skip(12)
+            else:
+                self.skip(dims * 8 + 12)
             if '.nextn.' in name:
                 info['nextn_tensor'] = name
         return info
@@ -203,29 +227,50 @@ def _projector(path, info):
             or info.get('general.type') == 'mmproj')
 
 
-def _siblings(directory, guard, deadline=None):
-    candidates, models = {}, set()
+def _attachment(path, info):
+    return _projector(path, info) or info.get('general.architecture') == 'dflash'
+
+
+def _siblings(directory, guard, deadline=None, *, nested=False):
+    candidates, models, drafts = {}, set(), {}
     # On Windows the caller holds the model and every NTFS ancestor. Use
     # directory entries for names only; guard each literal before stat/open.
     with os.scandir(directory) as entries:
         for index, entry in enumerate(entries):
-            if guard and (index >= 4096 or deadline is not None and monotonic() >= deadline):
-                return {}, set()  # An incomplete listing cannot establish a family.
+            if (guard or nested) and (index >= 4096 or deadline is not None and monotonic() >= deadline):
+                return {}, set(), {}  # An incomplete listing cannot establish a family.
             p = directory / entry.name
+            if not nested and entry.name == 'dflash':
+                try:
+                    if guard:
+                        from .windows_profile import hold_local_directory
+                        source = hold_local_directory(p)
+                    elif entry.is_dir(follow_symlinks=False):
+                        source = nullcontext(p)
+                    else:
+                        continue
+                    with source as held:
+                        drafts.update(_siblings(held, guard, deadline, nested=True)[2])
+                except (OSError, ValueError):
+                    pass  # An inaccessible attachment must not block plain launch.
+                continue
             if p.suffix.casefold() != '.gguf':
                 continue
             try:
                 with guard(p) if guard else nullcontext(p) as checked:
                     sig, info = _info(checked)
                 if 'error' not in info:
-                    if _projector(p, info):
+                    if info.get('general.architecture') == 'dflash':
+                        if len(_parts(p)[1]) == 1:
+                            drafts[str(p)] = sig, info
+                    elif _projector(p, info):
                         if not guard or info.get('general.architecture') == 'clip' or info.get('general.type') == 'mmproj':
-                            candidates[str(p)] = sig
+                            candidates[str(p)] = sig, info.get('clip.vision.projector_type')
                     else:
                         models.add(_parts(p)[0])
             except (ValueError, OSError):
                 continue
-    return candidates, models
+    return candidates, models, drafts
 
 
 def _projectors(model_stem, candidates, models):
@@ -350,6 +395,8 @@ class Library:
 
     def _index_file(self, file, discover, expected_id, *, siblings=None, deadline=None, starter=False):
         _, selected = _info(file)
+        if selected.get('general.architecture') == 'dflash':
+            raise ValueError('A DFlash drafter is an attachment. Add the target model instead.')
         if _projector(file, selected):
             raise ValueError('A projector is an attachment, not a launchable model.')
         name, parts = _parts(file)
@@ -371,7 +418,7 @@ class Library:
                         if key in info and key in header and header[key] != info[key]:
                             problems.append(f'{part.name}: inconsistent {key} across shards.')
                 if split and (
-                        not {'split.count', 'split.no'} <= header.keys() or _projector(part, header)):
+                        not {'split.count', 'split.no'} <= header.keys() or _attachment(part, header)):
                     problems.append(f'{part.name}: expected a numbered model shard with split metadata.')
                 if header.get('split.count', len(parts)) != len(parts) or header.get('split.no', index) != index:
                     problems.append(f'{part.name}: shard numbering disagrees with its GGUF metadata.')
@@ -384,11 +431,12 @@ class Library:
         if split and info.get('split.tensors.count', tensors) != tensors:
             problems.append('The shard set does not contain the declared tensor count.')
         try:
-            candidates = _projectors(name, *(siblings if siblings is not None else _siblings(file.parent, self._open_local_file)))
+            projectors, models, drafts = siblings or _siblings(file.parent, self._open_local_file)
+            candidates = _projectors(name, projectors, models)
         except (OSError, ValueError):
             if self._open_local_file is None:
                 raise
-            candidates = {}  # Missing directory listing rights need not block text.
+            candidates, drafts = {}, {}  # Missing directory listing rights need not block text.
         file = parts[0]
         arch = info.get('general.architecture', 'unknown')
         layer_key = f'{arch}.nextn_predict_layers'
@@ -405,11 +453,16 @@ class Library:
         model_id = _model_id(file)
         display = name if self.basic else _ALIASES.get(name, (name,))[0]
         model = dict(id=model_id, name=display, path=str(file), size_bytes=size,
+                     gguf_name=info.get('general.name'), pre_tokenizer=info.get('tokenizer.ggml.pre'),
                      architecture=arch, mtp=mtp, mtp_evidence=evidence, available=not problems,
                      file_signatures=signatures, shards=list(map(str, parts)),
                      reasoning_effort=info.get('reasoning_effort'),
-                     projectors=sorted(candidates), projector_signatures=candidates)
-        # b12359 load_tensors reports block_count plus the output layer.
+                     projectors=sorted(candidates), projector_signatures={p: v[0] for p, v in candidates.items()},
+                     projector_types={p: v[1] for p, v in candidates.items() if v[1]})
+        model['drafters'] = [dict(path=p, **match) for p, (_, header) in sorted(drafts.items())
+                             if not problems and (match := dflash.match(info, header))]
+        model['drafter_signatures'] = {d['path']: drafts[d['path']][0] for d in model['drafters']}
+        # b13504 load_tensors reports block_count plus the output layer.
         if arch != 'unknown' and (blocks := info.get(f'{arch}.block_count')):
             model['block_count'] = blocks
         if problems:
@@ -464,7 +517,7 @@ class Library:
             try:
                 p = p.parent.resolve() / p.name
                 first = _parts(p)[1][0]
-                if first in seen or _model_id(first) in removed or _projector(p, _info(p)[1]):
+                if first in seen or _model_id(first) in removed or _attachment(p, _info(p)[1]):
                     continue
                 if self._index(str(p), discover=True) is not None:
                     seen.add(first)
@@ -504,7 +557,7 @@ class Library:
                             if first in seen or _model_id(first) in removed:
                                 continue
                             with self._open_local_file(path) as file:
-                                if _projector(file, _info(file)[1]):
+                                if _attachment(file, _info(file)[1]):
                                     continue
                                 if siblings is None:
                                     siblings = _siblings(held, self._open_local_file, deadline)
@@ -531,7 +584,9 @@ class Library:
         with self._db() as db:
             models = [json.loads(r[0]) for r in db.execute('''SELECT data FROM models
                 WHERE NOT EXISTS (SELECT 1 FROM removed_models WHERE model_id=models.id)''')]
-        return sorted(map(self._check_files, models), key=lambda m: (m['name'].casefold(), m['path']))
+        # Older scans could index a drafter as a standalone model. Keep the saved rows, not the target.
+        visible = (m for m in models if m.get('architecture') != 'dflash')
+        return sorted(map(self._check_files, visible), key=lambda m: (m['name'].casefold(), m['path']))
 
     def removed_model(self, model_id: str) -> dict | None:
         """Find a retained record for recovery of an existing managed run."""
@@ -552,14 +607,17 @@ class Library:
                     model['reasoning_effort'] = self._file_operation(model['path'], _info)[1].get('reasoning_effort')
                 except (ValueError, OSError):
                     pass
-        def current(path):
-            if self._open_local_file and Path(path).parent != Path(model['path']).parent:
-                return False
+        def current(path, signatures):
             try:
-                return self._file_operation(path, file_signature) == model['projector_signatures'].get(path)
+                return self._file_operation(path, file_signature) == signatures.get(path)
             except (ValueError, OSError):
                 return False
-        model['projectors'] = [p for p in model['projectors'] if current(p)]
+        model['projectors'] = [p for p in model['projectors']
+                               if (not self._open_local_file or Path(p).parent == Path(model['path']).parent)
+                               and current(p, model['projector_signatures'])]
+        model['drafters'] = [d for d in model.get('drafters', []) if model['available']
+                             and dflash.local_drafter(model['path'], d['path'])
+                             and current(d['path'], model.get('drafter_signatures', {}))]
         return model
 
     def _preset_store(self, model_id):
